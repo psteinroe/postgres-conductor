@@ -92,6 +92,27 @@ export type ListenDelivery = {
 	trace_context: TraceContextCarrier | null;
 };
 
+/**
+ * The delivery of an `unlistened` trigger that dispatch skipped because the event matched listens.
+ * `_private_deliver_listens()` inserts it when none of those listeners is open any more.
+ */
+export type UnlistenedDelivery = {
+	event_id: string;
+	subscription_id: string;
+	task_key: string;
+	queue: string;
+	payload: Payload;
+	trace_context: TraceContextCarrier | null;
+	metadata: Payload | null;
+};
+
+/** An event that dispatch matched, with the deliveries left to the second statement. */
+export type DispatchedEvent = {
+	event_id: string;
+	listens: ListenDelivery[];
+	unlistened: UnlistenedDelivery[];
+};
+
 /** A listen as `ctx.listen()` and `signalWithStart()` register it. */
 export type ListenSpec = {
 	name: string;
@@ -1926,8 +1947,8 @@ export class QueryBuilder {
 	buildDispatchCustomEvents({
 		eventIds,
 		orchestratorId,
-	}: DispatchCustomEventsArgs): PendingQuery<{ event_id: string; listens: ListenDelivery[] }[]> {
-		return this.sql<{ event_id: string; listens: ListenDelivery[] }[]>`
+	}: DispatchCustomEventsArgs): PendingQuery<DispatchedEvent[]> {
+		return this.sql<DispatchedEvent[]>`
 			with sources as materialized (
 				select
 					source.id as event_id,
@@ -1970,17 +1991,38 @@ export class QueryBuilder {
 				group by matched.event_id, subscription.execution_id, subscription.queue
 			), candidates as materialized (
 				select matched.event_id, subscription.id as subscription_id,
-					subscription.task_key, subscription.queue, subscription.payload_fields
+					subscription.task_key, subscription.queue,
+					jsonb_build_object(
+						'event', source.event_key,
+						'payload', case
+							when subscription.payload_fields is null then source.event_payload
+							else coalesce((
+								select jsonb_object_agg(field_name, source.event_payload -> field_name)
+								from unnest(subscription.payload_fields) field_name
+								where source.event_payload ? field_name
+							), '{}'::jsonb)
+						end
+					) as payload,
+					-- an unlistened trigger fires only for events no execution listens for. When
+					-- listens matched, the second statement fires it if all their executions ended
+					subscription.unlistened
+						and exists (select 1 from listens l where l.event_id = matched.event_id)
+						as deferred
 				from matched_subscriptions matched
 				join pgconductor._private_custom_event_subscriptions subscription
 					on subscription.id = matched.subscription_id
 					and subscription.kind = 'task_trigger'
 				join pgconductor._private_tasks task
 					on task.key = subscription.task_key and task.queue = subscription.queue
-				-- an unlistened trigger fires only for events no execution listens for
+				join sources source on source.event_id = matched.event_id
+				-- nor for an event an earlier attempt delivered to a listener
 				where not (
 					subscription.unlistened
-					and exists (select 1 from listens l where l.event_id = matched.event_id)
+					and exists (
+						select 1 from pgconductor._private_steps step
+						where step.execution_id = matched.event_id
+							and step.key = 'pgconductor.listened'
+					)
 				)
 			), inserted_destinations as (
 				insert into pgconductor._private_executions (
@@ -1991,23 +2033,14 @@ export class QueryBuilder {
 					pgconductor._private_portable_uuidv7(),
 					candidate.task_key,
 					candidate.queue,
-					jsonb_build_object(
-						'event', source.event_key,
-						'payload', case
-							when candidate.payload_fields is null then source.event_payload
-							else coalesce((
-								select jsonb_object_agg(field_name, source.event_payload -> field_name)
-								from unnest(candidate.payload_fields) field_name
-								where source.event_payload ? field_name
-							), '{}'::jsonb)
-						end
-					),
+					candidate.payload,
 					candidate.event_id,
 					candidate.subscription_id,
 					source.trace_context,
 					source.metadata
 				from candidates candidate
 				join sources source on source.event_id = candidate.event_id
+				where not candidate.deferred
 				order by candidate.event_id, candidate.subscription_id
 				on conflict (parent_execution_id, subscription_id, queue)
 				where subscription_id is not null
@@ -2096,7 +2129,19 @@ export class QueryBuilder {
 				) order by l.execution_id)
 				from listens l
 				where l.event_id = source.event_id
-			), '[]'::jsonb) as listens
+			), '[]'::jsonb) as listens, coalesce((
+				select jsonb_agg(jsonb_build_object(
+					'event_id', candidate.event_id,
+					'subscription_id', candidate.subscription_id,
+					'task_key', candidate.task_key,
+					'queue', candidate.queue,
+					'payload', candidate.payload,
+					'trace_context', source.trace_context,
+					'metadata', source.metadata
+				) order by candidate.subscription_id)
+				from candidates candidate
+				where candidate.event_id = source.event_id and candidate.deferred
+			), '[]'::jsonb) as unlistened
 			from sources source
 			order by source.event_id
 		`;
@@ -2300,9 +2345,14 @@ export class QueryBuilder {
 		)`;
 	}
 
-	buildDeliverListens(deliveries: ListenDelivery[]): PendingQuery<[]> {
+	buildDeliverListens(
+		deliveries: ListenDelivery[],
+		unlistened: UnlistenedDelivery[],
+	): PendingQuery<[]> {
 		return this.sql<[]>`
-			select pgconductor._private_deliver_listens(${this.sql.json(deliveries)}::jsonb)
+			select pgconductor._private_deliver_listens(
+				${this.sql.json(deliveries)}::jsonb, ${this.sql.json(unlistened)}::jsonb
+			)
 		`;
 	}
 

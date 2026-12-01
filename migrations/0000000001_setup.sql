@@ -2488,7 +2488,14 @@ $function$;
 -- event_key, payload, listens, trace_context}]) as signals named after the event, with the event
 -- id as signal id, the names of the matched listens and the event's trace, so an execution that
 -- listens for an event twice gets it once. executions that ended get nothing.
-create or replace function pgconductor._private_deliver_listens(p_deliveries jsonb)
+-- an event delivered to an open execution gets the pgconductor.listened step, so a retried
+-- dispatch skips its unlistened triggers. an event whose listeners all ended since dispatch
+-- matched them, and that no attempt delivered, goes to the unlistened triggers dispatch skipped
+-- (p_unlistened: [{event_id, subscription_id, task_key, queue, payload, trace_context, metadata}]).
+create or replace function pgconductor._private_deliver_listens(
+    p_deliveries jsonb,
+    p_unlistened jsonb default '[]'::jsonb
+)
 returns void
 language plpgsql
 volatile
@@ -2521,6 +2528,33 @@ begin
             v_delivery.trace_context
         );
     end loop;
+
+    insert into pgconductor._private_steps (execution_id, queue, key, result)
+    select distinct d.event_id, 'pgconductor.internal', 'pgconductor.listened', null::jsonb
+    from jsonb_to_recordset(p_deliveries) as d(execution_id uuid, queue text, event_id uuid)
+    join pgconductor._private_executions execution
+        on execution.id = d.execution_id and execution.queue = d.queue
+    where execution.completed_at is null
+      and execution.failed_at is null
+      and not execution.cancelled
+    on conflict (execution_id, key) do nothing;
+
+    insert into pgconductor._private_executions (
+        id, task_key, queue, payload, parent_execution_id, subscription_id, trace_context, metadata
+    )
+    select pgconductor._private_portable_uuidv7(), u.task_key, u.queue, u.payload, u.event_id,
+        u.subscription_id, u.trace_context, u.metadata
+    from jsonb_to_recordset(p_unlistened)
+        as u(event_id uuid, subscription_id uuid, task_key text, queue text, payload jsonb,
+            trace_context jsonb, metadata jsonb)
+    where not exists (
+        select 1 from pgconductor._private_steps step
+        where step.execution_id = u.event_id and step.key = 'pgconductor.listened'
+    )
+    order by u.event_id, u.subscription_id
+    on conflict (parent_execution_id, subscription_id, queue)
+    where subscription_id is not null
+    do nothing;
 end;
 $function$;
 
