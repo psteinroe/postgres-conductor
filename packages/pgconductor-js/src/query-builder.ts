@@ -1377,7 +1377,7 @@ export class QueryBuilder {
 		taskSpecs,
 		cronSchedules,
 		eventSubscriptions,
-	}: RegisterWorkerArgs): PendingQuery<RowList<Row[]>> {
+	}: RegisterWorkerArgs): PendingQuery<{ taken: string[] }[]> {
 		const taskSpecRows = taskSpecs.map((spec) => ({
 			key: spec.key,
 			queue: spec.queue || null,
@@ -1416,7 +1416,7 @@ export class QueryBuilder {
 			unlistened: spec.unlistened,
 		}));
 
-		return this.sql`
+		return this.sql<{ taken: string[] }[]>`
 			select pgconductor._private_register_worker(
 				p_queue_name := ${queueName}::text,
 				p_task_specs := array(
@@ -1428,7 +1428,7 @@ export class QueryBuilder {
 				p_event_subscriptions := array(
 					select json_populate_recordset(null::pgconductor.event_subscription_spec, ${this.sql.json(eventSubscriptionRows)}::json)::pgconductor.event_subscription_spec
 				)
-			)
+			) as taken
 		`;
 	}
 
@@ -1461,7 +1461,7 @@ export class QueryBuilder {
 	buildScheduleCronExecution({
 		spec,
 		scheduleName,
-	}: ScheduleCronExecutionArgs): PendingQuery<Row[]> {
+	}: ScheduleCronExecutionArgs): PendingQuery<{ placed: boolean }[]> {
 		assert.ok(spec.run_at, "scheduleCronExecution requires run_at");
 		assert.ok(spec.cron_expression, "scheduleCronExecution requires cron_expression");
 
@@ -1469,7 +1469,7 @@ export class QueryBuilder {
 		const cronExpression = spec.cron_expression as string;
 		const timestampSeconds = Math.floor(runAt.getTime() / 1000);
 
-		return this.sql`
+		return this.sql<{ placed: boolean }[]>`
 			select pgconductor._private_schedule(
 				p_task_key := ${spec.task_key}::text,
 				p_queue := ${spec.queue}::text,
@@ -1481,7 +1481,7 @@ export class QueryBuilder {
 				p_metadata := ${spec.metadata ? this.sql.json(spec.metadata) : null}::jsonb,
 				p_priority := ${spec.priority || 0}::integer,
 				p_group := ${spec.group || null}::text
-			)
+			) as placed
 		`;
 	}
 

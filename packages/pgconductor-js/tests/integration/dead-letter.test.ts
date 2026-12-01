@@ -630,7 +630,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 				cronSchedules: [],
 				eventSubscriptions: [],
 			}),
-		).resolves.toBeUndefined();
+		).resolves.toEqual([]);
 	}, 15000);
 
 	test("rolls back the source settlement when destination insertion fails", async () => {

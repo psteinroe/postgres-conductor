@@ -556,7 +556,7 @@ create or replace function pgconductor._private_register_worker(
     p_cron_schedules pgconductor.execution_spec[],
     p_event_subscriptions pgconductor.event_subscription_spec[] default array[]::pgconductor.event_subscription_spec[]
 )
-returns void
+returns text[]
 language plpgsql
 volatile
 set search_path to ''
@@ -564,6 +564,7 @@ as $function$
 declare
   v_resolved integer;
   v_settled jsonb;
+  v_taken text[];
 begin
   -- Upsert every required queue in a stable order (triggers partition
   -- creation).  Registrations may reference one another as dead-letter queues,
@@ -592,6 +593,32 @@ begin
   )
   order by queue.name
   for update;
+
+  -- The caller computed each schedule's first slot before this ran, so the occurrence of that slot
+  -- may have been claimed, run or ended since; the upsert below would move it to the new
+  -- definition and the cleanup delete its successor. Then nothing changes and the dedupe keys of
+  -- the taken slots are returned, for the caller to retry with the next ones. Locked, the others
+  -- cannot be claimed until this commits.
+  select coalesce(array_agg(slot.dedupe_key), array[]::text[]) into v_taken
+  from (
+    select e.id, e.queue, e.dedupe_key, e.is_available
+    from pgconductor._private_executions e
+    join unnest(p_cron_schedules) as spec
+      on e.task_key = spec.task_key
+      and e.queue = coalesce(spec.queue, 'default')
+      and e.dedupe_key = spec.dedupe_key
+    where e.singleton_on is null
+    for update of e
+  ) slot
+  where not slot.is_available
+    or exists (
+      select 1 from pgconductor._private_steps s
+      where s.execution_id = slot.id and s.queue = slot.queue
+    );
+
+  if cardinality(v_taken) > 0 then
+    return v_taken;
+  end if;
 
   -- Register/update tasks.
   insert into pgconductor._private_tasks (key, queue, max_attempts, remove_on_complete_days, remove_on_fail_days, window_start, window_end, concurrency_limit, group_concurrency_limit, dead_letter_queue, dead_letter_task_key)
@@ -694,30 +721,18 @@ begin
     perform pgconductor._private_signal_settled(v_settled);
   end if;
 
-  -- Suspended occurrences (sleeping, or waiting on a child or an event) ran: cancelled like any
-  -- execution, so their waits, waiters and linked children end with them
+  -- Occurrences that ran, and ones claimed while the delete ran: cancel_execution() fails a
+  -- suspended one, so its waits, waiters and linked children end with it, and flags a running one.
+  -- It locks each row and reads it again, so one released after this statement's snapshot is
+  -- failed, and none is missed between two statements
   perform pgconductor.cancel_execution(e.id, 'Schedule removed')
   from pgconductor._private_executions e
   where e.queue = p_queue_name
     and e.cron_expression is not null
-    and e.is_available
+    and e.completed_at is null
+    and e.failed_at is null
     and e.dedupe_key like 'scheduled::%'
     and (e.task_key, split_part(e.dedupe_key, '::', 2), e.cron_expression) not in (
-      select spec.task_key, split_part(spec.dedupe_key, '::', 2), spec.cron_expression
-      from unnest(p_cron_schedules) as spec
-      where spec.dedupe_key is not null and spec.dedupe_key like 'scheduled::%'
-    );
-
-  update pgconductor._private_executions
-  set cancelled = true
-  where queue = p_queue_name
-    and cron_expression is not null
-    and dedupe_key like 'scheduled::%'
-    and locked_by is not null
-    and completed_at is null
-    and failed_at is null
-    and cancelled = false
-    and (task_key, split_part(dedupe_key, '::', 2), cron_expression) not in (
       select spec.task_key, split_part(spec.dedupe_key, '::', 2), spec.cron_expression
       from unnest(p_cron_schedules) as spec
       where spec.dedupe_key is not null and spec.dedupe_key like 'scheduled::%'
@@ -727,6 +742,8 @@ begin
     p_queue_name,
     p_event_subscriptions
   );
+
+  return array[]::text[];
 end;
 $function$;
 
@@ -734,7 +751,9 @@ $function$;
 -- with p_dedupe_key; a running occurrence is kept. Holding the queue row lock,
 -- like _private_unschedule, orders it with a running occurrence inserting its
 -- successor: one that commits first is removed by the delete, one that commits
--- later sees the new occurrence and inserts none.
+-- later sees the new occurrence and inserts none. Returns false and changes
+-- nothing when the occurrence of p_dedupe_key was claimed or ended since the
+-- caller computed it; the caller retries with the next slot.
 create or replace function pgconductor._private_schedule(
     p_task_key text,
     p_queue text,
@@ -747,7 +766,7 @@ create or replace function pgconductor._private_schedule(
     p_priority integer,
     p_group text
 )
-returns void
+returns boolean
 language plpgsql
 volatile
 set search_path to ''
@@ -757,6 +776,39 @@ declare
   v_settled jsonb;
 begin
   perform 1 from pgconductor._private_queues queue where queue.name = p_queue for update;
+
+  -- Locked, the schedule's live occurrences cannot be claimed until this commits, so each is
+  -- deleted or kept as it is checked here
+  perform 1
+  from pgconductor._private_executions e
+  where e.task_key = p_task_key
+    and e.queue = p_queue
+    and e.dedupe_key like 'dynamic::%'
+    and split_part(e.dedupe_key, '::', 2) = p_schedule_name
+    and e.completed_at is null
+    and e.failed_at is null
+  for update;
+
+  -- The caller computed the slot before this ran. An occurrence at that slot or later that was
+  -- claimed, ran or ended means the old chain got there first: its successor would not see the new
+  -- occurrence as later, so nothing changes and the caller retries with the next slot
+  if exists (
+    select 1
+    from pgconductor._private_executions e
+    where e.task_key = p_task_key
+      and e.queue = p_queue
+      and e.dedupe_key like 'dynamic::%'
+      and split_part(e.dedupe_key, '::', 2) = p_schedule_name
+      and split_part(e.dedupe_key, '::', 3)::bigint >= split_part(p_dedupe_key, '::', 3)::bigint
+      and (
+        not e.is_available
+        or exists (
+          select 1 from pgconductor._private_steps s where s.execution_id = e.id and s.queue = e.queue
+        )
+      )
+  ) then
+    return false;
+  end if;
 
   -- an occurrence that ran (it stored its successor as a step before its handler started) is
   -- kept like a running one, also while it is suspended
@@ -797,7 +849,7 @@ begin
     perform pgconductor._private_signal_settled(v_settled);
   end if;
 
-  -- a running or settled occurrence is kept
+  -- the existing occurrence of the slot is available and locked
   insert into pgconductor._private_executions as e (
     task_key, queue, payload, metadata, run_at, dedupe_key, cron_expression, priority, "group"
   ) values (
@@ -811,6 +863,8 @@ begin
     priority = excluded.priority,
     "group" = excluded."group"
   where e.is_available;
+
+  return true;
 end;
 $function$;
 
@@ -872,8 +926,10 @@ begin
     perform pgconductor._private_signal_settled(v_settled);
   end if;
 
-  -- Suspended occurrences (sleeping, or waiting on a child or an event) ran: cancelled like any
-  -- execution, so their waits, waiters and linked children end with them
+  -- Occurrences that ran, and ones claimed while the delete ran: cancel_execution() fails a
+  -- suspended one, so its waits, waiters and linked children end with it, and flags a running one.
+  -- It locks each row and reads it again, so one released after this statement's snapshot is
+  -- failed, and none is missed between two statements
   perform pgconductor.cancel_execution(e.id, 'Schedule removed')
   from pgconductor._private_executions e
   where e.task_key = p_task_key
@@ -881,20 +937,8 @@ begin
     and e.dedupe_key like 'dynamic::%'
     and split_part(e.dedupe_key, '::', 2) = p_schedule_name
     and e.cron_expression is not null
-    and e.is_available;
-
-  -- A separate statement, so it also sees occurrences claimed while the delete ran
-  update pgconductor._private_executions
-  set cancelled = true
-  where task_key = p_task_key
-    and queue = p_queue
-    and dedupe_key like 'dynamic::%'
-    and split_part(dedupe_key, '::', 2) = p_schedule_name
-    and cron_expression is not null
-    and locked_by is not null
-    and completed_at is null
-    and failed_at is null
-    and cancelled = false;
+    and e.completed_at is null
+    and e.failed_at is null;
 end;
 $function$;
 

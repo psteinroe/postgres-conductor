@@ -1379,7 +1379,7 @@ describe("event pipeline", () => {
 		const blockerSql = postgres(db.url, { max: 1 });
 		const registrationSql = postgres(db.url, { max: 1 });
 		const client = new DatabaseClient({ sql: registrationSql, logger: new DefaultLogger() });
-		let registration: Promise<void> | undefined;
+		let registration: Promise<string[]> | undefined;
 		try {
 			await blockerSql.begin(async (transaction) => {
 				await transaction`

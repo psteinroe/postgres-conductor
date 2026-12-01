@@ -17,6 +17,7 @@ test("resets a worker after registration failure and permits retry", async () =>
 	const db = new MockDatabaseClient({
 		registerWorker: async () => {
 			if (shouldFail) throw new Error("registration failed");
+			return [];
 		},
 	});
 	const worker = new Worker("default", [task], db as never, new DefaultLogger());

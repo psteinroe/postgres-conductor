@@ -1,0 +1,17 @@
+# the design keeps the promise: every removal kind, with the clock racing the remover
+0 -workers auto CronChain.tla
+# mutation (the code before the fix): removals cancel and flag in two statements; an occurrence
+# released in between (crash recovery, a lost claim) is missed and its next claim starts a successor
+12 -workers auto -config RemovalGap.cfg CronChain.tla
+# mutation (the code before the fix): ctx.schedule() upserts a slot whose occurrence was claimed
+# meanwhile, and the replacement is lost
+12 -workers auto -config ClockRaceReplace.cfg CronChain.tla
+# mutation (the code before the fix): registration upserts a running occurrence to the new cron and
+# deletes its successor
+12 -workers auto -config ClockRaceRegister.cfg CronChain.tla
+# mutation: _private_schedule_next_occurrence() without the queue row lock
+12 -workers auto -config NoQueueLock.cfg CronChain.tla
+# mutation: without the "later scheduled time" guard
+12 -workers auto -config NoLaterGuard.cfg CronChain.tla
+# mutation: the successor is inserted after the handler instead of before it runs
+12 -workers auto -config SuccessorAfter.cfg CronChain.tla

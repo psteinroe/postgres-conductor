@@ -931,17 +931,28 @@ export class DatabaseClient {
 		return claimed >= args.batchSize;
 	}
 
-	async registerWorker(args: RegisterWorkerArgs, opts?: QueryMethodOptions): Promise<void> {
-		await this.query(() => this.builder.buildRegisterWorker(args), {
+	/**
+	 * Registers the worker's queue. Returns the dedupe keys of cron schedules whose first slot was
+	 * claimed or ended since it was computed; nothing changed then, and the caller retries with the
+	 * next slots.
+	 */
+	async registerWorker(args: RegisterWorkerArgs, opts?: QueryMethodOptions): Promise<string[]> {
+		const rows = await this.query(() => this.builder.buildRegisterWorker(args), {
 			label: "registerWorker",
 			...opts,
 		});
+		return rows[0]?.taken || [];
 	}
 
-	async scheduleCronExecution(args: ScheduleCronExecutionArgs): Promise<void> {
-		await this.query(() => this.builder.buildScheduleCronExecution(args), {
+	/**
+	 * Replaces a dynamic schedule. False when the occurrence of its slot was claimed or ended since
+	 * it was computed: nothing changed, and the caller retries with the next slot.
+	 */
+	async scheduleCronExecution(args: ScheduleCronExecutionArgs): Promise<boolean> {
+		const rows = await this.query(() => this.builder.buildScheduleCronExecution(args), {
 			label: "scheduleCronExecution",
 		});
+		return rows[0]?.placed === true;
 	}
 
 	async unscheduleCronExecution(
