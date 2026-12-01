@@ -37,14 +37,12 @@ describe("Task-Level Concurrency", () => {
 		});
 
 		const executionOrder: number[] = [];
-		const blockers = new Map<number, Deferred<void>>();
-
-		// create blockers for each execution
-		for (let i = 0; i < 5; i++) {
-			blockers.set(i, new Deferred<void>());
-		}
-
+		const started = Array.from({ length: 5 }, () => new Deferred<void>());
+		const blockers = Array.from({ length: 5 }, () => new Deferred<void>());
+		const finished = Array.from({ length: 5 }, () => new Deferred<void>());
 		let executionIndex = 0;
+		let running = 0;
+		let maxRunning = 0;
 
 		const serialTask = conductor.createTask(
 			{ name: "serial-task", concurrency: 1 },
@@ -52,9 +50,15 @@ describe("Task-Level Concurrency", () => {
 			async () => {
 				const myIndex = executionIndex++;
 				executionOrder.push(myIndex);
-
-				// wait for blocker to be released
-				await blockers.get(myIndex)?.promise;
+				running++;
+				maxRunning = Math.max(maxRunning, running);
+				started[myIndex]?.resolve();
+				try {
+					await blockers[myIndex]?.promise;
+				} finally {
+					running--;
+					finished[myIndex]?.resolve();
+				}
 			},
 		);
 
@@ -76,25 +80,25 @@ describe("Task-Level Concurrency", () => {
 			await conductor.invoke({ name: "serial-task" }, {});
 		}
 
-		// wait for first task to start
-		await new Promise((r) => setTimeout(r, 200));
+		await started[0]?.promise;
+		// the worker has free slots and four ready executions, so a few polls would start a second
+		// execution if the limit did not hold. This wait cannot fail the test, only miss a violation
+		await new Promise((r) => setTimeout(r, 250));
 		expect(executionOrder).toEqual([0]);
 
-		// release first task, second should start
-		blockers.get(0)?.resolve();
-		await new Promise((r) => setTimeout(r, 500));
-		expect(executionOrder).toEqual([0, 1]);
-
-		// release remaining tasks
-		for (let i = 1; i < 5; i++) {
-			blockers.get(i)?.resolve();
-			await new Promise((r) => setTimeout(r, 200));
+		// each release lets exactly the next one start
+		for (let i = 0; i < 4; i++) {
+			blockers[i]?.resolve();
+			await started[i + 1]?.promise;
+			expect(executionOrder).toEqual([...Array(i + 2).keys()]);
 		}
+		blockers[4]?.resolve();
+		await Promise.all(finished.map((deferred) => deferred.promise));
 
 		await orchestrator.stop();
 		await orchestrator.stopped;
 
-		// all tasks executed in order
+		expect(maxRunning).toBe(1);
 		expect(executionOrder).toEqual([0, 1, 2, 3, 4]);
 	}, 30000);
 
