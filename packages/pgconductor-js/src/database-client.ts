@@ -1082,7 +1082,8 @@ export class DatabaseClient {
 	/**
 	 * Dispatches claimed events and returns their ids. The events that matched listens are stored
 	 * as signals by a second statement, which locks the listening executions apart from the
-	 * waiting ones; a retried dispatch stores each once, by the event id.
+	 * waiting ones; a retried dispatch stores each once, by the event id. It also fires the
+	 * `unlistened` triggers of an event whose listeners all ended since the first statement.
 	 */
 	async dispatchCustomEvents(
 		args: DispatchCustomEventsArgs,
@@ -1093,8 +1094,9 @@ export class DatabaseClient {
 			...opts,
 		});
 		const listens = sources.flatMap((source) => source.listens);
+		const unlistened = sources.flatMap((source) => source.unlistened);
 		if (listens.length > 0)
-			await this.query(() => this.builder.buildDeliverListens(listens), {
+			await this.query(() => this.builder.buildDeliverListens(listens, unlistened), {
 				label: "deliverListens",
 				...opts,
 			});

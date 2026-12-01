@@ -14,9 +14,11 @@
 12 -config IgnoreUnlistened.cfg ListenDelivery.tla
 # mutation: listens match events created before them
 12 -config IgnoreCreatedAt.cfg ListenDelivery.tla
-# finding (current design): a listener that ends between the two dispatch statements gets nothing
-# and the unlistened trigger was skipped, so the event reaches no one. See README.md
-12 -config ListenerEnds.cfg ListenDelivery.tla
-# finding (current design): a dispatch retried after the listener got the event and ended sends
-# the event to the unlistened trigger too. See README.md
-12 -config RetryAfterDelivery.cfg ListenDelivery.tla
+# a listener that ends between the two dispatch statements: the event goes to the trigger
+0 -config ListenerEnds.cfg ListenDelivery.tla
+# a retry after the listener got the event and ended: the event does not go to the trigger too
+0 -config RetryAfterDelivery.cfg ListenDelivery.tla
+# mutation (the design before the fix): the event whose listener ends in between reaches no one
+12 -config NoDeferToDelivery.cfg ListenDelivery.tla
+# mutation: no pgconductor.listened step; a retry sends a delivered event to the trigger too
+12 -config NoListenedStep.cfg ListenDelivery.tla

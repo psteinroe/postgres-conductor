@@ -334,6 +334,10 @@ conductor.createTask(
 );
 ```
 
+Every event goes one way: to the executions listening for it, or to the `unlistened` triggers.
+An event whose listeners all end while it is dispatched goes to the triggers, and one delivered to
+a listener never goes to them, even when the dispatch is retried after the listener ended.
+
 `conductor.getExecution()`, `listExecutions()` and `ctx.listens` read the names of an
 execution's listens, in the order they were created, so others can see what it follows without
 copying the names into its state. `conductor.listListeners()` finds the open executions an event

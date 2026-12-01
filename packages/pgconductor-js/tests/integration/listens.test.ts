@@ -164,6 +164,89 @@ describe("Listens", () => {
 		expect(received).toHaveLength(1);
 	});
 
+	test("an event whose listener ends between the dispatch statements goes to unlistened triggers", async () => {
+		const { db, received, routed, command, idle, emit } = await setup(async () => {});
+		// The listener ends right before the second statement delivers to it
+		await db.sql.unsafe(`
+			alter function pgconductor._private_deliver_listens(jsonb, jsonb)
+				rename to _test_deliver_listens;
+			create function pgconductor._private_deliver_listens(
+				p_deliveries jsonb, p_unlistened jsonb default '[]'::jsonb
+			) returns void language plpgsql as $$
+			begin
+				perform pgconductor.cancel_execution(d.execution_id, 'ended')
+				from jsonb_to_recordset(p_deliveries) as d(execution_id uuid);
+				perform pgconductor._test_deliver_listens(p_deliveries, p_unlistened);
+			end;
+			$$;
+		`);
+
+		const id = await command("start", { thread: { event: message, filter: { thread: ["1"] } } });
+		await idle(id);
+		await emit("1", "while it ends");
+		await waitForCondition(() => routed.length === 1, 5000);
+		expect(routed).toEqual(["while it ends"]);
+		expect(received).toEqual([]);
+	});
+
+	test("a retried dispatch does not send an event delivered to a listener to unlistened triggers", async () => {
+		const { db, conductor, received, routed, command, idle, emit } = await setup(async () => {});
+		// The first attempt delivers to the listener, then fails; the listener ends before the retry
+		await db.sql.unsafe(`
+			alter function pgconductor._private_deliver_listens(jsonb, jsonb)
+				rename to _test_deliver_listens;
+			create table pgconductor._test_attempts (n int);
+			create function pgconductor._private_deliver_listens(
+				p_deliveries jsonb, p_unlistened jsonb default '[]'::jsonb
+			) returns void language plpgsql as $$
+			begin
+				perform pgconductor._test_deliver_listens(p_deliveries, p_unlistened);
+				if not exists (select 1 from pgconductor._test_attempts) then
+					insert into pgconductor._test_attempts values (1);
+					perform pgconductor.cancel_execution(d.execution_id, 'ended')
+					from jsonb_to_recordset(p_deliveries) as d(execution_id uuid);
+				end if;
+			end;
+			$$;
+		`);
+		const original = conductor.db.dispatchCustomEvents.bind(conductor.db);
+		let attempts = 0;
+		conductor.db.dispatchCustomEvents = async (args, opts) => {
+			const ids = await original(args, opts);
+			if (++attempts === 1) throw new Error("dispatch lost");
+			return ids;
+		};
+
+		const id = await command("start", { thread: { event: message, filter: { thread: ["1"] } } });
+		await idle(id);
+		const eventId = await emit("1", "delivered once");
+		await waitForCondition(async () => {
+			const [row] = await db.sql<{ last_error: string | null }[]>`
+				select last_error from pgconductor._private_executions where id = ${eventId}
+			`;
+			return row?.last_error === "dispatch lost";
+		}, 5000);
+		// past the retry backoff
+		await db.clock.advance("1m");
+		await waitForCondition(async () => {
+			const [row] = await db.sql<{ completed_at: Date | null }[]>`
+				select completed_at from pgconductor._private_executions where id = ${eventId}
+			`;
+			return row?.completed_at != null;
+		}, 10000);
+		expect(attempts).toBe(2);
+		const signals = await db.sql`
+			select 1 from pgconductor._private_execution_signals where id = ${eventId}
+		`;
+		expect(signals).toHaveLength(1);
+		const deliveries = await db.sql`
+			select 1 from pgconductor._private_executions where task_key = 'route'
+		`;
+		expect(deliveries).toHaveLength(0);
+		expect(routed).toEqual([]);
+		expect(received).toEqual([]);
+	});
+
 	test("listListeners finds the open executions an event would reach, with the listens it matches", async () => {
 		const { conductor, command, idle } = await setup(async (activation, ctx) => {
 			if (activation > 1) return;

@@ -11,10 +11,11 @@ Three promises, one model each:
    refused call (`PGC02`) names an open holder and writes nothing, and two calls never deadlock.
 3. `ListenDelivery.tla`: an event created after a listen of an open execution is stored as a
    signal in it, no listen gets an event created before it, and a task trigger with `unlistened`
-   gets no delivery for an event that matched a listen of an open execution.
+   gets no delivery for an event that matched a listen of an open execution. Every event reaches
+   its listeners or its `unlistened` triggers, never both.
 
 ```sh
-just verify keys-and-listens    # the models pass, the mutations and findings fail
+just verify keys-and-listens    # the models pass, the mutations fail
 ```
 
 ## ExecutionKeys
@@ -68,39 +69,33 @@ property that every call ends.
 | `Listen` | `ctx.listen()` / `signalWithStart({ listen })`: an `execution_listen` subscription with its `created_at` |
 | `End` | settlement or `cancel_execution()` ending the listener and deleting its subscriptions |
 | `Emit` | `emit_event()` inserting the dispatch execution |
-| `Dispatch` | `buildDispatchCustomEvents`: `listens` (`source.created_at > subscription.created_at`, execution open), `candidates` (skips an `unlistened` trigger when listens matched) and `inserted_destinations`, one statement that locks no listener |
-| `DeliverListens` | `buildDeliverListens` -> `_private_deliver_listens()`: `_private_lock_executions()`, then `_private_store_signal()` for each listener still open |
+| `Dispatch` | `buildDispatchCustomEvents`: `listens` (`source.created_at > subscription.created_at`, execution open); `candidates` skips an `unlistened` trigger when the event has a `pgconductor.listened` step and defers it when listens matched; `inserted_destinations` inserts the rest. One statement that locks no listener and returns the listens and deferred triggers |
+| `DeliverListens` | `buildDeliverListens` -> `_private_deliver_listens()`: `_private_lock_executions()`, `_private_store_signal()` for each listener still open, the `pgconductor.listened` step when one was open, and the deferred triggers when none was and no step exists |
 | `Settle` | the dispatch handler returns and settlement completes the dispatch execution |
 | `Retry` | a crash or lost response after either statement; the dispatch is retried from the first |
+| `RetryDeliver` | a lost response of the second statement; `query()` runs it again with the same arguments |
 
 `IgnoreUnlistened.cfg` inserts the trigger's delivery although a listen matched
 (`UnlistenedOnlyIfNoListener`). `IgnoreCreatedAt.cfg` drops the `created_at` comparison: a listen
 made after the emit gets the event (`NoEarlyDelivery`).
 
-Bounds: 1 event, 2 listeners, 1 `unlistened` trigger, at most 2 retries. 694 distinct states, plus
+`ListenerEnds.cfg` and `RetryAfterDelivery.cfg` check the two races below on their own, at the
+bounds that show them; `ListenDelivery.cfg` checks them with everything else.
+
+- `NoDeferToDelivery.cfg` is the design before the fix (`EventRouted`): x1 listens, the event is
+  emitted, `buildDispatchCustomEvents` matches x1's listen and skips the `unlistened` trigger, x1 is
+  cancelled or completes, `_private_deliver_listens()` skips x1 because it ended, and the dispatch
+  completes. The event reached no one, without any crash. `tests/integration/listens.test.ts`
+  ("an event whose listener ends between the dispatch statements ...") reproduces it by cancelling
+  the listener at the start of `_private_deliver_listens()`.
+- `NoListenedStep.cfg` drops the `pgconductor.listened` step (`NotRoutedTwice`): x1 gets the
+  event as a signal, the dispatch fails before settling, x1 ends, and the retried dispatch finds no
+  listen, so it inserts the `unlistened` trigger's delivery too. A lost response of the second
+  statement does the same through the deferred trigger. Reproduced by "a retried dispatch does not
+  send an event delivered to a listener to unlistened triggers".
+
+Bounds: 1 event, 2 listeners, 1 `unlistened` trigger, at most 2 retries. 878 distinct states, plus
 the liveness property that the dispatch completes.
-
-### Findings
-
-The docs describe `unlistened` as routing: "route an event to whoever handles it, and the rest to
-a default handler". The two statements of a dispatch decide the two halves on different snapshots,
-so an event can reach neither or both. Both checks fail on the current design and are kept in
-`checks` with exit 12:
-
-- `ListenerEnds.cfg` (`EventRouted`): x1 listens, the event is emitted, `buildDispatchCustomEvents`
-  matches x1's listen and skips the `unlistened` trigger, x1 is cancelled or completes,
-  `_private_deliver_listens()` skips x1 because it ended, and the dispatch completes. The event
-  reached no one. No crash is needed. Confirmed against the code with a throwaway integration test
-  that cancels the listener between `buildDispatchCustomEvents` and `buildDeliverListens`: no
-  signal row, no `route` execution.
-- `RetryAfterDelivery.cfg` (`NotRoutedTwice`): x1 gets the event as a signal, the dispatch's
-  worker crashes before settling it, x1 ends, and the retried dispatch finds no listen, so it
-  inserts the `unlistened` trigger's delivery too. This is within the documented at-least-once
-  fan-out, but the event is handled by both the listener and the default handler.
-
-Possible fixes: let `_private_deliver_listens()` (which holds the listeners' locks) insert the
-`unlistened` deliveries for events none of whose matched listeners is still open, and record in
-the dispatch's steps whether listens were matched, so a retry routes the same way.
 
 ## Left out
 
