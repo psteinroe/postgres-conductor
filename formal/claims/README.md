@@ -38,6 +38,44 @@ they were sent, and each one has the set `newer` of rows whose `claim_generation
 own (rows a later statement claimed). That is all `released_orphans` compares, and it keeps the
 state space finite.
 
+The attempt actions take the claim token `t` (`SaveStep(t)`, `Finish(t, out)`, `Resend(t)`,
+`Apply(kind, t, dup)`, `ReceiveReply(t)`, `LoseReply(t)`): a token names one attempt, its
+settlement and its step save. `everystate conform` finds an action in `Next` only under a
+quantifier over a constant set, so they range over `1..MaxTokens`; `TypeOK` fails if claims make
+more tokens than that, so the bound never hides a behaviour (each configuration has the same
+state count as without it).
+
+`covers` lists the functions and methods these actions stand for; `just verify-drift` flags a
+change to them that does not touch this directory.
+
+## Conformance and replay
+
+`packages/pgconductor-js/tests/integration/formal-claims.test.ts` runs two real orchestrators
+(one worker each, concurrency 1) on one execution and forces the model's steps on them:
+
+| Action | Driver |
+|---|---|
+| `ClaimStart(o)` | takes o's next `getExecutions` call when its held list and batch size (`full`) are the model's; a call that arrived before a step changed them is answered with nothing and never runs (a claim that never reached Postgres) |
+| `ClaimCommit(o, i, lost)` | runs the i-th held call on the code's `DatabaseClient`; its result reaches the worker, the call rejects after the commit (`lost`), or, after `ClaimGiveUp`, it goes nowhere |
+| `ClaimGiveUp(o)` | rejects o's live call before it ran: the statement commits later, at its `ClaimCommit` |
+| `Finish(t, out)` | opens the handler of claim t, which returns or (`retry`) calls `ctx.sleep(0)` and is released; waits until its `returnExecutions` call arrives |
+| `Apply("settle", t, dup)` | runs claim t's held settlement call (again, for `dup`) |
+| `ReceiveReply(t)` / `LoseReply(t)` | resolves or rejects the worker's settlement call; after a rejection `settleEach` sends it again, which `Resend(t)` waits for |
+| `Crash(o)` | stops answering o's calls and opening its handlers; its statements still run when the model says |
+| `RemoveBegin(o)` | holds o's orchestrator row `for no key update` and calls `_private_remove_orchestrators(p_id)`, which waits on it (claims' `for key share` still pass) |
+| `DeleteOwner(o)` / `Release(o)` | reads the state (nothing committed yet), lets the delete go and waits for the function; its release commits with it |
+
+Observed after each step, on the test's own connection: `status`, `lockedBy` and `token` of e1
+(claim tokens numbered in the order claims made them, as the model does). The conformance tests
+force three races (the late claim, recovery racing a claim with a late settlement of the
+recovered orchestrator, a settlement committing twice) and show each run is no behaviour of the
+mutation it rules out (`NoGeneration`, `SameSnapshot`, `NoClaimToken`). The replay tests run the
+`NoGeneration` counterexample on the fixed design (the real late claim keeps e1, and differs from
+the mutation's state at that step) and four seeded `-simulate` behaviours of `ClaimFencing.cfg`.
+Behaviours with `SaveStep` are skipped (a save the fence rejects makes the real attempt hang up
+as suspended, a step the model leaves out), and so are ones with a step between `DeleteOwner` and
+`Release` (the function releases right after its delete).
+
 ## Mutations
 
 | Config | Change | Exit | Counterexample |
@@ -58,9 +96,9 @@ newer claim") reproduces it against Postgres.
 
 | Config | Bounds | Distinct states |
 |---|---|---|
-| `ClaimFencing.cfg` | 1 execution, 2 orchestrators, 1 fault, 1 retry | 132,510 |
-| `TwoFaults.cfg` | 1 execution, 2 faults, 1 retry | 916,487 |
-| `TwoExecutions.cfg` | 2 executions, 1 fault, no retries, no late claims | 1,735,092 |
+| `ClaimFencing.cfg` | 1 execution, 2 orchestrators, 1 fault, 1 retry, 4 tokens | 132,510 |
+| `TwoFaults.cfg` | 1 execution, 2 faults, 1 retry, 5 tokens | 916,487 |
+| `TwoExecutions.cfg` | 2 executions, 1 fault, no retries, no late claims, 5 tokens | 1,735,092 |
 
 A fault is one of: a crash of p1, a lost claim or settlement response, a statement committing
 twice, a late claim. p2 (`Survivor`) never crashes and is never recovered as stale, so someone is
@@ -74,4 +112,4 @@ and a second `Worker` for the same orchestrator and queue (the orchestrator refu
 its workers, so the generation only grows). Claims stop once every execution completed (a
 reduction: they would claim nothing).
 
-Last checked against the code at 490a52a.
+Last checked against the code at 46e8842 (the fix, rebased; no product code changed since).

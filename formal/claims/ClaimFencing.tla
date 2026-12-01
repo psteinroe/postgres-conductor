@@ -35,6 +35,7 @@ CONSTANTS
   None,           \* no orchestrator (locked_by is null)
   MaxFaults,      \* bound on crashes, lost responses, duplicate commits and late claims
   MaxRetries,     \* bound on settlements that put an execution back (failed with retries left)
+  MaxTokens,      \* claim tokens the actions range over; TypeOK fails if claims make more
   UseClaimToken,  \* TRUE: settlement and saveStep also match claim_token (the code)
   UseOwnerLock,   \* TRUE: a claim locks its owner row for key share (the code)
   FreshRelease,   \* TRUE: recovery releases in a second statement with a new snapshot (the code)
@@ -76,6 +77,7 @@ TypeOK ==
   /\ status \in [Execs -> {"pending", "completed"}]
   /\ lockedBy \in [Execs -> Orchs \cup {None}]
   /\ token \in [Execs -> Tokens]
+  /\ nextToken <= MaxTokens
   /\ retries \in [Execs -> Nat]
   /\ registered \subseteq Orchs /\ alive \subseteq Orchs
   /\ held \in [Orchs -> [Execs -> Tokens]]
@@ -190,7 +192,7 @@ ClaimGiveUp(o) ==
 \* ctx.step() saving its result (saveStep), or SignalInbox acknowledging a signal: a write
 \* fenced by locked_by and claim_token (saveStep, acknowledgeSignals). It changes no row this
 \* model tracks; Apply records whether it passed the fence for a claim that is not current.
-SaveStep(a) ==
+SaveStepA(a) ==
   /\ a \in attempts /\ a.ph = "run" /\ a.o \in alive
   /\ LET m == [kind |-> "step", o |-> a.o, e |-> a.e, t |-> a.t, out |-> "completed"]
      IN /\ m \notin net
@@ -200,7 +202,7 @@ SaveStep(a) ==
 
 \* The handler ends; the flush sends the result to buildReturnExecutions. "retry" stands for a
 \* failure with attempts left (or a sleep): the execution becomes available again.
-Finish(a, out) ==
+FinishA(a, out) ==
   /\ a \in attempts /\ a.ph = "run" /\ a.o \in alive
   /\ out = "retry" => retries[a.e] < MaxRetries
   /\ attempts' = (attempts \ {a}) \cup {[a EXCEPT !.ph = "settling", !.out = out]}
@@ -212,7 +214,7 @@ SettleMsg(a, m) ==
   m.kind = "settle" /\ m.o = a.o /\ m.e = a.e /\ m.t = a.t
 
 \* query() retries a settlement whose connection failed: the same result is sent again.
-Resend(a) ==
+ResendA(a) ==
   /\ a \in attempts /\ a.ph = "settling" /\ a.o \in alive
   /\ ~\E m \in net \cup replies : SettleMsg(a, m)
   /\ net' = net \cup {[kind |-> "settle", o |-> a.o, e |-> a.e, t |-> a.t, out |-> a.out]}
@@ -221,7 +223,7 @@ Resend(a) ==
 
 \* The settlement's response arrived: this.release(id, claimToken) deletes the held entry only
 \* if it is still this attempt's token (a newer claim of the same execution stays held).
-ReceiveReply(m) ==
+ReceiveReplyM(m) ==
   /\ m \in replies
   /\ replies' = replies \ {m}
   /\ IF m.o \in alive
@@ -233,7 +235,7 @@ ReceiveReply(m) ==
                  srv, net, rmPhase, rmSnap, faults, staleWrite>>
 
 \* A settlement ran but its response was lost; Resend sends it again.
-LoseReply(m) ==
+LoseReplyM(m) ==
   /\ m \in replies
   /\ Fault
   /\ replies' = replies \ {m}
@@ -245,7 +247,7 @@ LoseReply(m) ==
 
 \* valid_results ... where e.locked_by = o and e.claim_token = r.claim_token for update of e.
 \* dup: a connection error left the original running beside the retry, so it runs again later.
-Apply(m, dup) ==
+ApplyM(m, dup) ==
   /\ m \in net
   /\ IF dup THEN Fault ELSE UNCHANGED faults
   /\ net' = IF dup THEN net ELSE net \ {m}
@@ -306,14 +308,27 @@ Release(o) ==
                  srv, net, replies, rmSnap, faults, staleWrite>>
 
 -----------------------------------------------------------------------------
+(* Actions by claim token                                                  *)
+(* A claim token names one attempt, its settlement and its step save, so   *)
+(* these actions take the token (a constant domain, which everystate       *)
+(* conform needs to find them in Next) instead of the record.              *)
+
+Claims == 1..MaxTokens
+
+SaveStep(t) == \E a \in attempts : a.t = t /\ SaveStepA(a)
+Finish(t, out) == \E a \in attempts : a.t = t /\ FinishA(a, out)
+Resend(t) == \E a \in attempts : a.t = t /\ ResendA(a)
+Apply(kind, t, dup) == \E m \in net : m.kind = kind /\ m.t = t /\ ApplyM(m, dup)
+ReceiveReply(t) == \E m \in replies : m.t = t /\ ReceiveReplyM(m)
+LoseReply(t) == \E m \in replies : m.t = t /\ LoseReplyM(m)
 
 Next ==
   \/ \E o \in Orchs : ClaimStart(o) \/ ClaimGiveUp(o)
                       \/ Crash(o) \/ RemoveBegin(o) \/ DeleteOwner(o) \/ Release(o)
-  \/ \E o \in Orchs, i \in 1..(MaxFaults + 1) : ClaimCommit(o, i, FALSE) \/ ClaimCommit(o, i, TRUE)
-  \/ \E a \in attempts : SaveStep(a) \/ Resend(a) \/ \E out \in Outcomes : Finish(a, out)
-  \/ \E m \in net : Apply(m, FALSE) \/ Apply(m, TRUE)
-  \/ \E m \in replies : ReceiveReply(m) \/ LoseReply(m)
+  \/ \E o \in Orchs, i \in 1..(MaxFaults + 1), lost \in BOOLEAN : ClaimCommit(o, i, lost)
+  \/ \E t \in Claims : SaveStep(t) \/ Resend(t) \/ ReceiveReply(t) \/ LoseReply(t)
+  \/ \E t \in Claims, out \in Outcomes : Finish(t, out)
+  \/ \E kind \in {"settle", "step"}, t \in Claims, dup \in BOOLEAN : Apply(kind, t, dup)
 
 \* Postgres runs every statement and grants every lock eventually; live workers keep polling,
 \* finish their attempts and retry settlements; a crashed orchestrator is found stale.
@@ -321,10 +336,10 @@ Fairness ==
   /\ \A o \in Orchs : WF_vars(ClaimStart(o)) /\ SF_vars(DeleteOwner(o))
                       /\ WF_vars(Release(o)) /\ WF_vars(o \notin alive /\ RemoveBegin(o))
   /\ \A o \in Orchs, i \in 1..(MaxFaults + 1) : WF_vars(ClaimCommit(o, i, FALSE))
-  /\ WF_vars(\E a \in attempts : Resend(a))
-  /\ WF_vars(\E a \in attempts : \E out \in Outcomes : Finish(a, out))
-  /\ WF_vars(\E m \in net : Apply(m, FALSE))
-  /\ WF_vars(\E m \in replies : ReceiveReply(m))
+  /\ WF_vars(\E t \in Claims : Resend(t))
+  /\ WF_vars(\E t \in Claims, out \in Outcomes : Finish(t, out))
+  /\ WF_vars(\E kind \in {"settle", "step"}, t \in Claims : Apply(kind, t, FALSE))
+  /\ WF_vars(\E t \in Claims : ReceiveReply(t))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
