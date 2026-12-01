@@ -29,8 +29,8 @@ export class MockDatabaseClient implements IDatabaseClient {
 	returnExecutions = vi.fn(async (_results) => {});
 	removeExecutions = vi.fn(async () => false);
 	failUnregisteredExecutions = vi.fn(async () => false);
-	registerWorker = vi.fn(async () => {});
-	scheduleCronExecution = vi.fn(async () => {});
+	registerWorker = vi.fn(async (): Promise<string[]> => []);
+	scheduleCronExecution = vi.fn(async () => true);
 	unscheduleCronExecution = vi.fn(async () => {});
 	scheduleNextCronExecution = vi.fn(async () => {});
 	invoke = vi.fn(async () => "mock-id");

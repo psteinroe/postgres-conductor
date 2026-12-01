@@ -7,9 +7,9 @@ Promises (AGENTS.md, Cron Schedules):
    memoized under the `pgconductor.next-occurrence` step in the same statement, so retries, lost
    responses and crashes neither break nor fork the chain.
 2. After a schedule is removed (registration dropping a static cron, `_private_unschedule()`) or
-   replaced (`_private_schedule()`, i.e. `ctx.schedule()`), no occurrence of the old definition
-   starts a successor, no occurrence that ran is deleted, and on removal every live occurrence of
-   it is cancelled (suspended) or flagged (running).
+   replaced (`_private_schedule()`, i.e. `ctx.schedule()`, or registration changing a static cron),
+   no occurrence of the old definition starts a successor, no occurrence that ran is deleted, and on
+   removal every live occurrence of it is cancelled (failed or flagged).
 
 ```sh
 just verify cron
@@ -36,14 +36,19 @@ just verify cron
 | `ScheduleNextLost` | the same function committing with its response lost, retried by `query()` with the worker signal |
 | `Settle` | `buildReturnExecutions`: completed, failed (a cancelled row fails whatever the result) or suspended (sleep, wait, retry: available again with its steps) |
 | `Crash`, `Recover` | an orchestrator dying, `_private_remove_orchestrators()` releasing its rows (a lost claim response released by `released_orphans` takes the same path) |
-| `Start` | the caller computing the new first `run_at` with `nextCronOccurrence()`: `registerWorker`, `ctx.schedule()`, nothing for `ctx.unschedule()` |
-| `Lock` | queue row `for update`; registration then runs its upsert of the cron schedules (`on conflict ... do update`, no `is_available` condition) |
+| `Start` | the caller computing the new first slot with `nextCronOccurrence()`: `registerWorker` in `worker.ts`, `ctx.schedule()`, nothing for `ctx.unschedule()` |
+| `RetrySlot` | the slot is taken (`Taken`): registration returns its dedupe key, `_private_schedule()` returns false, both before changing anything, and the caller computes the next slot (`MAX_SLOT_RETRIES`) |
+| `Lock` | queue row `for update`, then registration locks the rows of its slots and upserts them; `_private_schedule()` locks the schedule's live rows |
 | `DeleteSnap`, `DeleteApply` | the `removed` CTE delete of pending occurrences without steps: its snapshot, then the rows it deletes (a row claimed meanwhile fails the `is_available` recheck; the `not exists (steps)` subquery is evaluated against the snapshot) |
-| `ReplaceInsert` | `_private_schedule()`'s upsert (`do update ... where e.is_available`) and commit |
-| `CancelSnap`, `CancelApply` | `perform cancel_execution(e.id) ... where e.is_available` (snapshot), then `cancel_execution()` locking and re-reading each row: a pending one fails, a running one is flagged |
-| `FlagSnap`, `FlagApply` | `update ... set cancelled = true where locked_by is not null` (snapshot, then the recheck on the rows it updates), then the commit |
+| `ReplaceInsert` | `_private_schedule()`'s upsert and commit |
+| `CancelSnap`, `CancelApply` | `perform cancel_execution(e.id)` for every live old occurrence (snapshot), then `cancel_execution()` locking and re-reading each row: a pending one fails, a running one is flagged |
+| `FlagSnap`, `FlagApply` | only with `CancelInOne = FALSE`, the code before the fix: `cancel_execution()` only for available rows, then `update ... set cancelled = true where locked_by is not null` |
 
-Rows the remover inserted are invisible to others and rows it inserted or updated are skipped by
+`Taken` is, for registration, an occurrence at the computed slot that was claimed, ran (has its
+step) or ended; for a replacement, such an occurrence at that slot or later (the old chain got
+there first, and its successor would not see the new occurrence as later).
+
+Rows the remover inserted are invisible to others and rows it inserted or locked are skipped by
 claims (`rins`, `rlocked`) until it commits. An occurrence's definition (`def`) stands for its
 cron expression and payload; a removed static schedule's rows are those whose cron is not in the
 registration (`(task_key, name, cron_expression) not in ...`), a replaced dynamic schedule's rows
@@ -53,53 +58,37 @@ are those whose dedupe key differs from the new one.
 
 | Config | Exit | Result (states) |
 |---|---|---|
-| `CronChain.cfg` | 0 | replacing a dynamic schedule keeps every promise (643,272 generated, 261,472 distinct) |
-| `RemovalFixed.cfg` | 0 | every removal kind with the proposed fix (`CancelInOne`) (1,917,760 generated, 786,346 distinct) |
-| `RemovalGap.cfg` | 12 | finding 1, `OldCancelled` |
-| `ClockRaceReplace.cfg` | 12 | finding 2, `ChainIntact` |
-| `ClockRaceRegister.cfg` | 12 | finding 3, `ChainIntact` |
+| `CronChain.cfg` | 0 | every removal kind, the clock free to pass the computed slot (2,728,697 generated, 1,038,490 distinct) |
+| `RemovalGap.cfg` | 12 | the code before the fix (`CancelInOne = FALSE`). `OldCancelled`: `ctx.unschedule()` locks the queue row, the delete takes its snapshot, a worker claims occurrence 1, the delete and the `cancel_execution()` statement skip it (claimed), the flag statement's snapshot sees it locked, stale recovery releases it, the flag update rechecks `locked_by is not null` and skips it. It stays available and uncancelled, and its next claim starts a successor of the removed schedule |
+| `ClockRaceReplace.cfg` | 12 | the code before the fix (`RetryTakenSlot = FALSE`). `ChainIntact`: `ctx.schedule()` computes slot 1, slot 1 comes due and is claimed, the delete skips it, the upsert changes nothing (`where e.is_available`); the old chain continues |
+| `ClockRaceRegister.cfg` | 12 | the code before the fix (`RetryTakenSlot = FALSE`). `ChainIntact`: registration computes slot 1, whose occurrence is running and stored its successor; the upsert moves it to the new cron, the cleanup deletes its successor (old cron, no steps); once it ends no occurrence is left |
 | `NoQueueLock.cfg` | 12 | mutation: no queue row lock in `_private_schedule_next_occurrence()`. `NoRanDeleted`: the delete takes its snapshot, a worker claims the occurrence, stores its successor and step and suspends, and the delete removes the occurrence that ran (its step is not in the snapshot) |
 | `NoLaterGuard.cfg` | 12 | mutation: no "later scheduled time" guard. `AtMostOnePending`: `ctx.schedule()` replaces while an occurrence runs, and the running occurrence then inserts the old successor next to the new occurrence |
 | `SuccessorAfter.cfg` | 12 | mutation: successor inserted after the handler. `ChainIntact`: the handler fails permanently and the schedule has no occurrence left |
 
-## Findings
+## Findings (fixed in this PR)
 
-1. **A removal misses an occurrence released while it runs** (`RemovalGap.cfg`;
-   `_private_unschedule()` and `_private_register_worker()`). The cancel statement selects only
-   `is_available` rows and the flag statement only `locked_by is not null` rows, in separate
-   statements. An occurrence that is running when `cancel_execution()`'s statement takes its
-   snapshot and released (stale recovery, `released_orphans` after a lost claim response) before
-   the flag statement updates it matches neither. The removal commits with it available and not
-   cancelled; if it had not stored its step yet, its next claim inserts a successor and the removed
-   schedule runs on forever. Confirmed against Postgres: a transaction holding the claimed row,
-   releasing it and committing while `_private_unschedule()` waits on it leaves the row
-   `is_available` and not cancelled, and `_private_schedule_next_occurrence()` on its next claim
-   inserts `dynamic::nightly::<next>`. `RemovalFixed.cfg` passes with one statement calling
-   `cancel_execution()` for every live occurrence (it locks and re-reads each row, failing a pending
-   one and flagging a running one).
-2. **`ctx.schedule()` can lose its replacement** (`ClockRaceReplace.cfg`). The caller computes the
-   first `run_at` before `_private_schedule()` runs. When the old occurrence with that same
-   timestamp comes due and is claimed in between, the delete skips it (`dedupe_key <> p_dedupe_key`)
-   and the upsert changes nothing (`where e.is_available`); the running old occurrence then
-   continues the chain with the old cron and payload (or, if it stored its successor first, the
-   delete removes that successor and the chain ends).
-3. **Registration can end a changed static schedule** (`ClockRaceRegister.cfg`). Same window for
-   `registerWorker`: when the occurrence whose timestamp the new cron computed is already running
-   and stored its successor, the upsert (no `is_available` condition) moves the running row to the
-   new cron, and the cleanup deletes its successor (old cron, no steps). The running row has its
-   step, so no successor follows: the schedule has no occurrence until the next registration.
-   Confirmed against Postgres by calling `_private_register_worker()` with the running row's
-   dedupe key and a new cron: only the running row is left.
+1. **A removal missed an occurrence released while it ran** (`RemovalGap.cfg`). Fixed: one
+   statement calls `cancel_execution()` for every live old occurrence.
+2. **`ctx.schedule()` could lose its replacement** (`ClockRaceReplace.cfg`). Fixed:
+   `_private_schedule()` locks the schedule's live occurrences and returns false without changes
+   when an occurrence at the computed slot or later was claimed, ran or ended; `ctx.schedule()`
+   retries with the next slot. Checking only the computed slot is not enough: the model then finds
+   a slot the old chain has passed, whose running occurrence inserts its successor next to the new
+   one, and a suspended occurrence that ran being moved to the new definition.
+3. **Registration could end a changed static schedule** (`ClockRaceRegister.cfg`). Fixed:
+   registration locks the rows of its slots and returns the dedupe keys of those claimed, run or
+   ended without changing anything; the worker retries with the next slots.
 
-Findings 2 and 3 need the clock to reach the computed slot between the caller's
-`nextCronOccurrence()` and the statement (`ClockRace`), and old and new crons sharing that
-time; `CronChain.cfg` excludes it.
+Each has an integration test in `tests/integration/cron-scheduling.test.ts` ("the slot a removal or
+replacement computed is taken meanwhile") that fails against the code before the fix.
 
 ## Bounds and what is left out
 
 One schedule, slots 1..3 plus a horizon slot that is never due, two workers, one removal or
-replacement, at most one crash, each occurrence suspends at most once. Left out: several schedules,
-`ctx.unschedule()` racing `ctx.schedule()`, dynamic schedules removed by registration, payload and
-metadata copies, result waiters and `onSettled` of removed rows, time windows, retention.
+replacement (with its retries), at most one crash, each occurrence suspends at most once. Left out:
+several schedules, `ctx.unschedule()` racing `ctx.schedule()`, dynamic schedules removed by
+registration, payload and metadata copies, result waiters and `onSettled` of removed rows, time
+windows, retention, running out of `MAX_SLOT_RETRIES`.
 
-Last checked against the code at b5e7858.
+Last checked against the code at the head of this PR (see the PR for the sha).

@@ -30,7 +30,9 @@ CONSTANTS
   UseLaterGuard,   \* TRUE: it inserts nothing when a later occurrence is live (the code)
   SuccessorFirst,  \* TRUE: the worker inserts the successor before the handler runs (the code)
   ClockRace,       \* TRUE: the clock may pass nslot before the remover's insert runs
-  CancelInOne      \* TRUE: the fix: one cancel_execution() statement for every live old occurrence
+  CancelInOne,     \* TRUE: one cancel_execution() statement for every live old occurrence (the code)
+  RetryTakenSlot   \* TRUE: a claimed or ended occurrence at nslot changes nothing and the caller
+                   \*   retries with the next slot (the code)
 
 None == "none"
 Slots == 1..(MaxSlot + 1)
@@ -231,21 +233,46 @@ Start(k) ==
   /\ UNCHANGED <<now, st, def, step, ran, cancelled, owner, att, wph, wslot, crashed, snap,
                  rins, rlocked, ranDeleted>>
 
+\* An occurrence that was claimed, ended, or ran (it stored its successor) and is suspended.
+Used(s) == st[s] /= "none" /\ ~(st[s] = "pending" /\ ~step[s])
+
+\* Registration: the occurrence of nslot was used. A replacement: an occurrence at nslot or later
+\* was used, so the slot is not later than every occurrence of the old chain that may still insert
+\* a successor.
+Taken ==
+  IF rkind = "replace" THEN \E l \in Slots : l >= nslot /\ Used(l) ELSE Used(nslot)
+
 \* The queue row for update. Registration then upserts the new definition's occurrence:
 \* on conflict it updates the existing row whatever its state.
 Lock ==
   /\ rem = "computed"
+  /\ ~(RetryTakenSlot /\ rkind \in {"register", "replace"} /\ Taken)
   /\ rem' = "locked"
-  /\ IF rkind = "register"
-       THEN /\ def' = [def EXCEPT ![nslot] = "new"]
+  /\ CASE rkind = "register" ->
+            /\ def' = [def EXCEPT ![nslot] = "new"]
             /\ rlocked' = {nslot}
             /\ IF st[nslot] = "none"
                  THEN /\ st' = [st EXCEPT ![nslot] = "pending"]
                       /\ rins' = {nslot}
                  ELSE UNCHANGED <<st, rins>>
-       ELSE UNCHANGED <<st, def, rins, rlocked>>
+       [] rkind = "replace" /\ RetryTakenSlot ->
+            \* every occurrence of the schedule is locked; claims skip the available ones
+            /\ rlocked' = {s \in Slots : st[s] = "pending"}
+            /\ UNCHANGED <<st, def, rins>>
+       [] OTHER -> UNCHANGED <<st, def, rins, rlocked>>
   /\ UNCHANGED <<now, step, ran, cancelled, owner, att, wph, wslot, crashed, rkind, nslot, snap,
                  ranDeleted>>
+
+\* With RetryTakenSlot, registration and _private_schedule() lock the row of nslot (for update)
+\* after the queue row, and a claimed or ended one changes nothing: the function returns the taken
+\* slot (registerWorker's text[], _private_schedule()'s false) and the caller (worker.ts register,
+\* ctx.schedule()) computes the next slot and calls again.
+RetrySlot ==
+  /\ rem = "computed" /\ rkind \in {"register", "replace"}
+  /\ RetryTakenSlot /\ Taken
+  /\ nslot' = nslot + 1
+  /\ UNCHANGED <<now, st, def, step, ran, cancelled, owner, att, wph, wslot, crashed, rem, rkind,
+                 snap, rins, rlocked, ranDeleted>>
 
 \* The old definition's rows, as the remover's statements select them.
 Old(s) == IF rkind = "replace" THEN s /= nslot ELSE def[s] = "old"
@@ -283,8 +310,9 @@ ReplaceInsert ==
        [] st[nslot] = "pending" ->
             /\ def' = [def EXCEPT ![nslot] = "new"] /\ st' = st
        [] OTHER -> UNCHANGED <<st, def>>
+  /\ rins' = {} /\ rlocked' = {}
   /\ UNCHANGED <<now, step, ran, cancelled, owner, att, wph, wslot, crashed, rkind, nslot, snap,
-                 rins, rlocked, ranDeleted>>
+                 ranDeleted>>
 
 \* Removal: perform cancel_execution(e.id) for the old rows that are available in its
 \* snapshot (with CancelInOne: every live old row) ...
@@ -325,7 +353,7 @@ FlagApply ==
                  ranDeleted>>
 
 RemoverStep ==
-  Lock \/ DeleteSnap \/ DeleteApply \/ ReplaceInsert \/ CancelSnap \/ CancelApply
+  RetrySlot \/ Lock \/ DeleteSnap \/ DeleteApply \/ ReplaceInsert \/ CancelSnap \/ CancelApply
   \/ FlagSnap \/ FlagApply
 
 -----------------------------------------------------------------------------

@@ -1284,4 +1284,186 @@ describe("Cron Scheduling", () => {
 			await db.destroy();
 		}, 30000);
 	});
+
+	describe("the slot a removal or replacement computed is taken meanwhile", () => {
+		const slot = new Date("2024-01-01T12:01:00Z");
+		const nextSlot = new Date("2024-01-01T12:02:00Z");
+		const seconds = (date: Date) => date.getTime() / 1000;
+
+		// The occurrence of `slot` is running and stored its successor at `nextSlot`
+		async function runningWithSuccessor(
+			db: TestDatabase,
+			prefix: string,
+			payload: { version?: number },
+		) {
+			const [running] = await db.sql<{ id: string }[]>`
+				insert into pgconductor._private_executions (
+					task_key, queue, payload, dedupe_key, cron_expression, run_at, locked_by, locked_at,
+					claim_token, attempts
+				)
+				values (
+					'report', 'default', ${db.sql.json(payload)},
+					${`${prefix}::${seconds(slot)}`}, '* * * * *', ${slot.toISOString()}::timestamptz,
+					gen_random_uuid(), now(), gen_random_uuid(), 1
+				)
+				returning id
+			`;
+			if (!running) throw new Error("no occurrence");
+			await db.sql`
+				insert into pgconductor._private_steps (execution_id, queue, key, result)
+				values (${running.id}::uuid, 'default', 'pgconductor.next-occurrence', '{}'::jsonb)
+			`;
+			await db.sql`
+				insert into pgconductor._private_executions (
+					task_key, queue, payload, dedupe_key, cron_expression, run_at
+				)
+				values (
+					'report', 'default', ${db.sql.json(payload)},
+					${`${prefix}::${seconds(nextSlot)}`}, '* * * * *', ${nextSlot.toISOString()}::timestamptz
+				)
+			`;
+			return running.id;
+		}
+
+		async function occurrences(db: TestDatabase) {
+			return db.sql<
+				{ run_at: Date; available: boolean; cancelled: boolean; cron: string; payload: unknown }[]
+			>`
+				select run_at, is_available as available, cancelled, cron_expression as cron, payload
+				from pgconductor._private_executions
+				where task_key = 'report' and failed_at is null and completed_at is null
+				order by run_at
+			`;
+		}
+
+		test("ctx.schedule() moves on to the next slot", async () => {
+			const db = await pool.child();
+			await db.clock.set(new Date("2024-01-01T12:00:30Z"));
+			const conductor = Conductor.create({
+				sql: db.sql,
+				clock: db.clock,
+				tasks: TaskSchemas.fromSchema([
+					defineTask({ name: "report", payload: z.object({ version: z.number() }) }),
+					defineTask({ name: "planner" }),
+				]),
+				context: {},
+			});
+			await conductor.ensureInstalled();
+			await runningWithSuccessor(db, "dynamic::nightly", { version: 1 });
+			const report = conductor.createTask({ name: "report" }, { invocable: true }, async () => {});
+			const planner = conductor.createTask(
+				{ name: "planner" },
+				{ invocable: true },
+				async (_event, ctx) => {
+					// computes `slot`, whose occurrence is already running
+					await ctx.schedule({ name: "report" }, "nightly", { cron: "* * * * *" }, { version: 2 });
+				},
+			);
+			await conductor.invoke({ name: "planner" }, {});
+			await Orchestrator.create({ conductor, tasks: [report, planner] }).drain();
+
+			// the replacement takes the next slot instead of deleting it and placing nothing
+			expect(await occurrences(db)).toEqual([
+				{
+					run_at: slot,
+					available: false,
+					cancelled: false,
+					cron: "* * * * *",
+					payload: { version: 1 },
+				},
+				{
+					run_at: nextSlot,
+					available: true,
+					cancelled: false,
+					cron: "* * * * *",
+					payload: { version: 2 },
+				},
+			]);
+			await db.destroy();
+		}, 30000);
+
+		test("registration moves a changed static schedule on to the next slot", async () => {
+			const db = await pool.child();
+			await db.clock.set(new Date("2024-01-01T12:00:30Z"));
+			const conductor = Conductor.create({
+				sql: db.sql,
+				clock: db.clock,
+				tasks: TaskSchemas.fromSchema([defineTask({ name: "report" })]),
+				context: {},
+			});
+			await conductor.ensureInstalled();
+			await runningWithSuccessor(db, "scheduled::every-minute", {});
+			// a new cron with the same times: registration computes `slot`
+			const report = conductor.createTask(
+				{ name: "report" },
+				[{ invocable: true }, { cron: "*/1 * * * *", name: "every-minute" }],
+				async () => {},
+			);
+			await Orchestrator.create({ conductor, tasks: [report] }).drain();
+
+			// the running occurrence of the old cron is cancelled and the new cron owns the next slot,
+			// instead of the running one moving to the new cron and its successor being deleted
+			expect(await occurrences(db)).toEqual([
+				{ run_at: slot, available: false, cancelled: true, cron: "* * * * *", payload: {} },
+				{ run_at: nextSlot, available: true, cancelled: false, cron: "*/1 * * * *", payload: {} },
+			]);
+			await db.destroy();
+		}, 30000);
+
+		test("unschedule fails an occurrence released while it runs", async () => {
+			const db = await pool.child();
+			await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+			const [occurrence] = await db.sql<{ id: string }[]>`
+				insert into pgconductor._private_executions (
+					task_key, queue, dedupe_key, cron_expression, run_at, locked_by, locked_at, attempts
+				)
+				values (
+					'report', 'default', 'dynamic::nightly::1000', '* * * * *', now(), gen_random_uuid(),
+					now(), 1
+				)
+				returning id
+			`;
+			if (!occurrence) throw new Error("no occurrence");
+			const releaseSql = postgres(db.url, { max: 1 });
+			const observer = postgres(db.url, { max: 1 });
+			try {
+				let unscheduling: Promise<void> | undefined;
+				// stale recovery: holds the claimed row, releases it once unschedule waits for it
+				await releaseSql.begin(async (sql) => {
+					await sql`
+						select 1 from pgconductor._private_executions where id = ${occurrence.id}::uuid for update
+					`;
+					unscheduling = db.client.unscheduleCronExecution({
+						taskKey: "report",
+						queue: "default",
+						scheduleName: "nightly",
+					});
+					await waitForCondition(async () => {
+						const rows = await observer`
+							select 1 from pg_stat_activity
+							where datname = current_database() and cardinality(pg_blocking_pids(pid)) > 0
+						`;
+						return rows.length > 0;
+					});
+					await sql`
+						update pgconductor._private_executions set locked_by = null, locked_at = null
+						where id = ${occurrence.id}::uuid
+					`;
+				});
+				if (!unscheduling) throw new Error("unschedule did not start");
+				await unscheduling;
+			} finally {
+				await releaseSql.end();
+				await observer.end();
+			}
+
+			// neither left available nor uncancelled: its next claim would start a successor
+			const [row] = await db.sql<{ failed: boolean; last_error: string | null }[]>`
+				select failed_at is not null as failed, last_error
+				from pgconductor._private_executions where id = ${occurrence.id}::uuid
+			`;
+			expect(row).toEqual({ failed: true, last_error: "Schedule removed" });
+			await db.destroy();
+		}, 30000);
+	});
 });

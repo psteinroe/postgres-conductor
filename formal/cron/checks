@@ -1,17 +1,13 @@
-# the design keeps the promise when a dynamic schedule is replaced (_private_schedule)
+# the design keeps the promise: every removal kind, with the clock racing the remover
 0 -workers auto CronChain.tla
-# the proposed fix of the removal finding passes with every removal kind
-0 -workers auto -config RemovalFixed.cfg CronChain.tla
-# finding: removals (_private_unschedule, registration) as the code runs them. An occurrence
-# released (crash recovery, a lost claim) after the cancel_execution() statement's snapshot is
-# skipped by the flag statement's locked_by recheck, and its next claim starts a successor of the
-# removed schedule
+# mutation (the code before the fix): removals cancel and flag in two statements; an occurrence
+# released in between (crash recovery, a lost claim) is missed and its next claim starts a successor
 12 -workers auto -config RemovalGap.cfg CronChain.tla
-# finding: ctx.schedule() computes run_at before _private_schedule() runs; when the occurrence
-# with that timestamp is claimed first, the replacement is lost
+# mutation (the code before the fix): ctx.schedule() upserts a slot whose occurrence was claimed
+# meanwhile, and the replacement is lost
 12 -workers auto -config ClockRaceReplace.cfg CronChain.tla
-# finding: registration computes run_at before it runs; when the occurrence with that timestamp is
-# running, the upsert moves it to the new cron and the delete removes its successor
+# mutation (the code before the fix): registration upserts a running occurrence to the new cron and
+# deletes its successor
 12 -workers auto -config ClockRaceRegister.cfg CronChain.tla
 # mutation: _private_schedule_next_occurrence() without the queue row lock
 12 -workers auto -config NoQueueLock.cfg CronChain.tla

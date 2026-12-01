@@ -12,7 +12,7 @@ import type {
 	JsonValue,
 	OnSettledSpec,
 } from "./database-client.js";
-import { nextCronOccurrence } from "./lib/cron.js";
+import { MAX_SLOT_RETRIES, nextCronOccurrence } from "./lib/cron.js";
 import type { Clock } from "./lib/clock.js";
 import type {
 	TaskDefinition,
@@ -913,23 +913,33 @@ export class TaskContext<
 			throw new Error("cron expression is required");
 		}
 
-		const nextTimestamp = nextCronOccurrence(options.cron, this.#opts.clock.now());
 		const queue = task.queue || "default";
 		await checkPayload(this.#opts.taskDefinitions || [], { name: task.name, queue }, payload);
+		const metadata = await this.childMetadata(options.metadata);
 
-		await this.#opts.db.scheduleCronExecution({
-			spec: {
-				task_key: task.name,
-				queue,
-				payload,
-				run_at: nextTimestamp,
-				cron_expression: options.cron,
-				priority: options.priority || null,
-				group: options.group || null,
-				metadata: await this.childMetadata(options.metadata),
-			},
-			scheduleName,
-		});
+		// The old chain may have claimed the first slot or a later one by the time the replacement
+		// runs (it came due meanwhile): nothing changes then, and the replacement moves on to the
+		// next slot
+		let after = this.#opts.clock.now();
+		for (let attempt = 0; attempt <= MAX_SLOT_RETRIES; attempt++) {
+			const nextTimestamp = nextCronOccurrence(options.cron, after);
+			const placed = await this.#opts.db.scheduleCronExecution({
+				spec: {
+					task_key: task.name,
+					queue,
+					payload,
+					run_at: nextTimestamp,
+					cron_expression: options.cron,
+					priority: options.priority || null,
+					group: options.group || null,
+					metadata,
+				},
+				scheduleName,
+			});
+			if (placed) return;
+			after = nextTimestamp;
+		}
+		throw new Error(`schedule ${scheduleName}: every slot tried was taken`);
 	}
 
 	async unschedule<TName extends TaskName<Tasks>, TQueue extends string = "default">(

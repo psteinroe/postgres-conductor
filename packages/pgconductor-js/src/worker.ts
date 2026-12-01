@@ -13,7 +13,7 @@ import { waitFor } from "./lib/wait-for.js";
 import { mapConcurrent } from "./lib/map-concurrent.js";
 import { Deferred } from "./lib/deferred.js";
 import { BatchingAsyncQueue } from "./lib/batching-async-queue.js";
-import { nextCronOccurrence } from "./lib/cron.js";
+import { MAX_SLOT_RETRIES, nextCronOccurrence } from "./lib/cron.js";
 import { Clock } from "./lib/clock.js";
 import { WindowChecker } from "./lib/window-checker.js";
 import {
@@ -349,22 +349,24 @@ export class Worker<
 
 		const allTasks = Array.from(this.tasks.values());
 
-		const cronSchedules: ExecutionSpec[] = allTasks.flatMap((task) =>
+		const cronTriggers = allTasks.flatMap((task) =>
 			task.triggers
 				.filter((t): t is { cron: string; name: string; group?: string } => "cron" in t)
-				.map((trigger) => {
-					const nextTimestamp = nextCronOccurrence(trigger.cron, this.clock.now());
-					const timestampSeconds = Math.floor(nextTimestamp.getTime() / 1000);
-					return {
-						task_key: task.name,
-						queue: this.queueName,
-						run_at: nextTimestamp,
-						dedupe_key: `scheduled::${trigger.name}::${timestampSeconds}`,
-						cron_expression: trigger.cron,
-						group: trigger.group || null,
-					};
-				}),
+				.map((trigger) => ({ task, trigger, after: this.clock.now() })),
 		);
+		const cronSchedules = (): ExecutionSpec[] =>
+			cronTriggers.map(({ task, trigger, after }) => {
+				const nextTimestamp = nextCronOccurrence(trigger.cron, after);
+				const timestampSeconds = Math.floor(nextTimestamp.getTime() / 1000);
+				return {
+					task_key: task.name,
+					queue: this.queueName,
+					run_at: nextTimestamp,
+					dedupe_key: `scheduled::${trigger.name}::${timestampSeconds}`,
+					cron_expression: trigger.cron,
+					group: trigger.group || null,
+				};
+			});
 
 		const eventSubscriptions: EventSubscriptionSpec[] = allTasks.flatMap((task) =>
 			(task.eventTriggers ?? []).map((spec) => ({
@@ -377,15 +379,31 @@ export class Worker<
 			})),
 		);
 
-		await this.db.registerWorker(
-			{
-				queueName: this.queueName,
-				taskSpecs,
-				cronSchedules,
-				eventSubscriptions,
-			},
-			{ signal: this.signal },
-		);
+		// A schedule's first slot may be claimed or ended by the time registration runs (the slot
+		// came due meanwhile): registration then changes nothing and returns the taken slots, which
+		// move on to their next occurrence
+		for (let attempt = 0; ; attempt++) {
+			const specs = cronSchedules();
+			const taken = await this.db.registerWorker(
+				{
+					queueName: this.queueName,
+					taskSpecs,
+					cronSchedules: specs,
+					eventSubscriptions,
+				},
+				{ signal: this.signal },
+			);
+			if (taken.length === 0) return;
+			if (attempt >= MAX_SLOT_RETRIES) {
+				throw new Error(`cron slots ${taken.join(", ")} stay taken; registration gave up`);
+			}
+			specs.forEach((spec, index) => {
+				const entry = cronTriggers[index];
+				if (entry && spec.run_at && spec.dedupe_key && taken.includes(spec.dedupe_key)) {
+					entry.after = spec.run_at;
+				}
+			});
+		}
 	}
 
 	// --- Stage 1: Fetch executions from database ---
