@@ -1,0 +1,18 @@
+# breaking migrations: the design keeps the promise
+0 BreakingMigration.tla
+# mutation: applyMigration checks for older orchestrators without the share lock on the table
+12 -config NoShareLock.cfg BreakingMigration.tla
+# mutation: the wait sweeps once, so an older orchestrator restarted meanwhile is never signalled
+13 -config SweepOnce.cfg BreakingMigration.tla
+# stale recovery at the default ratio (staleAfterMs = 6 intervals), round trips within a tick
+0 StaleRecovery.tla
+# mutation: staleAfterMs = 1 interval
+12 -config OneInterval.cfg StaleRecovery.tla
+# mutation: an orchestrator may recover others right after it registers
+12 -config RecoverAtStart.cfg StaleRecovery.tla
+# finding: staleAfterMs = 2 intervals, the minimum the constructor accepts, recovers a live
+# orchestrator after a short outage the recovering orchestrator never hit
+12 -config MinStaleAfter.cfg StaleRecovery.tla
+# finding: with round trips up to one interval (not "slow" in runHeartbeats), even the default
+# 6 intervals recover a live orchestrator after an outage the recovering one never hit
+12 -config SlowRoundTrips.cfg StaleRecovery.tla
