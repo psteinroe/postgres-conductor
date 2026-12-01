@@ -881,7 +881,24 @@ describe("waitForEvent", () => {
 			if (!executionId) throw new Error("invoke did not return an execution id");
 			executions.set(id, executionId);
 		}
-		await waiting(database, ids.length);
+		// The worker runs one execution at a time, so on a slow machine the first wait can time
+		// out before the last one starts: wait until each one waits or has its outcome instead of
+		// for all of them to wait at once
+		await until(async () => {
+			const [row] = await database.sql<{ n: number }[]>`
+				select count(*)::int as n
+				from pgconductor._private_executions e
+				where e.id = any(${[...executions.values()]}::uuid[])
+					and (
+						(e.locked_by is null and e.waiting_step_key = 'race:' || (e.payload->>'id'))
+						or exists (
+							select 1 from pgconductor._private_steps s
+							where s.execution_id = e.id and s.key = 'race:' || (e.payload->>'id')
+						)
+					)
+			`;
+			return row?.n === ids.length;
+		});
 		await sleep(250);
 		await conductor.emit("wait.order", { id: "racer", kind: "match" });
 		await until(async () => outcomes.length === ids.length);

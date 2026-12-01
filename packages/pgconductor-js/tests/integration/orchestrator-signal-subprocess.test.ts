@@ -219,16 +219,10 @@ import { Conductor } from "../src/conductor";
 import { Orchestrator } from "../src/orchestrator";
 import { defineTask } from "../src/task-definition";
 import { TaskSchemas } from "../src/schemas";
-import { z } from "zod";
 import postgres from "postgres";
 
 const sql = postgres("${db.url}");
-
-const taskDefinition = defineTask({
-	name: "idle-task",
-	payload: z.object({}),
-});
-
+const taskDefinition = defineTask({ name: "slow-stop-task" });
 const conductor = Conductor.create({
 	sql,
 	tasks: TaskSchemas.fromSchema([taskDefinition]),
@@ -236,28 +230,23 @@ const conductor = Conductor.create({
 });
 await conductor.ensureInstalled();
 
-const task = conductor.createTask(
-	taskDefinition,
-	{ invocable: true },
-	async (event, _ctx) => {
-		// No-op task
-	},
-);
+const task = conductor.createTask(taskDefinition, { invocable: true }, async (_event, ctx) => {
+	console.log("HANDLER_STARTED");
+	await new Promise((resolve) => ctx.signal.addEventListener("abort", resolve, { once: true }));
+	console.log("HANDLER_ABORTED");
+	// Keeps the graceful shutdown waiting while the duplicate signals arrive
+	await new Promise((r) => setTimeout(r, 1000));
+});
 
-const orch = Orchestrator.create({ conductor, tasks: [task] });
-
-console.log("ORCHESTRATOR_STARTED");
-
+const orch = Orchestrator.create({
+	conductor,
+	tasks: [task],
+	defaultWorker: { pollIntervalMs: 50 },
+});
+await conductor.invoke(taskDefinition, {});
 await orch.run();
-
 console.log("ORCHESTRATOR_STOPPED");
-
 await sql.end();
-
-console.log("SQL_ENDED");
-
-// Give event loop time to drain before forcing exit
-await new Promise((r) => setTimeout(r, 100));
 process.exit(0);
 `,
 	);
@@ -266,57 +255,39 @@ process.exit(0);
 		stdio: ["ignore", "pipe", "pipe"],
 		env: process.env,
 	});
-
 	let stdout = "";
 	child.stdout?.on("data", (data) => {
 		stdout += data.toString();
 	});
+	const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+		child.on("exit", (code, signal) => resolve({ code, signal })),
+	);
+	async function output(text: string) {
+		const deadline = Date.now() + 15_000;
+		while (!stdout.includes(text)) {
+			if (Date.now() > deadline) throw new Error(`no ${text}: ${stdout}`);
+			await new Promise((r) => setTimeout(r, 20));
+		}
+	}
+	try {
+		await output("HANDLER_STARTED");
+		child.kill("SIGTERM");
+		// The shutdown is under way: signals other than a second SIGINT or SIGTERM are ignored
+		await output("HANDLER_ABORTED");
+		child.kill("SIGHUP");
+		child.kill("SIGUSR2");
+		child.kill("SIGHUP");
 
-	// Wait for startup
-	await new Promise<void>((resolve, reject) => {
-		const timeout = setTimeout(() => {
-			child.kill("SIGKILL");
-			reject(new Error("Timeout waiting for orchestrator to start"));
-		}, 10000);
-
-		const checkInterval = setInterval(() => {
-			if (stdout.includes("ORCHESTRATOR_STARTED")) {
-				clearTimeout(timeout);
-				clearInterval(checkInterval);
-				resolve();
-			}
-		}, 100);
-	});
-
-	await new Promise((r) => setTimeout(r, 500));
-
-	// Send first signal
-	child.kill("SIGTERM");
-
-	// Immediately send second signal (should be ignored due to isShuttingDown)
-	await new Promise((r) => setTimeout(r, 50));
-	child.kill("SIGINT");
-
-	// Wait for process to exit
-	await new Promise<void>((resolve, reject) => {
-		const timeout = setTimeout(() => {
-			child.kill("SIGKILL");
-			reject(
-				new Error(`Process did not exit within 10s after duplicate signals.\nStdout: ${stdout}`),
-			);
-		}, 10000);
-
-		child.on("exit", () => {
-			clearTimeout(timeout);
-			resolve();
-		});
-	});
-
-	// Should still shutdown gracefully
-	expect(stdout).toContain("ORCHESTRATOR_STOPPED");
-
-	// Cleanup
-	unlinkSync(scriptPath);
+		const exit = await Promise.race([
+			exited,
+			new Promise<"running">((r) => setTimeout(() => r("running"), 10_000)),
+		]);
+		expect(exit).toEqual({ code: 0, signal: null });
+		expect(stdout).toContain("ORCHESTRATOR_STOPPED");
+	} finally {
+		child.kill("SIGKILL");
+		unlinkSync(scriptPath);
+	}
 }, 30000);
 
 test("long-running task with checkpoint exits quickly on signal", async () => {
