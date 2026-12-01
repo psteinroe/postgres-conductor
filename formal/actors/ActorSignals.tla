@@ -20,7 +20,7 @@
 (* locked (or rechecked, EvalPlanQual) later, and a sender holding the row *)
 (* lock may commit in between.                                             *)
 (***************************************************************************)
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS
   Handled,           \* names the actor registers ctx.onSignal handlers for (signal_names)
@@ -30,7 +30,8 @@ CONSTANTS
   IdleRequeue,       \* TRUE: idle results go through signal_requeued (the code)
   WakeIdle,          \* TRUE: _private_store_signal() wakes an unlocked idle actor (the code)
   DueDelayedAnySeq,  \* TRUE: the running poll reads every due delayed signal, whatever its seq (the code)
-  HonorFinal         \* TRUE: signal_requeued skips final results, from ctx.complete() (the code)
+  HonorFinal,        \* TRUE: signal_requeued skips final results, from ctx.complete() (the code)
+  Alarms             \* ctx.setAlarm() distances an activation may choose, in ticks from its return
 
 \* Two signals: "a" for n1, sent at once; "b" for n2, sent with { at: Delay["b"] }.
 Signals == {"a", "b"}
@@ -39,6 +40,8 @@ Delay == [s \in Signals |-> IF s = "a" THEN 0 ELSE 2]
 
 INF == MaxTime + 1       \* 'infinity'::timestamptz
 None == "none"
+\* reschedule_in_ms of an idle result, in ticks; INF without an alarm
+AlarmIn == Alarms \cup {INF}
 
 Min(x, y) == IF x <= y THEN x ELSE y
 MinOf(S) == IF S = {} THEN INF ELSE CHOOSE x \in S : \A y \in S : x <= y
@@ -59,11 +62,11 @@ VARIABLES
   delivered,    \* delivered_at is set
   \* worker
   phase,        \* "none" | "claiming" | "running" | "returned" | "settling"
-  inbox,        \* SignalInbox: ids received (pushed) in this attempt
-  handled,      \* SignalInbox: received signals whose handler returned, or that had no handler
+  inbox,        \* SignalInbox queue: ids received in this attempt, in the order they were pushed
+  handled,      \* SignalInbox: how many of them were handled (acknowledged or skipped), in order
   handler,      \* the signal whose handler runs and is not acknowledged yet, or None
   result,       \* None | "idle" | "final" | "retry" | "failed"
-  alarm,        \* ctx.setAlarm() of the activation, INF without one
+  alarm,        \* reschedule_in_ms of an idle result, in ticks (INF: none)
   \* statement snapshots
   snapNow,      \* now_ts / claim_clock of the claim or settlement in progress
   snapCand,     \* claim: the row is a candidate in the snapshot
@@ -77,6 +80,8 @@ vars == <<now, faults, ended, locked, idle, runAt, stored, seq, deliverAt, deliv
           phase, inbox, handler, handled, result, alarm, snapNow, snapCand, snapSigs,
           snapCount, snapUnd, completeSettled>>
 
+InboxSet == {inbox[i] : i \in 1..Len(inbox)}
+
 TypeOK ==
   /\ now \in 0..MaxTime /\ faults \in 0..MaxFaults
   /\ ended \in {"open", "completed", "failed"}
@@ -85,21 +90,23 @@ TypeOK ==
   /\ seq \in [Signals -> 0..Cardinality(Signals)]
   /\ deliverAt \in [Signals -> 0..MaxTime]
   /\ phase \in {"none", "claiming", "running", "returned", "settling"}
-  /\ inbox \subseteq stored /\ handled \subseteq inbox
+  /\ Len(inbox) <= Cardinality(Signals) /\ InboxSet \subseteq stored
+  /\ Cardinality(InboxSet) = Len(inbox)
+  /\ handled \in 0..Len(inbox)
   /\ handler \in Signals \cup {None}
   /\ result \in {None, "idle", "final", "retry", "failed"}
-  /\ alarm \in 0..INF /\ snapNow \in 0..MaxTime
+  /\ alarm \in AlarmIn /\ snapNow \in 0..MaxTime
   /\ snapCand \in BOOLEAN /\ snapSigs \subseteq Signals
   /\ snapCount \in 0..Cardinality(Signals) /\ snapUnd \subseteq Signals
   /\ completeSettled \in BOOLEAN
 
 Init ==
-  \* signalWithStart() inserted the actor; it is due at once
+  \* conductor.invoke() inserted the actor; it is due at once
   /\ now = 0 /\ faults = 0
   /\ ended = "open" /\ locked = FALSE /\ idle = FALSE /\ runAt = 0
   /\ stored = {} /\ seq = [s \in Signals |-> 0] /\ deliverAt = [s \in Signals |-> 0]
   /\ delivered = {}
-  /\ phase = "none" /\ inbox = {} /\ handled = {} /\ handler = None
+  /\ phase = "none" /\ inbox = <<>> /\ handled = 0 /\ handler = None
   /\ result = None /\ alarm = INF
   /\ snapNow = 0 /\ snapCand = FALSE /\ snapSigs = {} /\ snapCount = 0 /\ snapUnd = {}
   /\ completeSettled = FALSE
@@ -108,9 +115,15 @@ Due(s) == deliverAt[s] = 0 \/ deliverAt[s] <= now
 \* The worker holds the row (claimed, not settled); otherwise a lock is a dead worker's
 Holds == phase \in {"running", "returned", "settling"}
 \* SignalInbox.afterSeq: the highest seq received
-AfterSeq == Max0({seq[s] : s \in inbox})
+AfterSeq == Max0({seq[s] : s \in InboxSet})
 \* unconstrained_candidates: is_available, run_at <= now_ts, run_at < infinity
 Claimable(t) == ~locked /\ ended = "open" /\ runAt <= t /\ runAt < INF
+\* Claims and polls return signals ordered by seq, and SignalInbox.push queues them in that order
+BySeq(S) == CHOOSE q \in [1..Cardinality(S) -> S] :
+              \A i, j \in 1..Cardinality(S) : i < j => seq[q[i]] < seq[q[j]]
+\* SignalInbox.consume takes the queue in order, one signal at a time
+Next1 == inbox[handled + 1]
+CanConsume == phase = "running" /\ handler = None /\ handled < Len(inbox)
 
 WorkerVars == <<phase, inbox, handler, handled, result, alarm>>
 SnapVars == <<snapNow, snapCand, snapSigs, snapCount, snapUnd>>
@@ -152,12 +165,12 @@ ClaimBegin ==
 
 \* `for update skip locked` rechecks the newest row version (is_available, run_at <= now_ts)
 \* and `claimed` locks it and clears waiting_step_key. The signals returned are the snapshot's,
-\* which prime the SignalInbox before the handler runs.
+\* in seq order, which prime the SignalInbox before the handler runs.
 ClaimLock ==
   /\ phase = "claiming"
   /\ IF snapCand /\ Claimable(snapNow)
        THEN /\ locked' = TRUE /\ idle' = FALSE
-            /\ phase' = "running" /\ inbox' = snapSigs /\ handled' = {} /\ handler' = None
+            /\ phase' = "running" /\ inbox' = BySeq(snapSigs) /\ handled' = 0 /\ handler' = None
        ELSE /\ phase' = "none"
             /\ UNCHANGED <<locked, idle, inbox, handled, handler>>
   /\ UNCHANGED <<now, faults, ended, runAt, stored, seq, deliverAt, delivered,
@@ -167,61 +180,81 @@ ClaimLock ==
 \* delayed signal whatever its seq, until delivered; SignalInbox.push skips ids it received.
 Poll ==
   /\ phase = "running"
-  /\ LET new == {s \in stored \ delivered :
-                   IF deliverAt[s] = 0 THEN seq[s] > AfterSeq
-                   ELSE deliverAt[s] <= now /\ (DueDelayedAnySeq \/ seq[s] > AfterSeq)}
-     IN /\ ~(new \subseteq inbox)
-        /\ inbox' = inbox \cup new
+  /\ LET read == {s \in stored \ delivered :
+                    IF deliverAt[s] = 0 THEN seq[s] > AfterSeq
+                    ELSE deliverAt[s] <= now /\ (DueDelayedAnySeq \/ seq[s] > AfterSeq)}
+         new == read \ InboxSet
+     IN /\ new /= {}
+        /\ inbox' = inbox \o BySeq(new)
   /\ UNCHANGED <<now, faults, ended, locked, idle, runAt, stored, seq, deliverAt, delivered,
                  phase, handler, handled, result, alarm, SnapVars, completeSettled>>
 
-\* SignalInbox.consume: starts the handler of a received signal, one at a time
+\* SignalInbox.consume: starts the handler of the next signal in the queue
 StartHandler(s) ==
-  /\ phase = "running" /\ handler = None
-  /\ s \in inbox \ handled /\ Name[s] \in Handled
+  /\ CanConsume /\ s = Next1 /\ Name[s] \in Handled
   /\ handler' = s
   /\ UNCHANGED <<now, faults, ended, locked, idle, runAt, stored, seq, deliverAt, delivered,
                  phase, inbox, handled, result, alarm, SnapVars, completeSettled>>
 
 \* SignalInbox.consume: a signal whose name has no handler is skipped and stays undelivered
 Skip(s) ==
-  /\ phase = "running" /\ handler = None
-  /\ s \in inbox \ handled /\ Name[s] \notin Handled
-  /\ handled' = handled \cup {s}
+  /\ CanConsume /\ s = Next1 /\ Name[s] \notin Handled
+  /\ handled' = handled + 1
   /\ UNCHANGED <<now, faults, ended, locked, idle, runAt, stored, seq, deliverAt, delivered,
                  phase, inbox, handler, result, alarm, SnapVars, completeSettled>>
 
-\* The handler returned; opts.ack sets delivered_at, fenced by the claim token
+\* The handler returned; opts.ack sets delivered_at, fenced by the claim token. A handler still
+\* running when the activation completed or threw finishes too: the worker waits for it
+\* (signals.close({ drain: false })) before it reports the result.
 Ack ==
-  /\ phase = "running" /\ handler /= None
+  /\ phase \in {"running", "returned"} /\ handler /= None
   /\ delivered' = delivered \cup {handler}
-  /\ handled' = handled \cup {handler}
+  /\ handled' = handled + 1
   /\ handler' = None
   /\ UNCHANGED <<now, faults, ended, locked, idle, runAt, stored, seq, deliverAt,
                  phase, inbox, result, alarm, SnapVars, completeSettled>>
 
-\* ctx.untilIdle(): whenQuiet, fn, stopIfQuiet; the activation returns, the worker closes the
-\* inbox without draining (signals read later are ignored) and reports `idle` with the alarm.
-Return ==
-  /\ phase = "running" /\ handler = None /\ inbox \subseteq handled
-  /\ phase' = "returned" /\ result' = "idle"
-  /\ alarm' \in {INF} \cup {t \in (now + 1)..MaxTime : TRUE}
+\* ctx.setAlarm() and ctx.untilIdle(): whenQuiet, fn, stopIfQuiet; the activation returns, the
+\* worker closes the inbox without draining (signals read later are ignored) and reports `idle`
+\* with reschedule_in_ms = the alarm's distance from now (0 when it passed).
+Return(a) ==
+  /\ phase = "running" /\ handler = None /\ handled = Len(inbox)
+  /\ phase' = "returned" /\ result' = "idle" /\ alarm' = a
   /\ UNCHANGED <<now, faults, ended, locked, idle, runAt, stored, seq, deliverAt, delivered,
                  inbox, handler, handled, SnapVars, completeSettled>>
 
-\* ctx.complete(): aborts with reason `completed` at any point, also from a running handler,
-\* whose signal stays unacknowledged; the worker reports a `completed` result with final: true.
+\* ctx.complete() in the activation: aborts with reason `completed`; a running handler finishes
+\* (Ack) before the worker reports a `completed` result with final: true.
 Complete ==
   /\ phase = "running"
+  /\ phase' = "returned" /\ result' = "final"
+  /\ UNCHANGED <<now, faults, ended, locked, idle, runAt, stored, seq, deliverAt, delivered,
+                 inbox, handler, handled, alarm, SnapVars, completeSettled>>
+
+\* ctx.complete() inside the running handler: it hangs up (hangUpSignalHandler), so its signal
+\* is never acknowledged
+CompleteInHandler ==
+  /\ phase = "running" /\ handler /= None
   /\ phase' = "returned" /\ result' = "final" /\ handler' = None
   /\ UNCHANGED <<now, faults, ended, locked, idle, runAt, stored, seq, deliverAt, delivered,
                  inbox, handled, alarm, SnapVars, completeSettled>>
 
-\* The activation throws: `failed` (retried) or `permanently_failed`
-Fail ==
-  /\ phase = "running"
-  /\ \/ faults < MaxFaults /\ result' = "retry" /\ faults' = faults + 1
-     \/ result' = "failed" /\ UNCHANGED faults
+\* r = "retry": `failed` with attempts left; r = "failed": `permanently_failed`
+Outcome(r) ==
+  \/ r = "retry" /\ faults < MaxFaults /\ result' = "retry" /\ faults' = faults + 1
+  \/ r = "failed" /\ result' = "failed" /\ UNCHANGED faults
+
+\* The activation throws; a running handler finishes first (Ack)
+Fail(r) ==
+  /\ phase = "running" /\ Outcome(r)
+  /\ phase' = "returned"
+  /\ UNCHANGED <<now, ended, locked, idle, runAt, stored, seq, deliverAt, delivered,
+                 inbox, handler, handled, alarm, SnapVars, completeSettled>>
+
+\* The running handler throws: SignalInbox.fail, the attempt aborts as `signal-failed` and the
+\* signal stays undelivered
+HandlerFails(r) ==
+  /\ phase = "running" /\ handler /= None /\ Outcome(r)
   /\ phase' = "returned" /\ handler' = None
   /\ UNCHANGED <<now, ended, locked, idle, runAt, stored, seq, deliverAt, delivered,
                  inbox, handled, alarm, SnapVars, completeSettled>>
@@ -229,7 +262,7 @@ Fail ==
 \* buildReturnExecutions starts: now_ts and the snapshot (the unlocked signal_count, the
 \* undelivered signals)
 SettleBegin ==
-  /\ phase = "returned"
+  /\ phase = "returned" /\ handler = None
   /\ phase' = "settling"
   /\ snapNow' = now /\ snapCount' = Cardinality(stored) /\ snapUnd' = stored \ delivered
   /\ UNCHANGED <<now, faults, ended, locked, idle, runAt, stored, seq, deliverAt, delivered,
@@ -238,8 +271,9 @@ SettleBegin ==
 \* valid_results locks the row (for update) and reads signal_count from it. signal_requeued:
 \* the locked count exceeds the snapshot's, or a due undelivered signal is named in
 \* signal_names, unless the result is final. Then updated_signal_requeued (run at once),
-\* updated_idle (attempts 0, 'pgconductor.idle', run_at = least(alarm, next delayed signal)),
-\* the completion, the retry or the failure.
+\* updated_idle (attempts 0, 'pgconductor.idle', run_at = least(now_ts + reschedule_in_ms,
+\* next delayed signal)), the completion, the retry (its backoff is shorter than a tick) or the
+\* failure.
 Settle ==
   /\ phase = "settling"
   /\ LET dueUnd == \E s \in snapUnd :
@@ -247,12 +281,13 @@ Settle ==
          checked == \/ result = "idle" /\ IdleRequeue
                     \/ result = "final" /\ ~HonorFinal
          requeue == checked /\ (Cardinality(stored) > snapCount \/ dueUnd)
+         alarmAt == IF alarm = INF THEN INF ELSE Min(snapNow + alarm, INF)
          nextDelayed == MinOf({deliverAt[s] : s \in {x \in snapUnd : deliverAt[x] > snapNow}})
      IN CASE requeue ->
                /\ locked' = FALSE /\ idle' = FALSE /\ runAt' = snapNow
                /\ UNCHANGED ended
           [] result = "idle" ->
-               /\ locked' = FALSE /\ idle' = TRUE /\ runAt' = Min(alarm, nextDelayed)
+               /\ locked' = FALSE /\ idle' = TRUE /\ runAt' = Min(alarmAt, nextDelayed)
                /\ UNCHANGED ended
           [] result = "final" ->
                /\ ended' = "completed" /\ locked' = FALSE
@@ -264,17 +299,19 @@ Settle ==
                /\ ended' = "failed" /\ locked' = FALSE
                /\ UNCHANGED <<idle, runAt>>
   /\ completeSettled' = (completeSettled \/ result = "final")
-  /\ phase' = "none" /\ inbox' = {} /\ handled' = {} /\ handler' = None /\ result' = None
-  /\ UNCHANGED <<now, faults, stored, seq, deliverAt, delivered, alarm, SnapVars>>
+  /\ phase' = "none" /\ inbox' = <<>> /\ handled' = 0 /\ handler' = None /\ result' = None
+  /\ alarm' = INF
+  /\ UNCHANGED <<now, faults, stored, seq, deliverAt, delivered, SnapVars>>
 
 \* The worker process dies, also with a handler that ran but was not acknowledged, or after a
 \* claim or settlement whose response was lost. The row stays locked by the dead orchestrator.
 Crash ==
   /\ phase /= "none" /\ faults < MaxFaults
   /\ faults' = faults + 1
-  /\ phase' = "none" /\ inbox' = {} /\ handled' = {} /\ handler' = None /\ result' = None
+  /\ phase' = "none" /\ inbox' = <<>> /\ handled' = 0 /\ handler' = None /\ result' = None
+  /\ alarm' = INF
   /\ UNCHANGED <<now, ended, locked, idle, runAt, stored, seq, deliverAt, delivered,
-                 alarm, SnapVars, completeSettled>>
+                 SnapVars, completeSettled>>
 
 \* _private_remove_orchestrators() (stale recovery), or released_orphans of the next claim:
 \* locked_by = null, run_at unchanged.
@@ -285,8 +322,10 @@ Release ==
                  WorkerVars, SnapVars, completeSettled>>
 
 Next ==
-  \/ Tick \/ ClaimBegin \/ ClaimLock \/ Poll \/ Ack \/ Return \/ Complete \/ Fail
+  \/ Tick \/ ClaimBegin \/ ClaimLock \/ Poll \/ Ack \/ Complete \/ CompleteInHandler
   \/ SettleBegin \/ Settle \/ Crash \/ Release
+  \/ \E a \in AlarmIn : Return(a)
+  \/ \E r \in {"retry", "failed"} : Fail(r) \/ HandlerFails(r)
   \/ \E s \in Signals : Send(s) \/ StartHandler(s) \/ Skip(s)
 
 \* Senders, ctx.complete(), failures and crashes are the environment: not fair. An activation
@@ -296,7 +335,7 @@ Spec ==
   /\ WF_vars(Tick) /\ WF_vars(ClaimBegin) /\ WF_vars(ClaimLock) /\ WF_vars(Poll)
   /\ WF_vars(Ack) /\ WF_vars(SettleBegin) /\ WF_vars(Settle) /\ WF_vars(Release)
   /\ \A s \in Signals : WF_vars(StartHandler(s)) /\ WF_vars(Skip(s))
-  /\ (IF FairReturn THEN WF_vars(Return) ELSE TRUE)
+  /\ (IF FairReturn THEN WF_vars(\E a \in AlarmIn : Return(a)) ELSE TRUE)
 
 \* 3. ctx.complete() is final
 CompleteIsFinal == completeSettled => ended = "completed"
