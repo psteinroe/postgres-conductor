@@ -91,4 +91,4 @@ several schedules, `ctx.unschedule()` racing `ctx.schedule()`, dynamic schedules
 registration, payload and metadata copies, result waiters and `onSettled` of removed rows, time
 windows, retention, running out of `MAX_SLOT_RETRIES`.
 
-Last checked against the code at the head of this PR (see the PR for the sha).
+Last checked against the code at 9a77958.
