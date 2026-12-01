@@ -1,0 +1,12 @@
+# the design keeps the promise, with and without a timeout
+0 ResultWaits.tla
+0 -config NoTimeout.cfg ResultWaits.tla
+# mutation: result_waiters read from the statement snapshot instead of the locked row
+12 -config SnapshotWaiters.cfg ResultWaits.tla
+13 -config SnapshotWaitersNoTimeout.cfg ResultWaits.tla
+# mutation: the race locks the waiter before the awaited executions (lock cycle with settlement)
+12 -config WaiterFirst.cfg ResultWaits.tla
+# mutation: an outcome after the deadline is stored
+12 -config NoExpiryCheck.cfg ResultWaits.tla
+# mutation: a settled race does not remove its result_waiters entries
+12 -config NoCleanup.cfg ResultWaits.tla
