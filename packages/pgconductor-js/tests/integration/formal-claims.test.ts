@@ -199,7 +199,7 @@ describe("ClaimFencing", () => {
 				defaultWorker: { pollIntervalMs: 20, flushIntervalMs: 10, concurrency: 1 },
 				// neither heartbeats nor stale recovery of their own during a test
 				heartbeatIntervalMs: 60_000,
-				staleAfterMs: 120_000,
+				staleAfterMs: 240_000,
 				handleSignals: false,
 			});
 			orchestrators.set(o, orchestrator);

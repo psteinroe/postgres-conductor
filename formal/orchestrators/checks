@@ -1,0 +1,22 @@
+# breaking migrations: the design keeps the promise
+0 BreakingMigration.tla
+# mutation: applyMigration checks for older orchestrators without the share lock on the table
+12 -config NoShareLock.cfg BreakingMigration.tla
+# mutation: the wait sweeps once, so an older orchestrator restarted meanwhile is never signalled
+13 -config SweepOnce.cfg BreakingMigration.tla
+# stale recovery (the cycle rule): default ratio with a crash and liveness, fast round trips
+0 StaleRecovery.tla
+# the cycle rule with round trips up to the heartbeat's deadline, at the default and the least ratio
+0 -workers auto -config CycleDefault.cfg StaleRecovery.tla
+0 -workers auto -config CycleMinRatio.cfg StaleRecovery.tla
+# mutation: the cycle rule without the recovery deadline
+12 -workers auto -config NoRecoveryDeadline.cfg StaleRecovery.tla
+# mutation: the earlier rule (round trip > interval is slow) at the new least ratio
+12 -workers auto -config TripMinRatio.cfg StaleRecovery.tla
+# the earlier code: default ratio with round trips up to an interval, and its least ratio (2)
+12 -config SlowRoundTrips.cfg StaleRecovery.tla
+12 -config MinStaleAfter.cfg StaleRecovery.tla
+# mutation: staleAfterMs = 1 interval
+12 -config OneInterval.cfg StaleRecovery.tla
+# mutation: an orchestrator may recover others right after it registers
+12 -config RecoverAtStart.cfg StaleRecovery.tla

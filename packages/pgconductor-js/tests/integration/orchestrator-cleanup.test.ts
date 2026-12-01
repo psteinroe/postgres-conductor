@@ -422,25 +422,26 @@ test("the heartbeat interval and the stale age are options", async () => {
 			conductor,
 			tasks: [task],
 			heartbeatIntervalMs: 1000,
-			staleAfterMs: 1500,
+			staleAfterMs: 3000,
 		}),
-	).toThrow("staleAfterMs (1500) must be at least twice heartbeatIntervalMs (1000)");
+	).toThrow("staleAfterMs (3000) must be at least 4 times heartbeatIntervalMs (1000)");
 
 	vi.useFakeTimers();
 	const orch = Orchestrator.create({
 		conductor,
 		tasks: [task],
 		heartbeatIntervalMs: 1000,
-		staleAfterMs: 3000,
+		// Fake time moves while a query runs here, so a cycle may take well over the interval
+		staleAfterMs: 9000,
 	});
 	await startWithFakeTimers(orch);
-	await advance(db, 3000);
+	await advance(db, 9000);
 
 	await conductor.invoke(taskDefinition, {});
 	const crashedId = await claimAsCrashedOrchestrator(db, "orphaned-task");
-	await missHeartbeats(db, crashedId, 3);
+	await missHeartbeats(db, crashedId, 9);
 	// with the defaults this takes over 30 seconds
-	await advance(db, 10_000, () => runs > 0);
+	await advance(db, 15_000, () => runs > 0);
 	expect(runs).toBe(1);
 
 	await orch.stop();
@@ -490,6 +491,99 @@ test("after missing heartbeats an orchestrator waits the stale age before recove
 
 	await advance(db, 20_000, () => runs > 0);
 	expect(runs).toBe(1);
+
+	await orch.stop();
+});
+
+test("a heartbeat cycle longer than a third of the stale age makes an orchestrator wait the stale age", async () => {
+	const db = await pool.child();
+	databases.push(db);
+
+	const taskDefinition = defineTask({ name: "orphaned-task" });
+	const conductor = Conductor.create({
+		sql: db.sql,
+		tasks: TaskSchemas.fromSchema([taskDefinition]),
+		context: {},
+	});
+	await conductor.ensureInstalled();
+
+	let runs = 0;
+	const task = conductor.createTask(taskDefinition, { invocable: true }, async () => {
+		runs++;
+	});
+
+	// Round trips the length of which the heartbeat connection needs while the database is slow
+	let slowHeartbeats = 0;
+	const heartbeat = DatabaseClient.prototype.orchestratorHeartbeat;
+	vi.spyOn(DatabaseClient.prototype, "orchestratorHeartbeat").mockImplementation(
+		async function (this: DatabaseClient, args, opts) {
+			if (slowHeartbeats > 0) {
+				slowHeartbeats--;
+				await new Promise((resolve) => setTimeout(resolve, 3000));
+			}
+			return heartbeat.call(this, args, opts);
+		},
+	);
+
+	vi.useFakeTimers();
+	const orch = Orchestrator.create({ conductor, tasks: [task] });
+	await startWithFakeTimers(orch);
+	await advance(db, 30_000);
+
+	// Each round trip is shorter than the interval, but the cycle from sending the first to the reply
+	// of the second takes 3s + 5s + 3s, more than a third of the stale age (10s)
+	slowHeartbeats = 2;
+	await advance(db, 20_000, () => slowHeartbeats === 0);
+	await advance(db, 4000);
+
+	await conductor.invoke(taskDefinition, {});
+	const crashedId = await claimAsCrashedOrchestrator(db, "orphaned-task");
+	await missHeartbeats(db, crashedId, 60);
+	await advance(db, 20_000);
+	expect(runs).toBe(0);
+
+	await advance(db, 20_000, () => runs > 0);
+	expect(runs).toBe(1);
+
+	await orch.stop();
+});
+
+test("the recovery after a heartbeat is cancelled a third of the stale age after the heartbeat was sent", async () => {
+	const db = await pool.child();
+	databases.push(db);
+
+	const taskDefinition = defineTask({ name: "idle-task" });
+	const conductor = Conductor.create({
+		sql: db.sql,
+		tasks: TaskSchemas.fromSchema([taskDefinition]),
+		context: {},
+	});
+	await conductor.ensureInstalled();
+	const task = conductor.createTask(taskDefinition, { invocable: true }, async () => {});
+
+	const deadlines: AbortSignal[] = [];
+	const recover = DatabaseClient.prototype.recoverStaleOrchestrators;
+	vi.spyOn(DatabaseClient.prototype, "recoverStaleOrchestrators").mockImplementation(
+		async function (this: DatabaseClient, args, opts) {
+			if (opts?.deadline) deadlines.push(opts.deadline);
+			return recover.call(this, args, opts);
+		},
+	);
+
+	// Real timers: the deadline is an AbortSignal.timeout(), which fake timers do not reach
+	const orch = Orchestrator.create({
+		conductor,
+		tasks: [task],
+		heartbeatIntervalMs: 200,
+		staleAfterMs: 3000,
+	});
+	await orch.start();
+	while (deadlines.length === 0) await new Promise((resolve) => setTimeout(resolve, 20));
+	const [deadline] = deadlines;
+	expect(deadline?.aborted).toBe(false);
+
+	await new Promise((resolve) => setTimeout(resolve, 1100));
+	expect(deadline?.aborted).toBe(true);
 
 	await orch.stop();
 });
@@ -606,6 +700,10 @@ test.each(["stop()", "a shutdown signal"])(
 		expect(locked.length).toBe(1);
 
 		finishHandler.resolve();
+		// Stopping cancels a heartbeat in flight, and that cancel can land on the shutdown statement
+		// instead, which is retried after a backoff on the faked timers
+		const stopDeadline = performance.now() + 10_000;
+		while (!orch.isStopped && performance.now() < stopDeadline) await advance(db, 1000);
 		await orch.stopped;
 
 		const rows = await db.sql`
