@@ -1,0 +1,12 @@
+# the design keeps the promises; activations may run forever
+0 ActorSignals.tla
+# every activation returns, a signal name without a handler: the actor goes quiet
+0 -config Quiet.cfg ActorSignals.tla
+# mutation: an idle result skips signal_requeued
+13 -config IdleSkipsRequeue.cfg ActorSignals.tla
+# mutation: _private_store_signal() does not wake an idle actor
+13 -config NoIdleWake.cfg ActorSignals.tla
+# mutation: the running poll reads a due delayed signal only when seq > after_seq
+13 -config DelayedBySeq.cfg ActorSignals.tla
+# mutation: signal_requeued does not skip a final result (ctx.complete())
+12 -config FinalRequeued.cfg ActorSignals.tla
