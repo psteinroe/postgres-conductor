@@ -98,8 +98,11 @@ jobs:
         with:
           node-version: lts/*
 
+      # The checkout is GitHub's merge of the PR into the current base, and its first parent is that
+      # base. pull_request.base.sha can be older, and a diff against it would count base changes merged
+      # since then as the PR's
       - name: Check models against changed code
-        run: node formal/drift.mjs "${{ github.event.pull_request.base.sha }}"
+        run: node formal/drift.mjs HEAD^1
 
   actionlint:
     name: Lint GitHub Actions
