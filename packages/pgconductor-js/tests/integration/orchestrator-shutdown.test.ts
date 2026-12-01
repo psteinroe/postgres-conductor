@@ -50,6 +50,45 @@ test("gracefully shuts down on stop()", async () => {
 	expect(orch.isStopped).toBe(true);
 });
 
+test("an orchestrator without tasks keeps running until stopped", async () => {
+	const db = await pool.child();
+	databases.push(db);
+
+	const conductor = Conductor.create({ sql: db.sql, context: {} });
+	await conductor.ensureInstalled();
+
+	const orch = Orchestrator.create({
+		conductor,
+		heartbeatIntervalMs: 50,
+		staleAfterMs: 1000,
+		handleSignals: false,
+	});
+	await orch.start();
+
+	// several heartbeats later it is still running and registered
+	await sleep(300);
+	expect(orch.isStopped).toBe(false);
+	const rows = await db.sql`
+		select 1 from pgconductor._private_orchestrators where id = ${orch.info.id}
+	`;
+	expect(rows.length).toBe(1);
+
+	await orch.stop();
+	expect(orch.isStopped).toBe(true);
+});
+
+test("draining an orchestrator without tasks returns at once", async () => {
+	const db = await pool.child();
+	databases.push(db);
+
+	const conductor = Conductor.create({ sql: db.sql, context: {} });
+	await conductor.ensureInstalled();
+
+	const orch = Orchestrator.create({ conductor, handleSignals: false });
+	await orch.drain();
+	expect(orch.isStopped).toBe(true);
+});
+
 test("stop() can be called multiple times safely", async () => {
 	const db = await pool.child();
 	databases.push(db);
@@ -182,8 +221,14 @@ test("stop() waits for an in-flight heartbeat and nothing runs after cleanup", a
 	vi.advanceTimersByTime(30_000);
 	await heartbeatStarted.promise;
 
-	const stopping = orch.stop();
+	let stopped = false;
+	const stopping = orch.stop().then(() => {
+		stopped = true;
+	});
 	releaseHeartbeat.resolve();
+	// the heartbeat's cancel can arrive after it finished and cancel the shutdown statement instead,
+	// which is then retried after a backoff on the faked timers
+	while (!stopped) await vi.advanceTimersByTimeAsync(50);
 	await stopping;
 
 	expect(heartbeatSettled).toBe(true);
