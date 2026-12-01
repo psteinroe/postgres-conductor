@@ -59,6 +59,9 @@ ended between the empty insert and the select: x1 holds both names, x2's insert 
 row, x1 ends, x2 finds no holder and returns without a row for `n1`, so it believes it holds a name
 it does not (`CallerHoldsNames`).
 
+`refusedOn` is the name `PGC02` names (`detail.listen`): it tells the orders apart in a recorded
+run, since a refusal in caller order can only come at x2's first name, `n2`.
+
 Bounds: 2 executions of one task, 2 names, repeated calls. 94 distinct states, plus the liveness
 property that every call ends.
 
@@ -97,6 +100,41 @@ bounds that show them; `ListenDelivery.cfg` checks them with everything else.
 Bounds: 1 event, 2 listeners, 1 `unlistened` trigger, at most 2 retries. 878 distinct states, plus
 the liveness property that the dispatch completes.
 
+## Conformance and replay
+
+`packages/pgconductor-js/tests/integration/formal-keys-and-listens.test.ts` runs the three models
+against the real functions, with one driver per action. Senders and listen calls run in
+transactions of their own (`OpenTransaction`), and the observed variables are read on the test's
+own connection after each step commits.
+
+- **ExecutionKeys** observes `status`, `signals`, `result` and `keyLock` (the granted advisory lock,
+  from `pg_locks`). `LockKey` calls `_private_lock_key()` in the sender's transaction. The call
+  itself runs at the step that writes (`SignalHolder`, `ReturnFalse`, `Insert`): the select and its
+  row lock cannot be paused apart inside one plpgsql call, so `Select` and `LockRow` are no-ops. With
+  the key lock held since `LockKey`, nothing can start an execution in between, and the row re-check
+  gives the same outcome either way. `Settle` claims and completes through `buildGetExecutions` and
+  `buildReturnExecutions`, and `Cancel` calls `cancel_execution()`. The conformance runs record a
+  real wait for the key lock (`hidden: 3` for the unlogged `LockKey`, `Select` and `LockRow` of a
+  call that runs whole). They fail `NoKeyLock.cfg` through `keyLock`, the one variable that tells
+  the two apart: every run of the design is also a run of the mutation that happens to schedule the
+  calls apart. Replay takes `NoKeyLock.cfg`'s counterexample on the design, where p2's steps wait
+  until p1 committed, and p2 then signals instead of inserting.
+- **ExclusiveListens** observes `open`, `held` and `refusedOn`. A test trigger before each listen
+  insert waits on an advisory lock per (execution, name), so the test lets a call put one name at a
+  time. Before-insert triggers run before the unique index's conflict check. The code takes `Insert`
+  finding the name held and its `Holder` check in one statement. Replay therefore only forces
+  behaviours where `Holder` follows right away and refuses. The "holder ended in between" path
+  (`RetryIfEnded`, `NoRetryIfEnded.cfg`'s counterexample) has no point to pause, so it is checked
+  on the model only. `CallerOrder.cfg`'s deadlock replays on the design as a refusal at `n1`.
+- **ListenDelivery** observes `open`, `listening`, `signalled`, `triggered` and `listened`. It runs
+  `buildDispatchCustomEvents` and `buildDeliverListens` one at a time (the second only when listens
+  matched, like `dispatchCustomEvents`), and `Retry` releases and claims the dispatch execution
+  again. Every action can be forced, so the counterexamples of `NoDeferToDelivery.cfg`,
+  `NoListenedStep.cfg` and `IgnoreUnlistened.cfg` and seeded `-simulate` behaviours replay without
+  filters.
+
+The code took no step the models forbid.
+
 ## Left out
 
 Signal delivery and settlement after a signal is stored (see `formal/signals`); listens that
@@ -104,4 +142,4 @@ change between the statements (replaced or removed by `ctx.unlisten()`); several
 order; filters (every listen matches the event); non-exclusive listens; `onSettled` targets, which
 take no key lock; `invoke()` superseding; the `queue` and `task` dimensions (one of each).
 
-Last checked against the code at 30e979b.
+Last checked against the code at f3d202d.

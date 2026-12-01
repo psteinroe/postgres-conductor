@@ -37,9 +37,10 @@ VARIABLES
   pending,   \* uncommitted inserts into the unique index: Names -> execution or None
   pc,        \* per execution: "idle" | "insert" | "holder" | "commit" | "ok" | "refused"
   i,         \* per execution: index of the name being put
+  refusedOn, \* per execution: the name PGC02 named (detail.listen) in its last refusal, or None
   refusedFree \* history: a call was refused although no open execution held the name
 
-vars == <<open, held, pending, pc, i, refusedFree>>
+vars == <<open, held, pending, pc, i, refusedOn, refusedFree>>
 
 Name(x) == Order(x)[i[x]]
 
@@ -49,6 +50,7 @@ TypeOK ==
   /\ pending \in [Names -> Execs \cup {None}]
   /\ pc \in [Execs -> {"idle", "insert", "holder", "commit", "ok", "refused"}]
   /\ i \in [Execs -> 1..2]
+  /\ refusedOn \in [Execs -> Names \cup {None}]
   /\ refusedFree \in BOOLEAN
 
 Init ==
@@ -57,6 +59,7 @@ Init ==
   /\ pending = [n \in Names |-> None]
   /\ pc = [x \in Execs |-> "idle"]
   /\ i = [x \in Execs |-> 1]
+  /\ refusedOn = [x \in Execs |-> None]
   /\ refusedFree = FALSE
 
 \* _private_set_listens() locks the execution row, then calls _private_put_listens(). An
@@ -65,6 +68,7 @@ Call(x) ==
   /\ pc[x] \in {"idle", "ok", "refused"} /\ open[x]
   /\ pc' = [pc EXCEPT ![x] = "insert"]
   /\ i' = [i EXCEPT ![x] = 1]
+  /\ refusedOn' = [refusedOn EXCEPT ![x] = None]
   /\ UNCHANGED <<open, held, pending, refusedFree>>
 
 \* the next name, or commit after the last
@@ -89,7 +93,7 @@ Insert(x) ==
                  /\ UNCHANGED <<pending, i>>
             ELSE /\ pending' = [pending EXCEPT ![n] = x]
                  /\ Advance(x)
-  /\ UNCHANGED <<open, held, refusedFree>>
+  /\ UNCHANGED <<open, held, refusedOn, refusedFree>>
 
 \* exit when found; otherwise select the holder (a new statement, a new snapshot): raise PGC02
 \* when one holds the name, which rolls back the whole call; when the holder ended meanwhile,
@@ -101,13 +105,14 @@ Holder(x) ==
          THEN /\ pc' = [pc EXCEPT ![x] = "refused"]
               /\ pending' = [m \in Names |-> IF pending[m] = x THEN None ELSE pending[m]]
               /\ refusedFree' = (refusedFree \/ ~open[held[n]])
+              /\ refusedOn' = [refusedOn EXCEPT ![x] = n]
               /\ UNCHANGED i
          ELSE IF RetryIfEnded
            THEN /\ pc' = [pc EXCEPT ![x] = "insert"]
-                /\ UNCHANGED <<pending, i, refusedFree>>
+                /\ UNCHANGED <<pending, i, refusedOn, refusedFree>>
            ELSE \* the mutation: leave the loop as if the insert had found a row
                 /\ Advance(x)
-                /\ UNCHANGED <<pending, refusedFree>>
+                /\ UNCHANGED <<pending, refusedOn, refusedFree>>
   /\ UNCHANGED <<open, held>>
 
 \* the transaction commits: its inserts become the committed rows
@@ -116,7 +121,7 @@ Commit(x) ==
   /\ held' = [n \in Names |-> IF pending[n] = x THEN x ELSE held[n]]
   /\ pending' = [n \in Names |-> IF pending[n] = x THEN None ELSE pending[n]]
   /\ pc' = [pc EXCEPT ![x] = "ok"]
-  /\ UNCHANGED <<open, i, refusedFree>>
+  /\ UNCHANGED <<open, i, refusedOn, refusedFree>>
 
 \* settlement or cancel_execution() ends the execution and deletes its subscriptions
 \* (cleaned_terminal_subscriptions); it needs the row lock a running call holds
@@ -124,7 +129,7 @@ End(x) ==
   /\ open[x] /\ pc[x] \notin {"insert", "holder", "commit"}
   /\ open' = [open EXCEPT ![x] = FALSE]
   /\ held' = [n \in Names |-> IF held[n] = x THEN None ELSE held[n]]
-  /\ UNCHANGED <<pending, pc, i, refusedFree>>
+  /\ UNCHANGED <<pending, pc, i, refusedOn, refusedFree>>
 
 CallStep(x) == Insert(x) \/ Holder(x) \/ Commit(x)
 
