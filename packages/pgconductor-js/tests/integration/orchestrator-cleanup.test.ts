@@ -700,6 +700,10 @@ test.each(["stop()", "a shutdown signal"])(
 		expect(locked.length).toBe(1);
 
 		finishHandler.resolve();
+		// Stopping cancels a heartbeat in flight, and that cancel can land on the shutdown statement
+		// instead, which is retried after a backoff on the faked timers
+		const stopDeadline = performance.now() + 10_000;
+		while (!orch.isStopped && performance.now() < stopDeadline) await advance(db, 1000);
 		await orch.stopped;
 
 		const rows = await db.sql`
