@@ -870,6 +870,23 @@ export class QueryBuilder {
 				"group" text, trace_context jsonb, metadata jsonb, signal_names jsonb, final boolean
 			)
 		)`);
+		// Claimed rows that notify other executions when they end (result waiters, onSettled) are
+		// locked with those executions at once, before valid_results: holding the row while waiting
+		// for a linked parent would deadlock with the parent's cascade, which holds the parent.
+		// Linked children always are, since a waiter may append itself after this snapshot.
+		ctes.push(this.sql`notifying as materialized (
+			select pgconductor._private_lock_notifying(array_agg(e.id order by e.id))
+			from result_data r
+			join pgconductor._private_executions e
+				on e.id = r.execution_id
+				and e.queue = ${queue}
+				and e.locked_by = ${orchestratorId}::uuid
+				and e.claim_token = r.claim_token
+			where e.cancel_with_parent
+				or e.on_settled is not null
+				or jsonb_array_length(e.result_waiters) > 0
+			having count(*) > 0
+		)`);
 		// Lock the claimed rows for the whole statement. This prevents recovery or a
 		// new claim from racing the side effects below.
 		ctes.push(this.sql`valid_results as materialized (
@@ -887,6 +904,7 @@ export class QueryBuilder {
 				and e.task_key = r.task_key
 				and e.locked_by = ${orchestratorId}::uuid
 				and e.claim_token = r.claim_token
+			where (select count(*) from notifying) >= 0
 			for update of e
 		)`);
 		ctes.push(this.sql`task_configs as materialized (

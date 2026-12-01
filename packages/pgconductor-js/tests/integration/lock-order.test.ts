@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 import type { Sql } from "postgres";
 import { QueryBuilder } from "../../src/query-builder";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
+import { waitForCondition } from "../test-utils";
 import {
 	insertExecution,
 	install,
@@ -178,6 +179,118 @@ describe("lock order (Postgres integration)", () => {
 		);
 		expect(result).toEqual({ a: "ok", b: "ok" });
 	});
+
+	// P (keyed, claimed) has linked child L that notifies P when L ends: L's onSettled signal names
+	// P's key, or P is in L's result_waiters. A path that ends L locks P after L, and P's failure
+	// cascades from P to L.
+	async function notifyingChild(
+		db: TestDatabase,
+		notify: "onSettled" | "resultWaiter",
+		claimed: boolean,
+	) {
+		const tokenP = crypto.randomUUID();
+		const tokenL = crypto.randomUUID();
+		const P = await insertExecution(db.sql, {
+			task_key: "parent",
+			locked_by: ORCH_A,
+			claim_token: tokenP,
+		});
+		await db.sql`update pgconductor._private_executions set key = 'k' where id = ${P}::uuid`;
+		const L = await insertExecution(db.sql, {
+			task_key: "linked",
+			parent_execution_id: P,
+			cancel_with_parent: true,
+			locked_by: claimed ? ORCH_B : undefined,
+			claim_token: claimed ? tokenL : undefined,
+			result_waiters:
+				notify === "resultWaiter"
+					? [{ execution_id: P, queue: "default", step_key: "wait-l" }]
+					: undefined,
+		});
+		if (notify === "onSettled") {
+			await db.sql`
+				update pgconductor._private_executions
+				set on_settled = '{"signal": {"task_key": "parent", "queue": "default", "key": "k"}}'
+				where id = ${L}::uuid
+			`;
+		}
+		const failP = {
+			execution_id: P,
+			queue: "default",
+			task_key: "parent",
+			claim_token: tokenP,
+			status: "permanently_failed",
+			error: "parent failed",
+		} as const;
+		return { P, L, tokenL, failP };
+	}
+
+	// A third session holds P while A's statement and then B's start and wait for it, so each runs
+	// as far as it can before it needs P; then the third session lets go
+	async function whileHeld(
+		db: TestDatabase,
+		a: Session,
+		b: Session,
+		id: string,
+		statementA: PromiseLike<unknown> | null,
+		statementB: () => PromiseLike<unknown> | null,
+	) {
+		const c = await openSession(db);
+		sessions.push(c);
+		await lockExecution(c, id);
+		const doneA = outcome(statementA);
+		await waitUntilBlocked(db.sql, a, c);
+		const doneB = outcome(statementB());
+		// B queues behind A for P, so it is blocked by A or the third session
+		await waitForCondition(async () => {
+			const [{ blocked }] = await db.sql<[{ blocked: boolean }]>`
+				select cardinality(pg_blocking_pids(${b.pid}::int)) > 0 as blocked
+			`;
+			return blocked;
+		}, 10_000);
+		await c.sql`commit`;
+		return { a: await doneA, b: await doneB };
+	}
+
+	for (const notify of ["onSettled", "resultWaiter"] as const) {
+		test(`a parent failure cascading to its linked child vs the child's settlement notifying the parent (${notify})`, async () => {
+			const { db, a, b } = await setup();
+			const { P, L, tokenL, failP } = await notifyingChild(db, notify, true);
+
+			const result = await whileHeld(db, a, b, P, settle(a.sql, ORCH_A, [failP]), () =>
+				settle(b.sql, ORCH_B, [
+					{
+						execution_id: L,
+						task_key: "linked",
+						claim_token: tokenL,
+						status: "completed",
+						result: { ok: true },
+					},
+				]),
+			);
+			expect(result).toEqual({ a: "ok", b: "ok" });
+			const [child] = await db.sql<[{ failed: boolean; cancelled: boolean }]>`
+				select failed_at is not null as failed, cancelled
+				from pgconductor._private_executions where id = ${L}::uuid
+			`;
+			expect(child).toEqual({ failed: true, cancelled: true });
+		});
+
+		test(`a parent failure cascading to its linked child vs cancel_execution of the child notifying the parent (${notify})`, async () => {
+			const { db, a, b } = await setup();
+			const { P, L, failP } = await notifyingChild(db, notify, false);
+
+			const result = await whileHeld(
+				db,
+				a,
+				b,
+				P,
+				settle(a.sql, ORCH_A, [failP]),
+				() => b.sql`select pgconductor.cancel_execution(${L}::uuid)`,
+			);
+			expect(result).toEqual({ a: "ok", b: "ok" });
+		});
+	}
 
 	test("waitForAny registration over [X, Y] vs completion of Y waking X (X < Y)", async () => {
 		const { db, a, b } = await setup();
