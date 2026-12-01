@@ -10,6 +10,7 @@ A durable task execution system built on Postgres.
 pgconductor/
 ├── justfile                          # Command runner (use `just` for all commands)
 ├── docs/                             # User documentation (zensical)
+├── formal/                          # TLA+ models of concurrency promises (just verify)
 ├── migrations/
 │   └── 0000000001_setup.sql          # Core schema, tables, SQL functions
 └── packages/
@@ -53,6 +54,7 @@ Use `just` for all project commands (defined in `justfile`):
 just build-migrations              # Rebuild src/generated/sql.ts from migrations
 just lint                          # oxlint + typecheck
 just format                        # oxfmt
+just verify                        # model-check the TLA+ models in formal/
 ```
 
 ### Running Tests
@@ -363,6 +365,10 @@ conductor.createTask(
 ```
 
 Worker settings (`pollIntervalMs`, `flushIntervalMs`, `concurrency`, ...) are configured per worker. Lower `pollIntervalMs` values (e.g., 100ms) are useful in tests for faster execution cycles.
+
+## Formal Models
+
+`formal/` holds TLA+ models of the promises above (one directory each), checked with everystate by `just verify` and in CI. Each model lists its checks in `checks` (`<expected exit> <everystate args>`), including mutations that must fail, and its README maps every action to the function it stands for and names the commit it was last checked against. When changing code a model describes, update the model and rerun it. See `formal/README.md`.
 
 ## Query Optimization Principles
 
