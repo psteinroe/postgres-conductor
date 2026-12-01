@@ -1,0 +1,12 @@
+{"state":{"status":"pending","stored":[],"delivered":[],"count":0}}
+{"action":"Claim","state":{"status":"running","stored":[],"delivered":[],"count":0}}
+{"action":"Send","params":["s1"],"state":{"status":"running","stored":["s1"],"delivered":[],"count":1}}
+{"action":"Poll","state":{"status":"running","stored":["s1"],"delivered":[],"count":1}}
+{"action":"Deliver","params":["s1"],"state":{"status":"running","stored":["s1"],"delivered":["s1"],"count":1}}
+{"action":"Send","params":["s2"],"state":{"status":"running","stored":["s1","s2"],"delivered":["s1"],"count":2}}
+{"action":"BeginSettle","state":{"status":"running","stored":["s1","s2"],"delivered":["s1"],"count":2}}
+{"action":"Settle","state":{"status":"pending","stored":["s1","s2"],"delivered":["s1"],"count":2}}
+{"action":"Claim","state":{"status":"running","stored":["s1","s2"],"delivered":["s1"],"count":2}}
+{"action":"Deliver","params":["s2"],"state":{"status":"running","stored":["s1","s2"],"delivered":["s1","s2"],"count":2}}
+{"action":"BeginSettle","state":{"status":"running","stored":["s1","s2"],"delivered":["s1","s2"],"count":2}}
+{"action":"Settle","state":{"status":"completed","stored":["s1","s2"],"delivered":["s1","s2"],"count":2}}

@@ -4,3 +4,5 @@ packages/pgconductor-js/src/query-builder.ts buildGetExecutions
 packages/pgconductor-js/src/query-builder.ts buildReturnExecutions
 packages/pgconductor-js/src/signal-inbox.ts push
 packages/pgconductor-js/src/signal-inbox.ts close
+packages/pgconductor-js/src/signal-inbox.ts consume
+packages/pgconductor-js/src/query-builder.ts buildAckSignals
