@@ -10,6 +10,7 @@ import type { DatabaseClient, JsonValue } from "../../src/database-client";
 import type { TaskContext } from "../../src/task-context";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { waitForCondition } from "../test-utils";
+import { waitForBlockedOn } from "../formal/control";
 
 const counterDefinition = defineTask({
 	name: "counter",
@@ -131,7 +132,9 @@ describe("Actors", () => {
 		store: (tx: postgres.TransactionSql) => Promise<unknown>,
 	) {
 		const sql = postgres(db.url, { max: 1 });
+		const observer = postgres(db.url, { max: 1 });
 		cleanups.push(() => sql.end());
+		cleanups.push(() => observer.end());
 		const returnExecutions = client.returnExecutions.bind(client);
 		const held = new Deferred<void>();
 		let holding = false;
@@ -141,16 +144,18 @@ describe("Actors", () => {
 			}
 			holding = true;
 			held.resolve();
-			const locked = new Deferred<void>();
+			const locked = new Deferred<number>();
 			const commit = new Deferred<void>();
 			const tx = sql.begin(async (tx) => {
+				const [row] = await tx<{ pid: number }[]>`select pg_backend_pid() as pid`;
 				await store(tx);
-				locked.resolve();
+				locked.resolve(row?.pid || 0);
 				await commit.promise;
 			});
-			await locked.promise;
+			const pid = await locked.promise;
 			const settled = returnExecutions(args, opts);
-			await new Promise((resolve) => setTimeout(resolve, 200));
+			// The settlement has taken its snapshot once it waits for the row lock the store holds
+			await waitForBlockedOn(observer, pid, 5000);
 			commit.resolve();
 			await tx;
 			return settled;
