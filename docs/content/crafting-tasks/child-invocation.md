@@ -151,7 +151,7 @@ const session = conductor.createTask(
 );
 ```
 
-An execution that completed before the caller ended stays completed, and a caller retry or completion leaves it running. The link is set only when the call starts the execution: an execution returned for an existing `dedupe_key` keeps its own.
+An execution that completed before the caller ended stays completed, and a caller retry or completion leaves it running. A caller that completes after its own caller stopped waiting for it with `ctx.invokeAndWait()` has its result discarded and fails with `Parent timed out before child completed`, so its executions are cancelled with that reason. The link is set only when the call starts the execution: an execution returned for an existing `dedupe_key` keeps its own.
 
 ### Telling an Actor When It Settles
 

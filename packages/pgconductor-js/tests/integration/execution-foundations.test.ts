@@ -459,7 +459,7 @@ describe("execution foundations", () => {
 		expect(outcome[0]?.last_error).toBe("Child execution failed: child failed");
 	});
 
-	test("fails a completed child whose parent no longer waits on it", async () => {
+	test("fails a completed child whose parent no longer waits on it, with its linked children", async () => {
 		const db = await database();
 		await db.client.registerWorker({
 			queueName: "parent-queue",
@@ -512,11 +512,16 @@ describe("execution foundations", () => {
 			})
 		).executions[0];
 		if (!child) throw new Error("expected child claim");
-		// the parent stopped waiting while the child ran
+		// the parent stopped waiting while the child ran, which started a linked child
 		await db.sql`
 			update pgconductor._private_executions
 			set waiting_on_execution_id = null, waiting_step_key = null
 			where id = ${parentId}::uuid
+		`;
+		const [{ id: linkedId }] = await db.sql<[{ id: string }]>`
+			insert into pgconductor._private_executions (task_key, queue, parent_execution_id, cancel_with_parent)
+			values ('child', 'child-queue', ${child.id}::uuid, true)
+			returning id
 		`;
 		await db.client.returnExecutions({
 			orchestratorId: child.locked_by,
@@ -547,6 +552,19 @@ describe("execution foundations", () => {
 		expect(rows.find((row) => row.id === parentId)).toMatchObject({
 			completed_at: null,
 			failed_at: null,
+		});
+		// its result is discarded and it ends as failed, so its cancelWithParent children are
+		// cancelled with it, like those of a superseded execution
+		const [linked] = await db.sql<
+			[{ failed_at: Date | null; cancelled: boolean; last_error: string | null }]
+		>`
+			select failed_at, cancelled, last_error
+			from pgconductor._private_executions where id = ${linkedId}::uuid
+		`;
+		expect(linked).toMatchObject({
+			failed_at: expect.any(Date),
+			cancelled: true,
+			last_error: "Parent timed out before child completed",
 		});
 		expect(
 			await db.sql`select 1 from pgconductor._private_steps where execution_id = ${parentId}::uuid`,

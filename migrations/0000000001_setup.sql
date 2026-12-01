@@ -1758,12 +1758,14 @@ as $function$
   ) n
 $function$;
 
--- locks the executions in p_ids together with the ones they notify when they end, all at once.
--- ending an execution locks it before the executions it notifies, and a parent's cascade locks the
--- parent before its linked children, so a child notifying its parent must not hold the child while
--- it waits for the parent. once locked, the notified set is read again (the open execution holding
--- an onSettled key may change), and a changed set is released and locked anew
-create or replace function pgconductor._private_lock_notifying(p_ids uuid[])
+-- locks the executions in p_ids together with the ones they notify when they end, all at once,
+-- and, for those in p_failing or flagged, the waiting ancestors their failure fails
+-- (_private_fail_waiting_parents) and the ones those notify. ending an execution locks it before
+-- the executions it notifies, and a parent's cascade locks the parent before its linked children,
+-- so a child notifying its parent must not hold the child while it waits for the parent. once
+-- locked, the set is read again (the open execution holding an onSettled key may change), and a
+-- changed set is released and locked anew
+create or replace function pgconductor._private_lock_notifying(p_ids uuid[], p_failing uuid[])
 returns void
 language plpgsql
 volatile
@@ -1771,12 +1773,29 @@ set search_path to ''
 as $function$
 declare
   v_locked_ids uuid[];
+  v_ancestor_ids uuid[];
   v_ids uuid[];
 begin
   loop
     begin
       perform pgconductor._private_lock_executions(v_locked_ids);
-      v_ids := p_ids || pgconductor._private_notified_executions(p_ids);
+      with recursive ancestors as (
+        select parent.id
+        from pgconductor._private_executions parent
+        where parent.waiting_on_execution_id = any(array(
+            select e.id from pgconductor._private_executions e
+            where e.id = any(p_ids) and (e.id = any(p_failing) or e.cancelled)
+          ))
+          and parent.completed_at is null and parent.failed_at is null and parent.locked_by is null
+        union
+        select parent.id
+        from ancestors a
+        join pgconductor._private_executions parent on parent.waiting_on_execution_id = a.id
+        where parent.completed_at is null and parent.failed_at is null and parent.locked_by is null
+      )
+      select coalesce(array_agg(id order by id), '{}') into v_ancestor_ids from ancestors;
+      v_ids := p_ids || v_ancestor_ids
+        || pgconductor._private_notified_executions(p_ids || v_ancestor_ids);
       exit when v_locked_ids = v_ids;
       v_locked_ids := v_ids;
       raise exception using errcode = 'PGC01';

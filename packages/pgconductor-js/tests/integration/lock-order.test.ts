@@ -292,6 +292,74 @@ describe("lock order (Postgres integration)", () => {
 		});
 	}
 
+	// H (keyed, claimed) has linked child G whose onSettled signal names H's key; G waits on P
+	// (invokeAndWait). P's failure fails G (P, G, then H for G's signal); H's failure cascades to G
+	// and the P it waits on (H, then G and P).
+	test("a parent failure cascading to its linked child vs a failure of the execution that child waits on", async () => {
+		const { db, a, b } = await setup();
+		const tokenH = crypto.randomUUID();
+		const tokenP = crypto.randomUUID();
+		const H = await insertExecution(db.sql, {
+			task_key: "parent",
+			locked_by: ORCH_A,
+			claim_token: tokenH,
+		});
+		await db.sql`update pgconductor._private_executions set key = 'k' where id = ${H}::uuid`;
+		const G = crypto.randomUUID();
+		const P = await insertExecution(db.sql, {
+			task_key: "child",
+			parent_execution_id: G,
+			locked_by: ORCH_B,
+			claim_token: tokenP,
+		});
+		await insertExecution(db.sql, {
+			id: G,
+			task_key: "linked",
+			parent_execution_id: H,
+			cancel_with_parent: true,
+			waiting_on_execution_id: P,
+			waiting_step_key: "wait-p",
+			suspended: true,
+		});
+		await db.sql`
+			update pgconductor._private_executions
+			set on_settled = '{"signal": {"task_key": "parent", "queue": "default", "key": "k"}}'
+			where id = ${G}::uuid
+		`;
+
+		const result = await whileHeld(
+			db,
+			a,
+			b,
+			H,
+			settle(a.sql, ORCH_A, [
+				{
+					execution_id: H,
+					task_key: "parent",
+					claim_token: tokenH,
+					status: "permanently_failed",
+					error: "parent failed",
+				},
+			]),
+			() =>
+				settle(b.sql, ORCH_B, [
+					{
+						execution_id: P,
+						task_key: "child",
+						claim_token: tokenP,
+						status: "permanently_failed",
+						error: "child failed",
+					},
+				]),
+		);
+		expect(result).toEqual({ a: "ok", b: "ok" });
+		const ended = await db.sql<{ id: string; failed: boolean }[]>`
+			select id, failed_at is not null as failed
+			from pgconductor._private_executions where id in (${G}::uuid, ${P}::uuid)
+		`;
+		expect(ended.every((row) => row.failed)).toBe(true);
+	});
+
 	test("waitForAny registration over [X, Y] vs completion of Y waking X (X < Y)", async () => {
 		const { db, a, b } = await setup();
 		const [X, Y] = [crypto.randomUUID(), crypto.randomUUID()].sort() as [string, string];

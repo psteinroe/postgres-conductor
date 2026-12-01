@@ -871,18 +871,25 @@ export class QueryBuilder {
 			)
 		)`);
 		// Claimed rows that notify other executions when they end (result waiters, onSettled) are
-		// locked with those executions at once, before valid_results: holding the row while waiting
-		// for a linked parent would deadlock with the parent's cascade, which holds the parent.
-		// Linked children always are, since a waiter may append itself after this snapshot.
+		// locked with those executions at once, before valid_results, and so are the waiting
+		// ancestors a failure fails and the executions those notify: holding them while waiting for
+		// a linked parent would deadlock with the parent's cascade, which holds the parent. Children
+		// (linked or awaited) always are, since a waiter may append itself or a cancellation flag
+		// the row after this snapshot.
 		ctes.push(this.sql`notifying as materialized (
-			select pgconductor._private_lock_notifying(array_agg(e.id order by e.id))
+			select pgconductor._private_lock_notifying(
+				array_agg(e.id order by e.id),
+				array_agg(e.id order by e.id) filter (
+					where r.status in ('failed', 'permanently_failed')
+				)
+			)
 			from result_data r
 			join pgconductor._private_executions e
 				on e.id = r.execution_id
 				and e.queue = ${queue}
 				and e.locked_by = ${orchestratorId}::uuid
 				and e.claim_token = r.claim_token
-			where e.cancel_with_parent
+			where (e.parent_execution_id is not null and e.subscription_id is null)
 				or e.on_settled is not null
 				or jsonb_array_length(e.result_waiters) > 0
 			having count(*) > 0
@@ -1289,9 +1296,14 @@ export class QueryBuilder {
 				) as signalled,
 				(
 					select pgconductor._private_cancel_linked_children(jsonb_agg(jsonb_build_object(
-						'execution_id', t.execution_id, 'reason', t.failure_error
+						'execution_id', t.execution_id, 'reason', t.reason
 					)))
-					from terminal_failures t
+					from (
+						select execution_id, failure_error as reason from terminal_failures
+						-- an orphan's result is discarded and it fails, like a superseded execution
+						union all
+						select id, 'Parent timed out before child completed' from orphaned_children
+					) t
 					where w.writes >= 0
 					having count(*) > 0
 				) as cascaded
