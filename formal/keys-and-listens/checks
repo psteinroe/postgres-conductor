@@ -1,0 +1,22 @@
+# keys: the design keeps the promise
+0 ExecutionKeys.tla
+# mutation: no _private_lock_key(); a concurrent signal_with_start() fails on the unique index
+12 -config NoKeyLock.cfg ExecutionKeys.tla
+# exclusive listens: the design keeps the promise
+0 ExclusiveListens.tla
+# mutation: listens put in the caller's order; two calls wait on each other's names
+11 -config CallerOrder.cfg ExclusiveListens.tla
+# mutation: no second insert when the holder ended meanwhile; the call listens for nothing
+12 -config NoRetryIfEnded.cfg ExclusiveListens.tla
+# listen delivery: the design keeps the promise
+0 ListenDelivery.tla
+# mutation: the unlistened trigger fires although a listen matched
+12 -config IgnoreUnlistened.cfg ListenDelivery.tla
+# mutation: listens match events created before them
+12 -config IgnoreCreatedAt.cfg ListenDelivery.tla
+# finding (current design): a listener that ends between the two dispatch statements gets nothing
+# and the unlistened trigger was skipped, so the event reaches no one. See README.md
+12 -config ListenerEnds.cfg ListenDelivery.tla
+# finding (current design): a dispatch retried after the listener got the event and ended sends
+# the event to the unlistened trigger too. See README.md
+12 -config RetryAfterDelivery.cfg ListenDelivery.tla

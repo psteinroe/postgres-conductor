@@ -1,0 +1,112 @@
+# Execution keys and listens
+
+Three promises, one model each:
+
+1. `ExecutionKeys.tla`: at most one open (non-terminal, non-cancelled) execution holds a
+   `(task, key, queue)`. `signal_with_start()` signals the open holder or starts exactly one, and
+   never fails because another call started one at the same time. A signal sent by key is never
+   lost when it races an insert: it reaches the open execution, or returns false when none is open.
+2. `ExclusiveListens.tla`: an execution whose call to put exclusive listens returns holds every
+   name it asked for while it is open, so at most one open execution of a task holds a name. A
+   refused call (`PGC02`) names an open holder and writes nothing, and two calls never deadlock.
+3. `ListenDelivery.tla`: an event created after a listen of an open execution is stored as a
+   signal in it, no listen gets an event created before it, and a task trigger with `unlistened`
+   gets no delivery for an event that matched a listen of an open execution.
+
+```sh
+just verify keys-and-listens    # the models pass, the mutations and findings fail
+```
+
+## ExecutionKeys
+
+| Action | Code |
+|---|---|
+| `Call` | `signal_with_start()` or `signal_execution_by_key()` begins |
+| `LockKey` | `_private_lock_key()`: `pg_advisory_xact_lock`, held until commit |
+| `Select` | the `select ... where key = p_key and completed_at is null and failed_at is null and not cancelled` taking its snapshot |
+| `LockRow` | its `for update`: waits for a row lock, then re-checks the newest row version |
+| `SignalHolder` | `_private_store_signal()` into the locked row, commit |
+| `ReturnFalse` | `signal_execution_by_key()` returning false |
+| `Insert` | `insert into _private_executions` with `key`: the partial unique index on `(task_key, key, queue)` waits for an uncommitted insert of the key and raises `unique_violation` for a committed open row |
+| `CommitInsert` | `_private_store_signal()` into the new row, commit |
+| `Settle` | `buildReturnExecutions` completing or failing the holder (row lock, no key lock) |
+| `Cancel` | `cancel_execution()` flagging the holder, which frees the key |
+
+`NoKeyLock.cfg` drops `_private_lock_key()`. The checker finds: two `signal_with_start()` calls
+both select no row, one inserts and commits, and the other's insert raises `unique_violation`
+(`NoStartError`). The same mutation also lets `signal_execution_by_key()` take its snapshot before
+a `signal_with_start()` commits its insert and return false once the execution is open
+(`NoLostByKeySignal`).
+
+Bounds: 3 senders, each making one call of either kind, 3 execution ids. 13,828 distinct states,
+plus the liveness property that every call ends.
+
+## ExclusiveListens
+
+| Action | Code |
+|---|---|
+| `Call` | `_private_set_listens()` (ctx.listen()) or `signal_with_start(p_listens)` on insert calling `_private_put_listens()`; the call holds its execution's row lock |
+| `Insert` | `insert ... on conflict (task_key, queue, step_key) where kind = 'execution_listen' and exclusive do nothing`, one name at a time in `order by l.name`; an unchanged listen it holds is kept (`continue when found`) |
+| `Holder` | the `select subscription.execution_id` after an empty insert: raise `PGC02` when found (rolls back the call), loop and insert again when the holder ended meanwhile |
+| `Commit` | the call's transaction commits |
+| `End` | settlement or `cancel_execution()` ending the execution and deleting its subscriptions |
+
+`CallerOrder.cfg` puts the names in the caller's order (one execution `n1, n2`, the other
+`n2, n1`): each inserts its first name, then waits on the other's uncommitted insert, a deadlock
+(Postgres would abort one with `40P01`). `NoRetryIfEnded.cfg` leaves the loop when the holder
+ended between the empty insert and the select: x1 holds both names, x2's insert of `n1` finds x1's
+row, x1 ends, x2 finds no holder and returns without a row for `n1`, so it believes it holds a name
+it does not (`CallerHoldsNames`).
+
+Bounds: 2 executions of one task, 2 names, repeated calls. 94 distinct states, plus the liveness
+property that every call ends.
+
+## ListenDelivery
+
+| Action | Code |
+|---|---|
+| `Listen` | `ctx.listen()` / `signalWithStart({ listen })`: an `execution_listen` subscription with its `created_at` |
+| `End` | settlement or `cancel_execution()` ending the listener and deleting its subscriptions |
+| `Emit` | `emit_event()` inserting the dispatch execution |
+| `Dispatch` | `buildDispatchCustomEvents`: `listens` (`source.created_at > subscription.created_at`, execution open), `candidates` (skips an `unlistened` trigger when listens matched) and `inserted_destinations`, one statement that locks no listener |
+| `DeliverListens` | `buildDeliverListens` -> `_private_deliver_listens()`: `_private_lock_executions()`, then `_private_store_signal()` for each listener still open |
+| `Settle` | the dispatch handler returns and settlement completes the dispatch execution |
+| `Retry` | a crash or lost response after either statement; the dispatch is retried from the first |
+
+`IgnoreUnlistened.cfg` inserts the trigger's delivery although a listen matched
+(`UnlistenedOnlyIfNoListener`). `IgnoreCreatedAt.cfg` drops the `created_at` comparison: a listen
+made after the emit gets the event (`NoEarlyDelivery`).
+
+Bounds: 1 event, 2 listeners, 1 `unlistened` trigger, at most 2 retries. 694 distinct states, plus
+the liveness property that the dispatch completes.
+
+### Findings
+
+The docs describe `unlistened` as routing: "route an event to whoever handles it, and the rest to
+a default handler". The two statements of a dispatch decide the two halves on different snapshots,
+so an event can reach neither or both. Both checks fail on the current design and are kept in
+`checks` with exit 12:
+
+- `ListenerEnds.cfg` (`EventRouted`): x1 listens, the event is emitted, `buildDispatchCustomEvents`
+  matches x1's listen and skips the `unlistened` trigger, x1 is cancelled or completes,
+  `_private_deliver_listens()` skips x1 because it ended, and the dispatch completes. The event
+  reached no one. No crash is needed. Confirmed against the code with a throwaway integration test
+  that cancels the listener between `buildDispatchCustomEvents` and `buildDeliverListens`: no
+  signal row, no `route` execution.
+- `RetryAfterDelivery.cfg` (`NotRoutedTwice`): x1 gets the event as a signal, the dispatch's
+  worker crashes before settling it, x1 ends, and the retried dispatch finds no listen, so it
+  inserts the `unlistened` trigger's delivery too. This is within the documented at-least-once
+  fan-out, but the event is handled by both the listener and the default handler.
+
+Possible fixes: let `_private_deliver_listens()` (which holds the listeners' locks) insert the
+`unlistened` deliveries for events none of whose matched listeners is still open, and record in
+the dispatch's steps whether listens were matched, so a retry routes the same way.
+
+## Left out
+
+Signal delivery and settlement after a signal is stored (see `formal/signals`); listens that
+change between the statements (replaced or removed by `ctx.unlisten()`); several events and their
+order; filters (every listen matches the event); non-exclusive listens; `onSettled` targets, which
+take no key lock; `invoke()` superseding; the `queue` and `task` dimensions (one of each).
+
+Last checked against the code at b5e7858.
