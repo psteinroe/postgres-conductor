@@ -9,6 +9,7 @@ import { TaskSchemas } from "../../src/schemas";
 import { Deferred } from "../../src/lib/deferred";
 import { DefaultLogger } from "../../src/lib/logger";
 import { MigrationStore } from "../../src/migration-store";
+import type { GetExecutionsArgs } from "../../src/query-builder";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { waitForCondition } from "../test-utils";
 
@@ -227,6 +228,49 @@ test("a claim releases a claim the worker does not hold", async () => {
 
 	finishHeld.resolve();
 	await orch.stop();
+});
+
+test("a claim that commits after the worker gave up on it does not release a newer claim", async () => {
+	const { def, conductor, lockedBy, claimElsewhere } = await setup("late-claim");
+
+	const started = new Deferred<string>();
+	const finish = new Deferred<void>();
+	const task = conductor.createTask(def, { invocable: true }, async (_event, ctx) => {
+		started.resolve(ctx.executionId);
+		await finish.promise;
+	});
+
+	// The first claim fails with a connection error on the worker's side, but Postgres still runs
+	// it: here it runs after the worker claimed again and started the execution
+	const late: GetExecutionsArgs[] = [];
+	const getExecutions = conductor.db.getExecutions.bind(conductor.db);
+	conductor.db.getExecutions = async (args) => {
+		if (late.length === 0) {
+			late.push(args);
+			throw new Error("Connection terminated unexpectedly");
+		}
+		return getExecutions(args);
+	};
+
+	const orch = Orchestrator.create({
+		conductor,
+		tasks: [task],
+		defaultWorker: { pollIntervalMs: 20, flushIntervalMs: 10 },
+	});
+	await orch.start();
+	const id = (await conductor.invoke(def, {})) as string;
+	expect(await started.promise).toBe(id);
+
+	try {
+		for (const args of late) await getExecutions(args);
+		expect({ lockedBy: await lockedBy(id), claimedElsewhere: await claimElsewhere() }).toEqual({
+			lockedBy: orch.info.id,
+			claimedElsewhere: [],
+		});
+	} finally {
+		finish.resolve();
+		await orch.stop();
+	}
 });
 
 test("stale recovery racing a claim leaves no execution locked to a deleted owner", async () => {

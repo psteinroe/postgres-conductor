@@ -1,11 +1,11 @@
-# the design keeps the promise: one execution, one fault of any kind
+# the design keeps the promise: one execution, one fault of any kind, late claims included
 0 -workers auto ClaimFencing.tla
-# two executions, no retries
+# two faults of any kind
+0 -workers auto -config TwoFaults.cfg ClaimFencing.tla
+# two executions, no retries, no late claims
 0 -workers auto -config TwoExecutions.cfg ClaimFencing.tla
-# late claim statements: fencing, no orphan locks and completion still hold
-0 -workers auto -config LateClaims.cfg ClaimFencing.tla
-# finding: a late claim statement releases an execution its worker claimed since and still runs
-12 -config LateClaimHeld.cfg ClaimFencing.tla
+# mutation (the code before the fix): released_orphans without claim_generation
+12 -config NoGeneration.cfg ClaimFencing.tla
 # mutation: settlement and saveStep without the claim_token check
 12 -config NoClaimToken.cfg ClaimFencing.tla
 # mutation: recovery releases from the delete statement's snapshot

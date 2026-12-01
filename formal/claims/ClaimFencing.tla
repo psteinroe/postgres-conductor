@@ -6,6 +6,8 @@
 (*    earlier claim (same orchestrator after a lost response, or a stale   *)
 (*    orchestrator that was recovered but still runs) never modifies a     *)
 (*    newer claim.                                                         *)
+(*  - No claim statement releases a claim made by a later statement, even  *)
+(*    one that commits after its worker gave up on it.                     *)
 (*  - No execution stays locked by an orchestrator that is gone.           *)
 (*  - An execution claimed by a worker that crashed or lost the claim's    *)
 (*    response is eventually released and run to completion.              *)
@@ -24,7 +26,7 @@
 (* (RemoveBegin), deletes owners (DeleteOwner) and releases their          *)
 (* executions (Release) in a second statement.                             *)
 (***************************************************************************)
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS
   Execs,          \* execution ids, e.g. {e1}
@@ -37,6 +39,7 @@ CONSTANTS
   UseOwnerLock,   \* TRUE: a claim locks its owner row for key share (the code)
   FreshRelease,   \* TRUE: recovery releases in a second statement with a new snapshot (the code)
   UseHeld,        \* TRUE: a claim releases rows of its orchestrator its worker does not hold (the code)
+  UseGeneration,  \* TRUE: it releases only rows claimed by an earlier claim statement (the code)
   LateClaims      \* TRUE: a claim the worker gave up on (connection error) may still commit later
 
 Outcomes == {"completed", "retry"}
@@ -51,8 +54,9 @@ VARIABLES
   alive,       \* processes that have not crashed
   held,        \* worker: held[o][e] = claim token it holds for e, 0 = none (Map id -> token)
   attempts,    \* worker: attempts [o, e, t, ph, out], ph "run" | "settling", out the result sent
-  srv,         \* claim statements running in Postgres, holding the owner-row lock:
-               \* [o, held (ids sent), full (no free slot), live (the worker waits on it)]
+  srv,         \* srv[o]: o's claim statements running in Postgres (holding the owner-row lock),
+               \* oldest first: [held (ids sent), full (no free slot), live (the worker waits on
+               \* it), newer (rows whose claim_generation is above this statement's)]
   net,         \* write statements sent and not yet run: [kind, o, e, t, out]
   replies,     \* responses of settlements that ran, not yet received
   rmPhase,     \* _private_remove_orchestrators() for o: "none" | "snap" | "deleted" | "done"
@@ -66,7 +70,7 @@ vars == <<status, lockedBy, token, retries, nextToken, registered, alive, held, 
 Tokens == 0..nextToken
 Msg == [kind : {"settle", "step"}, o : Orchs, e : Execs, t : Nat, out : Outcomes]
 Attempt == [o : Orchs, e : Execs, t : Nat, ph : {"run", "settling"}, out : Outcomes]
-Claim == [o : Orchs, held : SUBSET Execs, full : BOOLEAN, live : BOOLEAN]
+Claim == [held : SUBSET Execs, full : BOOLEAN, live : BOOLEAN, newer : SUBSET Execs]
 
 TypeOK ==
   /\ status \in [Execs -> {"pending", "completed"}]
@@ -76,7 +80,7 @@ TypeOK ==
   /\ registered \subseteq Orchs /\ alive \subseteq Orchs
   /\ held \in [Orchs -> [Execs -> Tokens]]
   /\ attempts \subseteq Attempt
-  /\ srv \subseteq Claim
+  /\ \A o \in Orchs : Len(srv[o]) <= MaxFaults + 1 /\ \A i \in 1..Len(srv[o]) : srv[o][i] \in Claim
   /\ net \subseteq Msg /\ replies \subseteq Msg
   /\ rmPhase \in [Orchs -> {"none", "snap", "deleted", "done"}]
   /\ rmSnap \in [Orchs -> SUBSET Execs]
@@ -92,7 +96,7 @@ Init ==
   /\ registered = Orchs /\ alive = Orchs
   /\ held = [o \in Orchs |-> [e \in Execs |-> 0]]
   /\ attempts = {}
-  /\ srv = {} /\ net = {} /\ replies = {}
+  /\ srv = [o \in Orchs |-> <<>>] /\ net = {} /\ replies = {}
   /\ rmPhase = [o \in Orchs |-> "none"]
   /\ rmSnap = [o \in Orchs |-> {}]
   /\ faults = 0
@@ -102,67 +106,81 @@ Fault == faults < MaxFaults /\ faults' = faults + 1
 
 Available(e) == status[e] = "pending" /\ lockedBy[e] = None
 
+RemoveAt(s, i) == [j \in 1..(Len(s) - 1) |-> IF j < i THEN s[j] ELSE s[j + 1]]
+
 -----------------------------------------------------------------------------
 (* Claims: buildGetExecutions                                              *)
 
 \* The worker waits for the response of a claim statement it sent.
-Claiming(o) == \E c \in srv : c.o = o /\ c.live
+Claiming(o) == \E i \in 1..Len(srv[o]) : srv[o][i].live
 
 \* Worker.claim() sends getExecutions, one claim statement at a time, with held =
-\* this.held.keys(); a worker whose one slot is busy still polls (batch size 0), which releases
-\* orphans but claims nothing. The statement starts with claim_clock: select ... from
-\* _private_orchestrators where id = o for key share. A delete in progress holds the row until
-\* its transaction commits (Release), so the claim waits (not enabled); a row that is gone
-\* selects nothing and the statement claims and releases nothing, a step that changes nothing
-\* and is left out. Without the lock (mutation) the claim only reads the row, sees one whose
-\* delete has not committed, and recovery does not wait for it.
+\* { ids: this.held.keys(), generation: ++this.claimGeneration }; a worker whose one slot is
+\* busy still polls (batch size 0), which releases orphans but claims nothing. The statement
+\* starts with claim_clock: select ... from _private_orchestrators where id = o for key share. A
+\* delete in progress holds the row until its transaction commits (Release), so the claim waits
+\* (not enabled); a row that is gone selects nothing and the statement claims and releases
+\* nothing, a step that changes nothing and is left out. Without the lock (mutation) the claim
+\* only reads the row, sees one whose delete has not committed, and recovery does not wait.
+\* The generation is kept as the order of srv[o]: a new statement is newer than every one in
+\* flight, and no row has a newer generation yet.
 \* (Reduction: workers stop polling once every execution completed.)
 ClaimStart(o) ==
   /\ o \in alive /\ ~Claiming(o)
   /\ \E e \in Execs : status[e] = "pending"
   /\ IF UseOwnerLock THEN o \in registered /\ rmPhase[o] /= "deleted"
                      ELSE o \in registered \/ rmPhase[o] = "deleted"
-  /\ srv' = srv \cup {[o |-> o, held |-> {e \in Execs : held[o][e] /= 0},
-                       full |-> \E a \in attempts : a.o = o /\ a.ph = "run", live |-> TRUE]}
+  /\ srv' = [srv EXCEPT ![o] = Append(@, [held |-> {e \in Execs : held[o][e] /= 0},
+                full |-> \E a \in attempts : a.o = o /\ a.ph = "run", live |-> TRUE,
+                newer |-> {}])]
   /\ UNCHANGED <<status, lockedBy, token, retries, nextToken, registered, alive, held, attempts,
                  net, replies, rmPhase, rmSnap, faults, staleWrite>>
 
 \* claimed: an available execution (for update skip locked), if the worker has a free slot, gets
-\* locked_by = o and a fresh claim_token; released_orphans: rows of the queue locked by o that
-\* the worker does not hold get locked_by = null. Both run on the statement's snapshot (a row
-\* released here is not claimed here) and commit with it. The response reaches the worker if it
-\* still waits on that connection (for (const exec of executions) this.held.set(exec.id,
-\* exec.claim_token), and the attempts start), or is lost (getExecutions rejects and is not
-\* retried).
-ClaimCommit(c, lost) ==
-  /\ c \in srv
-  /\ IF lost THEN c.live /\ Fault ELSE UNCHANGED faults
-  /\ LET avail == {x \in Execs : Available(x)}
-     IN \E pick \in IF c.full \/ avail = {} THEN {{}} ELSE {{e} : e \in avail} :
-       LET orphans == IF UseHeld THEN {e \in Execs : lockedBy[e] = c.o /\ e \notin c.held} ELSE {}
-           t == nextToken + 1
-           got == c.live /\ ~lost /\ c.o \in alive
-       IN /\ lockedBy' = [e \in Execs |->
-                            IF e \in pick THEN c.o ELSE IF e \in orphans THEN None ELSE lockedBy[e]]
-          /\ token' = [e \in Execs |-> IF e \in pick THEN t ELSE token[e]]
-          /\ nextToken' = IF pick = {} THEN nextToken ELSE t
-          /\ held' = IF got THEN [held EXCEPT ![c.o] = [e \in Execs |->
-                                    IF e \in pick THEN t ELSE held[c.o][e]]]
-                     ELSE held
-          /\ attempts' = IF got THEN attempts \cup {[o |-> c.o, e |-> e, t |-> t, ph |-> "run",
-                                                     out |-> "completed"] : e \in pick}
-                         ELSE attempts
-  /\ srv' = srv \ {c}
+\* locked_by = o, a fresh claim_token and the statement's claim_generation; released_orphans:
+\* rows of the queue locked by o that the worker does not hold, with a lower claim_generation,
+\* get locked_by = null. Both run on the statement's snapshot (a row released here is not claimed
+\* here) and commit with it. The response reaches the worker if it still waits on that
+\* connection (for (const exec of executions) this.held.set(exec.id, exec.claim_token), and the
+\* attempts start), or is lost (getExecutions rejects and is not retried).
+ClaimCommit(o, i, lost) ==
+  /\ i \in 1..Len(srv[o])
+  /\ LET c == srv[o][i] IN
+     /\ IF lost THEN c.live /\ Fault ELSE UNCHANGED faults
+     /\ LET avail == {x \in Execs : Available(x)}
+        IN \E pick \in IF c.full \/ avail = {} THEN {{}} ELSE {{e} : e \in avail} :
+          LET orphans == IF UseHeld
+                           THEN {e \in Execs : lockedBy[e] = o /\ e \notin c.held
+                                               /\ (UseGeneration => e \notin c.newer)}
+                           ELSE {}
+              t == nextToken + 1
+              got == c.live /\ ~lost /\ o \in alive
+              rest == RemoveAt(srv[o], i)
+          IN /\ lockedBy' = [e \in Execs |->
+                               IF e \in pick THEN o ELSE IF e \in orphans THEN None ELSE lockedBy[e]]
+             /\ token' = [e \in Execs |-> IF e \in pick THEN t ELSE token[e]]
+             /\ nextToken' = IF pick = {} THEN nextToken ELSE t
+             /\ held' = IF got THEN [held EXCEPT ![o] = [e \in Execs |->
+                                       IF e \in pick THEN t ELSE held[o][e]]]
+                        ELSE held
+             /\ attempts' = IF got THEN attempts \cup {[o |-> o, e |-> e, t |-> t, ph |-> "run",
+                                                        out |-> "completed"] : e \in pick}
+                            ELSE attempts
+             \* The picked row now has this statement's generation: newer than the statements
+             \* sent before it (j < i), older than those sent after it.
+             /\ srv' = [srv EXCEPT ![o] = [j \in 1..Len(rest) |->
+                          [rest[j] EXCEPT !.newer = IF j < i THEN @ \cup pick ELSE @ \ pick]]]
   /\ UNCHANGED <<status, retries, registered, alive, net, replies, rmPhase, rmSnap, staleWrite>>
 
 \* A connection error before the claim committed: the worker polls again on another connection
 \* while Postgres still runs the statement (it does not notice the client is gone while it waits
-\* on a lock), which may commit after later claims with the held list it was sent with.
+\* on a lock, and a query delayed in the network still runs), so it may commit after later
+\* claims, with the held list and generation it was sent with.
 ClaimGiveUp(o) ==
   /\ LateClaims
   /\ Claiming(o)
   /\ Fault
-  /\ srv' = {IF c.o = o THEN [c EXCEPT !.live = FALSE] ELSE c : c \in srv}
+  /\ srv' = [srv EXCEPT ![o] = [j \in 1..Len(@) |-> [@[j] EXCEPT !.live = FALSE]]]
   /\ UNCHANGED <<status, lockedBy, token, retries, nextToken, registered, alive, held, attempts,
                  net, replies, rmPhase, rmSnap, staleWrite>>
 
@@ -254,7 +272,7 @@ Crash(o) ==
   /\ alive' = alive \ {o}
   /\ attempts' = {a \in attempts : a.o /= o}
   /\ held' = [held EXCEPT ![o] = [e \in Execs |-> 0]]
-  /\ srv' = {IF c.o = o THEN [c EXCEPT !.live = FALSE] ELSE c : c \in srv}
+  /\ srv' = [srv EXCEPT ![o] = [j \in 1..Len(@) |-> [@[j] EXCEPT !.live = FALSE]]]
   /\ UNCHANGED <<status, lockedBy, token, retries, nextToken, registered, net, replies, rmPhase,
                  rmSnap, staleWrite>>
 
@@ -270,7 +288,7 @@ RemoveBegin(o) ==
 \* delete from _private_orchestrators: waits for the key share locks of claims in flight.
 DeleteOwner(o) ==
   /\ rmPhase[o] = "snap"
-  /\ UseOwnerLock => ~\E c \in srv : c.o = o
+  /\ UseOwnerLock => srv[o] = <<>>
   /\ registered' = registered \ {o}
   /\ rmPhase' = [rmPhase EXCEPT ![o] = "deleted"]
   /\ UNCHANGED <<status, lockedBy, token, retries, nextToken, alive, held, attempts,
@@ -292,7 +310,7 @@ Release(o) ==
 Next ==
   \/ \E o \in Orchs : ClaimStart(o) \/ ClaimGiveUp(o)
                       \/ Crash(o) \/ RemoveBegin(o) \/ DeleteOwner(o) \/ Release(o)
-  \/ \E c \in srv : ClaimCommit(c, FALSE) \/ ClaimCommit(c, TRUE)
+  \/ \E o \in Orchs, i \in 1..(MaxFaults + 1) : ClaimCommit(o, i, FALSE) \/ ClaimCommit(o, i, TRUE)
   \/ \E a \in attempts : SaveStep(a) \/ Resend(a) \/ \E out \in Outcomes : Finish(a, out)
   \/ \E m \in net : Apply(m, FALSE) \/ Apply(m, TRUE)
   \/ \E m \in replies : ReceiveReply(m) \/ LoseReply(m)
@@ -302,8 +320,7 @@ Next ==
 Fairness ==
   /\ \A o \in Orchs : WF_vars(ClaimStart(o)) /\ SF_vars(DeleteOwner(o))
                       /\ WF_vars(Release(o)) /\ WF_vars(o \notin alive /\ RemoveBegin(o))
-  /\ \A o \in Orchs, lv \in BOOLEAN :
-       WF_vars(\E c \in srv : c.o = o /\ c.live = lv /\ ClaimCommit(c, FALSE))
+  /\ \A o \in Orchs, i \in 1..(MaxFaults + 1) : WF_vars(ClaimCommit(o, i, FALSE))
   /\ WF_vars(\E a \in attempts : Resend(a))
   /\ WF_vars(\E a \in attempts : \E out \in Outcomes : Finish(a, out))
   /\ WF_vars(\E m \in net : Apply(m, FALSE))
