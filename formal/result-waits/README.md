@@ -14,12 +14,12 @@ pnpm vitest run tests/integration/formal-result-waits.test.ts   # conformance an
 |---|---|
 | `ClaimAwaited`, `ClaimWaiter` | `buildGetExecutions` (`for update skip locked`, `attempts + 1`); the waiter when woken or when its `run_at` (the deadline) passed |
 | `SettleSnapshot` | `buildReturnExecutions` starts: its snapshot |
-| `SettleLock` | `valid_results ... for update of e`, which waits for the row lock and re-reads the newest row, `result_waiters` included |
-| `SettleCommit` | `completed_results` / `permanently_failed_children` (cancelled when flagged, `permanently_failed` when `attempts_exhausted`) or `retried` (`attempts < max_attempts`), then `resolved_result_waits` calling `_private_resolve_result_waits` |
+| `SettleLock` | `notifying`: a row whose snapshot shows result waiters goes to `_private_lock_notifying`, which locks it with the waiters it reads now (`_private_notified_executions`) all at once (`_private_lock_executions`: nowait, else wait for one busy row alone holding none, retry); then `valid_results ... for update of e`, which re-reads the newest row, `result_waiters` included. A row whose snapshot showed no waiters is locked there alone |
+| `SettleCommit` | `completed_results` / `permanently_failed_children` (cancelled when flagged, `permanently_failed` when `attempts_exhausted`) or `retried` (`attempts < max_attempts`), then `resolved_result_waits` calling `_private_resolve_result_waits`, which locks the waiter unless `notifying` did |
 | `CrashAwaited` | the awaited's worker dies: its settlement rolls back and `_private_remove_orchestrators` releases the row, setting `attempts_exhausted` when no attempt is left; its update waits for a lock another statement holds |
 | `CrashWaiter` | the same for the waiter: its race rolls back, stale recovery releases it |
-| `CancelLock`, `CancelBody` | `cancel_execution()`: `_private_lock_executions`, then flag a running row or fail a pending one (`pending` CTE) and resolve its `result_waiters`; also `clearWaitingState`, which cancels a timed-out child with it |
-| `SupersedeSnapshot`, `SupersedeLock`, `SupersedeCommit` | `invoke()` superseding a running execution (`superseded ... for update`, `resolved`) |
+| `CancelLock`, `CancelBody` | `cancel_execution()`: `_private_lock_executions` on its graph and the executions it notifies (`_private_notified_executions`, the waiter), all at once, then flag a running row or fail a pending one (`pending` CTE) and resolve its `result_waiters`; also `clearWaitingState`, which cancels a timed-out child with it |
+| `SupersedeSnapshot`, `SupersedeLock`, `SupersedeCommit` | `invoke()` superseding a running execution (`superseded ... for update`, then `resolved` locks the waiter) |
 | `LoadStep` | `waitForAny()`'s `loadStep` returning the memoized winner on a replay |
 | `RaceLockAwaited` | `_private_register_event_race`: `_private_lock_executions(v_awaited_ids)`, all at once |
 | `RaceBody` | the rest of it under the waiter's row lock: `settled` (outcome of an ended execution at once), `registered` + `result_waiters` append, winner by `step.created_at` then branch order, deadline set by the first call and the timeout after it, suspend; or store the winner, close branches, delete subscriptions and remove entries from open executions' `result_waiters` |
@@ -28,8 +28,11 @@ pnpm vitest run tests/integration/formal-result-waits.test.ts   # conformance an
 
 `covers` lists these functions for the drift check (`just verify-drift`).
 
-Row locks are explicit (`lockA`, `lockW`): a statement that ends an awaited execution holds its row
-and then locks the waiter's row; the race locks the awaited rows and then the waiter's.
+Row locks are explicit (`lockA`, `lockW`). Since #141 settlement and `cancel_execution()` lock an
+ending awaited row together with its waiter, never holding one while waiting for the other. Two
+paths still hold the row and then lock the waiter: a settlement whose snapshot showed no waiters
+(the race appended itself after it) and `invoke()` superseding. The race locks the awaited rows and
+then the waiter's, so nothing holds the waiter while it waits for an awaited row.
 
 Properties: `OutcomeBeforeDeadline` (a branch holds the awaited's real outcome, and only if it ended
 before the deadline), `TimeoutOnlyIfNoOutcome`, `OneStableWinner` (every replay returns the winner,
@@ -43,13 +46,14 @@ Mutations, each with the counterexample the checker finds:
 |---|---|---|---|
 | `SnapshotWaiters.cfg` | settlement and superseding read `result_waiters` from the snapshot | `TimeoutOnlyIfNoOutcome` | the awaited's settlement takes its snapshot, the race registers (appends to `result_waiters`) and suspends, the settlement locks the row and completes it with the snapshot's empty `result_waiters`; the deadline passes and the race times out although the outcome settled before it |
 | `SnapshotWaitersNoTimeout.cfg` | the same, without a timeout | `EventuallyReturns` | the same lost entry: the waiter stays suspended at `run_at = infinity` |
-| `WaiterFirst.cfg` | the race locks the waiter before the awaited rows | `NoDeadlock` | the race suspends; `cancel_execution()` locks the pending awaited row; the waiter times out and its replay locks its own row and waits for the awaited row, while the cancel waits for the waiter's row in `_private_resolve_result_waits` (Postgres aborts one with a deadlock error) |
+| `WaiterFirst.cfg` | the race locks the waiter before the awaited rows | `NoDeadlock` | settlement takes its snapshot before the race registers, so it locks the awaited row alone; the waiter times out and its replay locks its own row and waits for the awaited row, while the settlement waits for the waiter's row in `_private_resolve_result_waits` (Postgres aborts one with a deadlock error) |
 | `NoExpiryCheck.cfg` | `_private_resolve_result_waits` ignores `expires_at` | `OutcomeBeforeDeadline` | the race suspends, `cancel_execution()` locks the awaited row, the deadline passes, the cancel stores the outcome |
+| `RowThenWaiter.cfg` | the design before #141: settlement and `cancel_execution()` lock the row, then the waiter | passes (520,564 states) | nothing here holds the waiter while it waits for an awaited row; the deadlock this order caused needs the waiter's cascade to a linked child, which `formal/cancellation` (`NotifyAfterLock.cfg`) covers |
 | `NoCleanup.cfg` | a settled race keeps its entries | `NoStaleWaiters` | one awaited is already cancelled and wins at once; the other, still pending, keeps the waiter's entry |
 
 Results at the bounds below (2 awaited executions, one waiter, one cancel of the first, one
-supersede of the second, `max_attempts` 2, one crash): `ResultWaits.cfg` (timeout) 520,564
-distinct states, `NoTimeout.cfg` 143,639, both with liveness, a few seconds each.
+supersede of the second, `max_attempts` 2, one crash): `ResultWaits.cfg` (timeout) 518,097
+distinct states, `NoTimeout.cfg` 142,878, both with liveness, a few seconds each.
 
 ## Conformance and replay
 
@@ -69,7 +73,9 @@ superseding and `_private_remove_orchestrators`. It observes `aStatus`, `attempt
   retry moves the backoff's `run_at`.
 - Conformance: a settlement whose snapshot predates the race resolves it from the locked row (and
   does not conform to `SnapshotWaiters`); an outcome stored before the deadline wins over the timeout
-  (and does not conform to `NoCleanup`).
+  (and does not conform to `NoCleanup`); a settlement whose snapshot shows the waiter, started while
+  the test holds the waiter's row, waits without holding the awaited row and then holds both
+  (`_private_lock_notifying`), once for a retry and once for the completion that resolves the wait.
 - Replay: the counterexamples of `SnapshotWaiters`, `NoExpiryCheck` and `NoCleanup`, taken on the
   design with `behaviorOf()`, end on the real code where the design does; replayed against the
   `SnapshotWaiters` states, the real code differs at `SettleCommit` (`sub`, `step`, `wStatus`). Six
@@ -93,4 +99,4 @@ waiter's own cancellation or completion while it waits, removal of the awaited r
 from the same locked rows), removing pending schedule executions, claim tokens and lost responses
 of the waiter (a crash stands for them), and the exact timestamps behind the winner order.
 
-Last checked against the code at b5e7858.
+Last checked against the code at e7e06be (#141).

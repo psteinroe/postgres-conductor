@@ -10,3 +10,5 @@ packages/pgconductor-js/src/query-builder.ts buildReturnExecutions
 packages/pgconductor-js/src/query-builder.ts buildRegisterEventRace
 packages/pgconductor-js/src/query-builder.ts buildClearWaitingState
 packages/pgconductor-js/src/task-context.ts waitForAny
+migrations/0000000001_setup.sql _private_notified_executions
+migrations/0000000001_setup.sql _private_lock_notifying

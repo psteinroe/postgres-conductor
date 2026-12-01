@@ -10,3 +10,8 @@
 12 -config NoExpiryCheck.cfg ResultWaits.tla
 # mutation: a settled race does not remove its result_waiters entries
 12 -config NoCleanup.cfg ResultWaits.tla
+# the design before #141: an ending awaited row is locked first and its waiter after it. It passes
+# here: nothing in this model holds the waiter's row while it waits for an awaited row (the race
+# locks the awaited rows first). The deadlock it caused needs the waiter's own cascade to a linked
+# child (formal/cancellation, NotifyAfterLock.cfg)
+0 -config RowThenWaiter.cfg ResultWaits.tla

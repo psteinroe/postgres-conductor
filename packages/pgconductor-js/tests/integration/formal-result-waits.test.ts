@@ -84,6 +84,17 @@ type Harness = {
 	drivers: Record<string, Driver<WaitState>>;
 	observe: () => Promise<WaitState>;
 	cleanup: () => Promise<void>;
+	/** what the holdWaiter option saw: the awaited row while the settlement waited, W after */
+	probes: { awaitedFreeWhileWaiting: boolean[]; waiterHeldByLock: boolean[] };
+};
+
+type SetupOptions = {
+	/**
+	 * A settlement whose snapshot shows the waiter in result_waiters starts at SettleSnapshot
+	 * while the test holds W's row: _private_lock_notifying must wait for it without holding the
+	 * awaited row. SettleLock releases W's row, and the settlement then holds both.
+	 */
+	holdWaiter?: boolean;
 };
 
 const queueOf = (a: A) => `awaited-${a}`;
@@ -233,7 +244,7 @@ describe("ResultWaits", () => {
 		await pool?.destroy();
 	});
 
-	async function setup(): Promise<Harness> {
+	async function setup(options: SetupOptions = {}): Promise<Harness> {
 		const db = await pool.child();
 		// several connections: the race waits on a lock while other steps run
 		const sql = postgres(db.url, { max: 6, onnotice: () => {} });
@@ -323,6 +334,21 @@ describe("ResultWaits", () => {
 		const snapshots = new Set<A>();
 		const early = new Map<A, { tx: OpenTransaction; statement: Promise<unknown> }>();
 		let raceLock: OpenTransaction | null = null;
+		let waiterLock: OpenTransaction | null = null;
+		const probes: Harness["probes"] = { awaitedFreeWhileWaiting: [], waiterHeldByLock: [] };
+		// whether another transaction can lock the row right now
+		const lockable = (id: string) =>
+			observer
+				.begin(async (tx) => {
+					await tx`select 1 from pgconductor._private_executions where id = ${id}::uuid for update nowait`;
+				})
+				.then(
+					() => true,
+					(error: unknown) => {
+						if (error instanceof Error && "code" in error && error.code === "55P03") return false;
+						throw error;
+					},
+				);
 
 		// the awaited orchestrators heartbeat with every step, so stale recovery leaves them alone
 		const heartbeat = () => sql`
@@ -343,8 +369,9 @@ describe("ResultWaits", () => {
 		};
 
 		// A settlement whose snapshot the model takes while, or before, a race holds the awaited row
-		// and whose lock follows the race's commit: the statement starts in a transaction of the
-		// test's own, takes its snapshot and waits for the race's lock; SettleCommit commits it
+		// and whose lock follows the race's commit (or, with holdWaiter, the test's hold on W's row):
+		// the statement starts in a transaction of the test's own, takes its snapshot and waits for
+		// the lock; SettleCommit commits it
 		const startEarly = async (a: A, steps: Step[], index: number) => {
 			const settles = earlySettlement(steps, index, a);
 			if (!settles || early.has(a)) return;
@@ -391,13 +418,24 @@ describe("ResultWaits", () => {
 				const a = awaitedParam(p);
 				snapshots.add(a);
 				if (raceLock) await startEarly(a, steps, index);
+				else if (options.holdWaiter && (await observe()).waiting[a - 1]) {
+					waiterLock = await holdRowLock(db.url, "pgconductor._private_executions", {
+						id: waiterId,
+					});
+					await startEarly(a, steps, index);
+					probes.awaitedFreeWhileWaiting.push(await lockable(ids[a]));
+				}
 			},
 			// the lock of a settlement started early follows the race's commit: wait until its
 			// statement ran; any other settlement runs at SettleCommit
 			SettleLock: async ({ params: [p] }) => {
 				const a = awaitedParam(p);
 				snapshots.delete(a);
+				const holder = waiterLock;
+				waiterLock = null;
+				if (holder) await holder.commit();
 				await early.get(a)?.statement;
+				if (holder) probes.waiterHeldByLock.push(!(await lockable(waiterId)));
 			},
 			SettleCommit: async ({ params: [p, r] }) => {
 				const a = awaitedParam(p);
@@ -489,6 +527,7 @@ describe("ResultWaits", () => {
 		const cleanup = async () => {
 			for (const { tx } of early.values()) await tx.rollback();
 			await raceLock?.rollback();
+			await waiterLock?.rollback();
 			polls.open();
 			proceed.openAll();
 			finish.openAll();
@@ -500,7 +539,7 @@ describe("ResultWaits", () => {
 			}
 		};
 
-		return { drivers, observe, cleanup };
+		return { drivers, observe, cleanup, probes };
 	}
 
 	async function run(
@@ -588,6 +627,55 @@ describe("ResultWaits", () => {
 			expectConforms(conform({ ...MODEL, trace, name: "result-waits-cancel-deadline" }));
 			// a race that keeps its entries would leave b2's
 			expectDoesNotConform(conform({ ...NO_CLEANUP, trace }));
+		}, 120000);
+
+		// _private_lock_notifying: a settlement whose snapshot shows the waiter locks the awaited
+		// row and W's row at once. While the test holds W's row, the settlement waits without
+		// holding the awaited row; once it has both, it resolves the wait at SettleCommit.
+		test("a settlement locks the awaited row with its waiter at once", async () => {
+			const actions = [
+				"Init",
+				"RaceLockAwaited",
+				"RaceBody",
+				"ClaimAwaited(1)",
+				"SettleSnapshot(1)",
+				"SettleLock(1)",
+				'SettleCommit(1,"failed")',
+				"ClaimAwaited(1)",
+				"SettleSnapshot(1)",
+				"SettleLock(1)",
+				'SettleCommit(1,"completed")',
+				"ClaimWaiter",
+				"RaceLockAwaited",
+				"RaceBody",
+			];
+			const h = await setup({ holdWaiter: true });
+			let trace: TraceRecorder<WaitState>;
+			try {
+				trace = await drive(stepsOf(actions), h);
+			} finally {
+				await h.cleanup();
+			}
+
+			// both settlements had W in their snapshot: the first one retried, the second resolved
+			expect(h.probes).toEqual({
+				awaitedFreeWhileWaiting: [true, true],
+				waiterHeldByLock: [true, true],
+			});
+			expect(trace.observations[6]?.state).toMatchObject({
+				aStatus: ["pending", "pending"],
+				attempts: [1, 0],
+				step: ["none", "none"],
+				wStatus: "suspended",
+			});
+			expect(trace.last()).toMatchObject({
+				aStatus: ["completed", "pending"],
+				attempts: [2, 0],
+				step: ["completed", "closed"],
+				winner: 1,
+				returned: [1],
+			});
+			expectConforms(conform({ ...MODEL, trace, name: "result-waits-notifying" }));
 		}, 120000);
 	});
 
