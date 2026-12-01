@@ -258,8 +258,9 @@ export class Orchestrator {
 				// NOW signal that orchestrator has started
 				this.startDeferred.resolve();
 
-				// Wait for shutdown signal or all workers to complete
-				await Promise.race([allWorkers, shutdown]);
+				// Wait for shutdown signal or all workers to complete. Running without workers keeps the
+				// orchestrator registered (and heartbeating) until it is stopped; draining has nothing to do
+				await (runOnce || this.workers.length ? Promise.race([allWorkers, shutdown]) : shutdown);
 
 				// Stop gracefully, and fail if a worker could not settle its results
 				await this.stopWorkers();
