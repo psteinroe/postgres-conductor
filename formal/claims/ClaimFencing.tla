@@ -1,0 +1,333 @@
+------------------------------- MODULE ClaimFencing -------------------------------
+(***************************************************************************)
+(* The promise: claim fencing. (AGENTS.md, Claims and Retries.)            *)
+(*  - At most one attempt of an execution can settle, save steps or        *)
+(*    acknowledge signals at a time: a late or retried request from an     *)
+(*    earlier claim (same orchestrator after a lost response, or a stale   *)
+(*    orchestrator that was recovered but still runs) never modifies a     *)
+(*    newer claim.                                                         *)
+(*  - No execution stays locked by an orchestrator that is gone.           *)
+(*  - An execution claimed by a worker that crashed or lost the claim's    *)
+(*    response is eventually released and run to completion.              *)
+(*                                                                         *)
+(* Two orchestrators with one worker each on one queue. The Survivor never *)
+(* crashes and is never recovered as stale (someone must stay up for       *)
+(* "eventually"); the other one may crash, be recovered as stale while it  *)
+(* still runs, and both lose responses. Faults are bounded by MaxFaults.   *)
+(*                                                                         *)
+(* Statements are sent to Postgres as messages: a write (settlement,       *)
+(* saveStep / signal acknowledgement) runs at any later time, a lost       *)
+(* response makes the worker send it again, and a connection error may     *)
+(* leave the original running too, so a request can commit twice and late.*)
+(* A claim statement takes its owner-row lock (ClaimStart) and writes its  *)
+(* rows (ClaimCommit) as two steps; recovery takes its snapshot            *)
+(* (RemoveBegin), deletes owners (DeleteOwner) and releases their          *)
+(* executions (Release) in a second statement.                             *)
+(***************************************************************************)
+EXTENDS Naturals, FiniteSets
+
+CONSTANTS
+  Execs,          \* execution ids, e.g. {e1}
+  Orchs,          \* orchestrator ids, e.g. {p1, p2}
+  Survivor,       \* the orchestrator that stays up, e.g. p2
+  None,           \* no orchestrator (locked_by is null)
+  MaxFaults,      \* bound on crashes, lost responses, duplicate commits and late claims
+  MaxRetries,     \* bound on settlements that put an execution back (failed with retries left)
+  UseClaimToken,  \* TRUE: settlement and saveStep also match claim_token (the code)
+  UseOwnerLock,   \* TRUE: a claim locks its owner row for key share (the code)
+  FreshRelease,   \* TRUE: recovery releases in a second statement with a new snapshot (the code)
+  UseHeld,        \* TRUE: a claim releases rows of its orchestrator its worker does not hold (the code)
+  LateClaims      \* TRUE: a claim the worker gave up on (connection error) may still commit later
+
+Outcomes == {"completed", "retry"}
+
+VARIABLES
+  status,      \* _private_executions: "pending" | "completed"
+  lockedBy,    \* _private_executions.locked_by
+  token,       \* _private_executions.claim_token (0 = none yet)
+  retries,     \* settlements that put the execution back
+  nextToken,   \* gen_random_uuid(): every claim gets a token never used before
+  registered,  \* _private_orchestrators rows (committed or not yet deleted)
+  alive,       \* processes that have not crashed
+  held,        \* worker: held[o][e] = claim token it holds for e, 0 = none (Map id -> token)
+  attempts,    \* worker: attempts [o, e, t, ph, out], ph "run" | "settling", out the result sent
+  srv,         \* claim statements running in Postgres, holding the owner-row lock:
+               \* [o, held (ids sent), full (no free slot), live (the worker waits on it)]
+  net,         \* write statements sent and not yet run: [kind, o, e, t, out]
+  replies,     \* responses of settlements that ran, not yet received
+  rmPhase,     \* _private_remove_orchestrators() for o: "none" | "snap" | "deleted" | "done"
+  rmSnap,      \* the executions locked by o in the delete statement's snapshot
+  faults,      \* faults so far
+  staleWrite   \* ghost: a write passed the fence for a claim that is not the row's current one
+
+vars == <<status, lockedBy, token, retries, nextToken, registered, alive, held, attempts,
+          srv, net, replies, rmPhase, rmSnap, faults, staleWrite>>
+
+Tokens == 0..nextToken
+Msg == [kind : {"settle", "step"}, o : Orchs, e : Execs, t : Nat, out : Outcomes]
+Attempt == [o : Orchs, e : Execs, t : Nat, ph : {"run", "settling"}, out : Outcomes]
+Claim == [o : Orchs, held : SUBSET Execs, full : BOOLEAN, live : BOOLEAN]
+
+TypeOK ==
+  /\ status \in [Execs -> {"pending", "completed"}]
+  /\ lockedBy \in [Execs -> Orchs \cup {None}]
+  /\ token \in [Execs -> Tokens]
+  /\ retries \in [Execs -> Nat]
+  /\ registered \subseteq Orchs /\ alive \subseteq Orchs
+  /\ held \in [Orchs -> [Execs -> Tokens]]
+  /\ attempts \subseteq Attempt
+  /\ srv \subseteq Claim
+  /\ net \subseteq Msg /\ replies \subseteq Msg
+  /\ rmPhase \in [Orchs -> {"none", "snap", "deleted", "done"}]
+  /\ rmSnap \in [Orchs -> SUBSET Execs]
+  /\ faults \in 0..MaxFaults
+  /\ staleWrite \in BOOLEAN
+
+Init ==
+  /\ status = [e \in Execs |-> "pending"]
+  /\ lockedBy = [e \in Execs |-> None]
+  /\ token = [e \in Execs |-> 0]
+  /\ retries = [e \in Execs |-> 0]
+  /\ nextToken = 0
+  /\ registered = Orchs /\ alive = Orchs
+  /\ held = [o \in Orchs |-> [e \in Execs |-> 0]]
+  /\ attempts = {}
+  /\ srv = {} /\ net = {} /\ replies = {}
+  /\ rmPhase = [o \in Orchs |-> "none"]
+  /\ rmSnap = [o \in Orchs |-> {}]
+  /\ faults = 0
+  /\ staleWrite = FALSE
+
+Fault == faults < MaxFaults /\ faults' = faults + 1
+
+Available(e) == status[e] = "pending" /\ lockedBy[e] = None
+
+-----------------------------------------------------------------------------
+(* Claims: buildGetExecutions                                              *)
+
+\* The worker waits for the response of a claim statement it sent.
+Claiming(o) == \E c \in srv : c.o = o /\ c.live
+
+\* Worker.claim() sends getExecutions, one claim statement at a time, with held =
+\* this.held.keys(); a worker whose one slot is busy still polls (batch size 0), which releases
+\* orphans but claims nothing. The statement starts with claim_clock: select ... from
+\* _private_orchestrators where id = o for key share. A delete in progress holds the row until
+\* its transaction commits (Release), so the claim waits (not enabled); a row that is gone
+\* selects nothing and the statement claims and releases nothing, a step that changes nothing
+\* and is left out. Without the lock (mutation) the claim only reads the row, sees one whose
+\* delete has not committed, and recovery does not wait for it.
+\* (Reduction: workers stop polling once every execution completed.)
+ClaimStart(o) ==
+  /\ o \in alive /\ ~Claiming(o)
+  /\ \E e \in Execs : status[e] = "pending"
+  /\ IF UseOwnerLock THEN o \in registered /\ rmPhase[o] /= "deleted"
+                     ELSE o \in registered \/ rmPhase[o] = "deleted"
+  /\ srv' = srv \cup {[o |-> o, held |-> {e \in Execs : held[o][e] /= 0},
+                       full |-> \E a \in attempts : a.o = o /\ a.ph = "run", live |-> TRUE]}
+  /\ UNCHANGED <<status, lockedBy, token, retries, nextToken, registered, alive, held, attempts,
+                 net, replies, rmPhase, rmSnap, faults, staleWrite>>
+
+\* claimed: an available execution (for update skip locked), if the worker has a free slot, gets
+\* locked_by = o and a fresh claim_token; released_orphans: rows of the queue locked by o that
+\* the worker does not hold get locked_by = null. Both run on the statement's snapshot (a row
+\* released here is not claimed here) and commit with it. The response reaches the worker if it
+\* still waits on that connection (for (const exec of executions) this.held.set(exec.id,
+\* exec.claim_token), and the attempts start), or is lost (getExecutions rejects and is not
+\* retried).
+ClaimCommit(c, lost) ==
+  /\ c \in srv
+  /\ IF lost THEN c.live /\ Fault ELSE UNCHANGED faults
+  /\ LET avail == {x \in Execs : Available(x)}
+     IN \E pick \in IF c.full \/ avail = {} THEN {{}} ELSE {{e} : e \in avail} :
+       LET orphans == IF UseHeld THEN {e \in Execs : lockedBy[e] = c.o /\ e \notin c.held} ELSE {}
+           t == nextToken + 1
+           got == c.live /\ ~lost /\ c.o \in alive
+       IN /\ lockedBy' = [e \in Execs |->
+                            IF e \in pick THEN c.o ELSE IF e \in orphans THEN None ELSE lockedBy[e]]
+          /\ token' = [e \in Execs |-> IF e \in pick THEN t ELSE token[e]]
+          /\ nextToken' = IF pick = {} THEN nextToken ELSE t
+          /\ held' = IF got THEN [held EXCEPT ![c.o] = [e \in Execs |->
+                                    IF e \in pick THEN t ELSE held[c.o][e]]]
+                     ELSE held
+          /\ attempts' = IF got THEN attempts \cup {[o |-> c.o, e |-> e, t |-> t, ph |-> "run",
+                                                     out |-> "completed"] : e \in pick}
+                         ELSE attempts
+  /\ srv' = srv \ {c}
+  /\ UNCHANGED <<status, retries, registered, alive, net, replies, rmPhase, rmSnap, staleWrite>>
+
+\* A connection error before the claim committed: the worker polls again on another connection
+\* while Postgres still runs the statement (it does not notice the client is gone while it waits
+\* on a lock), which may commit after later claims with the held list it was sent with.
+ClaimGiveUp(o) ==
+  /\ LateClaims
+  /\ Claiming(o)
+  /\ Fault
+  /\ srv' = {IF c.o = o THEN [c EXCEPT !.live = FALSE] ELSE c : c \in srv}
+  /\ UNCHANGED <<status, lockedBy, token, retries, nextToken, registered, alive, held, attempts,
+                 net, replies, rmPhase, rmSnap, staleWrite>>
+
+-----------------------------------------------------------------------------
+(* Attempts: worker.ts and task-context.ts                                 *)
+
+\* ctx.step() saving its result (saveStep), or SignalInbox acknowledging a signal: a write
+\* fenced by locked_by and claim_token (saveStep, acknowledgeSignals). It changes no row this
+\* model tracks; Apply records whether it passed the fence for a claim that is not current.
+SaveStep(a) ==
+  /\ a \in attempts /\ a.ph = "run" /\ a.o \in alive
+  /\ LET m == [kind |-> "step", o |-> a.o, e |-> a.e, t |-> a.t, out |-> "completed"]
+     IN /\ m \notin net
+        /\ net' = net \cup {m}
+  /\ UNCHANGED <<status, lockedBy, token, retries, nextToken, registered, alive, held, attempts,
+                 srv, replies, rmPhase, rmSnap, faults, staleWrite>>
+
+\* The handler ends; the flush sends the result to buildReturnExecutions. "retry" stands for a
+\* failure with attempts left (or a sleep): the execution becomes available again.
+Finish(a, out) ==
+  /\ a \in attempts /\ a.ph = "run" /\ a.o \in alive
+  /\ out = "retry" => retries[a.e] < MaxRetries
+  /\ attempts' = (attempts \ {a}) \cup {[a EXCEPT !.ph = "settling", !.out = out]}
+  /\ net' = net \cup {[kind |-> "settle", o |-> a.o, e |-> a.e, t |-> a.t, out |-> out]}
+  /\ UNCHANGED <<status, lockedBy, token, retries, nextToken, registered, alive, held,
+                 srv, replies, rmPhase, rmSnap, faults, staleWrite>>
+
+SettleMsg(a, m) ==
+  m.kind = "settle" /\ m.o = a.o /\ m.e = a.e /\ m.t = a.t
+
+\* query() retries a settlement whose connection failed: the same result is sent again.
+Resend(a) ==
+  /\ a \in attempts /\ a.ph = "settling" /\ a.o \in alive
+  /\ ~\E m \in net \cup replies : SettleMsg(a, m)
+  /\ net' = net \cup {[kind |-> "settle", o |-> a.o, e |-> a.e, t |-> a.t, out |-> a.out]}
+  /\ UNCHANGED <<status, lockedBy, token, retries, nextToken, registered, alive, held, attempts,
+                 srv, replies, rmPhase, rmSnap, faults, staleWrite>>
+
+\* The settlement's response arrived: this.release(id, claimToken) deletes the held entry only
+\* if it is still this attempt's token (a newer claim of the same execution stays held).
+ReceiveReply(m) ==
+  /\ m \in replies
+  /\ replies' = replies \ {m}
+  /\ IF m.o \in alive
+       THEN /\ held' = IF held[m.o][m.e] = m.t
+                        THEN [held EXCEPT ![m.o][m.e] = 0] ELSE held
+            /\ attempts' = {a \in attempts : ~SettleMsg(a, m)}
+       ELSE UNCHANGED <<held, attempts>>
+  /\ UNCHANGED <<status, lockedBy, token, retries, nextToken, registered, alive,
+                 srv, net, rmPhase, rmSnap, faults, staleWrite>>
+
+\* A settlement ran but its response was lost; Resend sends it again.
+LoseReply(m) ==
+  /\ m \in replies
+  /\ Fault
+  /\ replies' = replies \ {m}
+  /\ UNCHANGED <<status, lockedBy, token, retries, nextToken, registered, alive, held, attempts,
+                 srv, net, rmPhase, rmSnap, staleWrite>>
+
+-----------------------------------------------------------------------------
+(* Writes: buildReturnExecutions (valid_results) and saveStep             *)
+
+\* valid_results ... where e.locked_by = o and e.claim_token = r.claim_token for update of e.
+\* dup: a connection error left the original running beside the retry, so it runs again later.
+Apply(m, dup) ==
+  /\ m \in net
+  /\ IF dup THEN Fault ELSE UNCHANGED faults
+  /\ net' = IF dup THEN net ELSE net \ {m}
+  /\ LET fenced == lockedBy[m.e] = m.o /\ (UseClaimToken => token[m.e] = m.t)
+     IN /\ staleWrite' = (staleWrite \/ (fenced /\ token[m.e] /= m.t))
+        /\ IF fenced /\ m.kind = "settle"
+             THEN /\ lockedBy' = [lockedBy EXCEPT ![m.e] = None]
+                  /\ status' = IF m.out = "completed" THEN [status EXCEPT ![m.e] = "completed"]
+                               ELSE status
+                  /\ retries' = IF m.out = "retry" THEN [retries EXCEPT ![m.e] = @ + 1]
+                                ELSE retries
+             ELSE UNCHANGED <<lockedBy, status, retries>>
+  /\ replies' = IF m.kind = "settle" THEN replies \cup {m} ELSE replies
+  /\ UNCHANGED <<token, nextToken, registered, alive, held, attempts, srv,
+                 rmPhase, rmSnap>>
+
+-----------------------------------------------------------------------------
+(* Crashes and stale recovery: _private_remove_orchestrators()            *)
+
+\* The process dies: its attempts and held map are gone; statements it sent may still run.
+Crash(o) ==
+  /\ o /= Survivor /\ o \in alive
+  /\ Fault
+  /\ alive' = alive \ {o}
+  /\ attempts' = {a \in attempts : a.o /= o}
+  /\ held' = [held EXCEPT ![o] = [e \in Execs |-> 0]]
+  /\ srv' = {IF c.o = o THEN [c EXCEPT !.live = FALSE] ELSE c : c \in srv}
+  /\ UNCHANGED <<status, lockedBy, token, retries, nextToken, registered, net, replies, rmPhase,
+                 rmSnap, staleWrite>>
+
+\* Another orchestrator's heartbeat finds o stale (crashed, or alive but its heartbeats were
+\* lost) and calls _private_remove_orchestrators(): the delete statement takes its snapshot.
+RemoveBegin(o) ==
+  /\ o /= Survivor /\ o \in registered /\ rmPhase[o] = "none"
+  /\ rmPhase' = [rmPhase EXCEPT ![o] = "snap"]
+  /\ rmSnap' = [rmSnap EXCEPT ![o] = {e \in Execs : lockedBy[e] = o}]
+  /\ UNCHANGED <<status, lockedBy, token, retries, nextToken, registered, alive, held, attempts,
+                 srv, net, replies, faults, staleWrite>>
+
+\* delete from _private_orchestrators: waits for the key share locks of claims in flight.
+DeleteOwner(o) ==
+  /\ rmPhase[o] = "snap"
+  /\ UseOwnerLock => ~\E c \in srv : c.o = o
+  /\ registered' = registered \ {o}
+  /\ rmPhase' = [rmPhase EXCEPT ![o] = "deleted"]
+  /\ UNCHANGED <<status, lockedBy, token, retries, nextToken, alive, held, attempts,
+                 srv, net, replies, rmSnap, faults, staleWrite>>
+
+\* update _private_executions set locked_by = null where locked_by = any(v_ids): a second
+\* statement, whose snapshot includes the claims the delete waited for. The function's
+\* transaction commits here. Mutation: release what the delete's snapshot saw.
+Release(o) ==
+  /\ rmPhase[o] = "deleted"
+  /\ LET seen == IF FreshRelease THEN Execs ELSE rmSnap[o]
+     IN lockedBy' = [e \in Execs |-> IF e \in seen /\ lockedBy[e] = o THEN None ELSE lockedBy[e]]
+  /\ rmPhase' = [rmPhase EXCEPT ![o] = "done"]
+  /\ UNCHANGED <<status, token, retries, nextToken, registered, alive, held, attempts,
+                 srv, net, replies, rmSnap, faults, staleWrite>>
+
+-----------------------------------------------------------------------------
+
+Next ==
+  \/ \E o \in Orchs : ClaimStart(o) \/ ClaimGiveUp(o)
+                      \/ Crash(o) \/ RemoveBegin(o) \/ DeleteOwner(o) \/ Release(o)
+  \/ \E c \in srv : ClaimCommit(c, FALSE) \/ ClaimCommit(c, TRUE)
+  \/ \E a \in attempts : SaveStep(a) \/ Resend(a) \/ \E out \in Outcomes : Finish(a, out)
+  \/ \E m \in net : Apply(m, FALSE) \/ Apply(m, TRUE)
+  \/ \E m \in replies : ReceiveReply(m) \/ LoseReply(m)
+
+\* Postgres runs every statement and grants every lock eventually; live workers keep polling,
+\* finish their attempts and retry settlements; a crashed orchestrator is found stale.
+Fairness ==
+  /\ \A o \in Orchs : WF_vars(ClaimStart(o)) /\ SF_vars(DeleteOwner(o))
+                      /\ WF_vars(Release(o)) /\ WF_vars(o \notin alive /\ RemoveBegin(o))
+  /\ \A o \in Orchs, lv \in BOOLEAN :
+       WF_vars(\E c \in srv : c.o = o /\ c.live = lv /\ ClaimCommit(c, FALSE))
+  /\ WF_vars(\E a \in attempts : Resend(a))
+  /\ WF_vars(\E a \in attempts : \E out \in Outcomes : Finish(a, out))
+  /\ WF_vars(\E m \in net : Apply(m, FALSE))
+  /\ WF_vars(\E m \in replies : ReceiveReply(m))
+
+Spec == Init /\ [][Next]_vars /\ Fairness
+
+-----------------------------------------------------------------------------
+(* Properties                                                              *)
+
+\* A write passes the fence only for the claim the row currently holds.
+FencedWrites == ~staleWrite
+
+\* No execution is locked by an orchestrator whose row is gone (nothing would release it).
+NoOrphanLock ==
+  \A e \in Execs : lockedBy[e] /= None => (lockedBy[e] \in registered \/ rmPhase[lockedBy[e]] = "deleted")
+
+\* An attempt still running on a registered orchestrator keeps its claim: nothing releases or
+\* re-claims an execution while its worker holds it, so its handler never runs twice at once.
+ClaimHeld ==
+  \A a \in attempts :
+    (a.ph = "run" /\ a.o \in alive /\ a.o \in registered)
+      => (lockedBy[a.e] = a.o /\ token[a.e] = a.t)
+
+\* Liveness: every execution completes, whichever worker crashed or lost a response.
+AllCompleted == <>(\A e \in Execs : status[e] = "completed")
+=============================================================================
