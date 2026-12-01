@@ -1,0 +1,21 @@
+# what BreakingMigration.tla and StaleRecovery.tla stand for (see formal/drift.mjs)
+migrations/0000000001_setup.sql _private_remove_orchestrators
+packages/pgconductor-js/src/orchestrator.ts _internalStart
+packages/pgconductor-js/src/orchestrator.ts runHeartbeats
+packages/pgconductor-js/src/orchestrator.ts cleanup
+packages/pgconductor-js/src/schema-manager.ts ensureLatest
+packages/pgconductor-js/src/schema-manager.ts waitForOlderOrchestratorsToExit
+packages/pgconductor-js/src/database-client.ts registerOrchestrator
+packages/pgconductor-js/src/database-client.ts orchestratorHeartbeat
+packages/pgconductor-js/src/database-client.ts recoverStaleOrchestrators
+packages/pgconductor-js/src/database-client.ts sweepOrchestrators
+packages/pgconductor-js/src/database-client.ts countActiveOrchestratorsBelow
+packages/pgconductor-js/src/database-client.ts applyMigration
+packages/pgconductor-js/src/database-client.ts orchestratorShutdown
+packages/pgconductor-js/src/query-builder.ts buildRegisterOrchestrator
+packages/pgconductor-js/src/query-builder.ts buildOrchestratorHeartbeat
+packages/pgconductor-js/src/query-builder.ts buildRecoverStaleOrchestrators
+packages/pgconductor-js/src/query-builder.ts buildSweepOrchestrators
+packages/pgconductor-js/src/query-builder.ts buildCountActiveOrchestratorsBelow
+packages/pgconductor-js/src/query-builder.ts buildOrchestratorShutdown
+packages/pgconductor-js/src/query-builder.ts buildGetExecutions

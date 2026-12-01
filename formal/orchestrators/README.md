@@ -124,4 +124,50 @@ the others do not hit); a cancelled statement that still runs later (the model t
 cancel it); clock drift between processes (all times are database `clock_timestamp()`, `Date.now()`
 measures only durations).
 
-Last checked against the code at 0e4d951.
+## Keeping the models in step with the code
+
+`covers` lists the functions both models stand for (`just verify-drift`).
+`packages/pgconductor-js/tests/integration/formal-orchestrators.test.ts` runs the code through both:
+
+**BreakingMigration.** The migrator is the real `SchemaManager.ensureLatest()`, applying a breaking
+migration the test adds to its store. Its `sweepOrchestrators`, `countActiveOrchestratorsBelow` and
+`applyMigration` wait on gates, and the migration's own SQL waits on an advisory lock the test
+holds. That stops `applyMigration` after the share lock and the check, before the commit. Older
+orchestrators run the statements an older `Orchestrator` runs (`ensureLatest`, `registerOrchestrator`,
+`orchestratorHeartbeat`, `getExecutions`, `orchestratorShutdown`), and the test plays their control
+flow. Their code is not in this repository, only their statements. Observed: `row`, `shut`,
+`deadRows`, `locked` (a granted `ShareLock` in `pg_locks`), `migrated` and `lateClaim` (a claim that
+returned an execution) from the database, and `regReply`, `phase` and `mphase` from what the calls
+returned.
+- Conformance: an older orchestrator crashes and is restarted during the wait, and the migration
+  commits only after a later sweep stopped it. An older orchestrator registering while the
+  migration holds the share lock waits for the commit and gets `newer_migration_detected`. Both
+  conform to `BreakingMigration.cfg`, and neither conforms to `NoShareLock.cfg`.
+- Replay: `NoShareLock.cfg`'s counterexample is re-run on the fixed model with `Register(o1)` after
+  `Commit`, where the share lock puts it. Four seeded `-simulate` behaviours are also replayed.
+- Not observable: `locked` after a `LockShare` whose check finds an older row. That transaction takes
+  the lock and rolls back before anyone else can read it, so the observation leaves `locked` out.
+- Observed late: in the second conformance test, `Commit` is read after the blocked registration
+  committed too. `Register` changes none of the variables that observation holds.
+
+**StaleRecovery.** Real `Orchestrator`s run with fake timers, and their heartbeat connection is a
+client the test intercepts.
+- Time: a model tick is 10 minutes of fake time. On every tick, the test moves every row's
+  `last_heartbeat_at` back by a tick. On every commit, it moves the committed row half a tick forward,
+  so the database's real ages fall into the model's whole ticks.
+- Gates: each heartbeat waits to be sent, then to commit or fail (the test's outage), then to reply.
+  Each recovery waits to run or fail.
+- Observed: `row` and `age` from the database, and `st` from the calls in flight.
+- Conformance: an outage that only one orchestrator's heartbeat hits, after which the other recovers
+  only the crashed one (it does not conform to `MinStaleAfter.cfg`). A slow cycle that restarts the
+  stale age (it does not conform to `SlowRoundTrips.cfg`).
+- Replay: the counterexamples of `MinStaleAfter.cfg` and `SlowRoundTrips.cfg` are taken up to the
+  recovery, on the fixed model. There the recovering orchestrator stays waiting, and the victim's
+  next heartbeat commits. Seeded `-simulate` behaviours of `StaleRecovery.cfg` and `CycleDefault.cfg`
+  are also replayed.
+- Not replayed: behaviours that `CancelHeartbeat`, that `FailRecover` while the database is up, or
+  that `Recover` after a reply a third of the stale age after its send. Both deadlines are real
+  `AbortSignal.timeout()`s, which fake time does not reach; in the last case the deadline has
+  already passed, so the code fails the recovery.
+
+Last checked against the code at f9d42cc (the last change to what `covers` lists).
