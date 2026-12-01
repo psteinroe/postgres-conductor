@@ -1,0 +1,16 @@
+# what ClaimFencing.tla stands for (see formal/drift.mjs)
+# ClaimStart, ClaimCommit, ClaimGiveUp: claim_clock, claimed, released_orphans
+packages/pgconductor-js/src/query-builder.ts buildGetExecutions
+packages/pgconductor-js/src/worker.ts claim
+packages/pgconductor-js/src/database-client.ts getExecutions
+# Apply: valid_results and the writes fenced by locked_by and claim_token
+packages/pgconductor-js/src/query-builder.ts buildReturnExecutions
+packages/pgconductor-js/src/query-builder.ts buildSaveStep
+packages/pgconductor-js/src/query-builder.ts buildAckSignals
+# Finish, Resend, ReceiveReply, LoseReply: the flush, its retries and the held map
+packages/pgconductor-js/src/worker.ts send
+packages/pgconductor-js/src/worker.ts settleEach
+packages/pgconductor-js/src/worker.ts release
+packages/pgconductor-js/src/database-client.ts returnExecutions
+# RemoveBegin, DeleteOwner, Release
+migrations/0000000001_setup.sql _private_remove_orchestrators

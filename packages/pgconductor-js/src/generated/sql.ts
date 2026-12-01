@@ -103,6 +103,9 @@ create table pgconductor._private_executions (
     locked_by uuid,
     -- new on every claim, so a late or retried write from an earlier claim cannot touch a newer one
     claim_token uuid,
+    -- the claiming worker's statement number: a claim releases only its orchestrator's rows that an
+    -- earlier statement claimed, so one that commits late cannot release a newer claim
+    claim_generation bigint,
     "group" text,
     is_available boolean generated always as (locked_at is null and failed_at is null and completed_at is null) stored not null,
     attempts integer default 0 not null,

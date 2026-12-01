@@ -147,6 +147,8 @@ export class Worker<
 	>();
 	// Claim token of each execution claimed and not yet settled, including results buffered for flush
 	private readonly held = new Map<string, string>();
+	// Number of the last claim statement sent; never reset, since an orchestrator keeps its workers
+	private claimGeneration = 0;
 
 	constructor(
 		public readonly queueName: string,
@@ -422,7 +424,7 @@ export class Worker<
 				batchSize,
 				taskKeys,
 				running,
-				held: [...this.held.keys()],
+				held: { ids: [...this.held.keys()], generation: ++this.claimGeneration },
 			});
 			for (const id of cancelled) this._running.get(id)?.controller.abort({ reason: "cancelled" });
 			for (const stored of signals) this._running.get(stored.execution_id)?.inbox?.push(stored);

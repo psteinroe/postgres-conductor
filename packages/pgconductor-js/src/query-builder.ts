@@ -52,8 +52,12 @@ export type GetExecutionsArgs = {
 	taskKeys: string[];
 	/** Running executions, to read their cancellation and signals stored after `after_seq` */
 	running?: { execution_id: string; claim_token: string; after_seq: number | null }[];
-	/** Executions the worker holds; its other claims in the queue are released */
-	held?: string[];
+	/**
+	 * Executions the worker holds, and the number of this claim statement, larger than any the
+	 * worker sent before. Its other claims in the queue made by an earlier statement are released:
+	 * a statement that commits after the worker gave up on it cannot release a newer claim.
+	 */
+	held?: { ids: string[]; generation: number };
 };
 
 export type RemoveExecutionsArgs = {
@@ -691,7 +695,8 @@ export class QueryBuilder {
 						else e.waiting_step_key end,
 					locked_by = ${orchestratorId}::uuid,
 					locked_at = (select now_ts from claim_clock),
-					claim_token = gen_random_uuid()
+					claim_token = gen_random_uuid(),
+					claim_generation = ${held ? held.generation : null}::bigint
 				from claimable c
 				where e.id = c.id and e.queue = ${queueName}::text and e.is_available = true
 				returning e.id, e.task_key, e.queue, e.payload, e.waiting_on_execution_id,
@@ -737,8 +742,9 @@ export class QueryBuilder {
 			),${
 				held
 					? this.sql`
-			-- Release claims the worker does not hold, such as one whose response was lost. A worker
-			-- claims one statement at a time, so no claim it does not hold is in flight.
+			-- Release claims the worker does not hold, such as one whose response was lost. Only
+			-- claims of earlier statements: this one may commit after the worker gave up on it (a
+			-- connection error while it waited on a lock) and claimed again with a newer statement.
 			released_orphans as (
 				update pgconductor._private_executions e
 				set
@@ -747,7 +753,8 @@ export class QueryBuilder {
 				from claim_clock
 				where e.queue = ${queueName}::text
 					and e.locked_by = ${orchestratorId}::uuid
-					and not (e.id = any(${this.sql.array(held, 2951)}::uuid[]))
+					and not (e.id = any(${this.sql.array(held.ids, 2951)}::uuid[]))
+					and coalesce(e.claim_generation, 0) < ${held.generation}::bigint
 			),`
 					: this.sql``
 			} running as materialized (
