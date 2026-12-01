@@ -2,3 +2,10 @@
 0 SignalSettlement.tla
 # mutation: signal_count read from the snapshot instead of the locked row
 12 -config SnapshotCount.cfg SignalSettlement.tla
+# recorded runs of the code (tests/integration/signal-conformance.test.ts) conform
+0 conform -trace traces/settle-race.jsonl SignalSettlement.tla
+0 conform -trace traces/send-after-return.jsonl SignalSettlement.tla
+# the race run is no behaviour of the snapshot-count mutation
+20 conform -trace traces/settle-race.jsonl -config SnapshotCount.cfg SignalSettlement.tla
+# hand-mutated: settlement completes although s3 committed after its snapshot
+20 conform -trace traces/settle-race-completed.jsonl SignalSettlement.tla
