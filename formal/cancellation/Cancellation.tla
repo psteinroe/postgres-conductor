@@ -60,7 +60,7 @@ Txs == {"settle_g", "settle_p", "settle_w", "settle_c1", "settle_c2", "settle_h"
 SettleTx(r) == "settle_" \o r
 CancelTx(x) == "cancel_" \o x
 Outcomes == {"complete", "fail", "release"}
-NoSaved == <<"absent", "none">>
+NoSaved == <<"absent", "none", FALSE>>
 
 VARIABLES
   status,        \* r -> "absent" | "pending" (unclaimed, incl. suspended) | "running" (claimed)
@@ -69,7 +69,7 @@ VARIABLES
   waitOn,        \* r -> waiting_on_execution_id
   waiters,       \* r -> result_waiters (executions)
   owner,         \* r -> transaction holding the row lock, or None
-  saved,         \* r -> <<status, waitOn>> last committed, while another transaction holds r
+  saved,         \* r -> <<status, waitOn, cancelled>> last committed, while another transaction holds r
   released,      \* r -> the child already released once (bounds release/claim loops)
   lateCompleted, \* history: a linked child completed after p's failure committed
   pFail,         \* None, the transaction that failed p (not committed yet), or "committed"
@@ -109,6 +109,7 @@ SeqOf(S) == IF S = {} THEN <<>>
 \* then re-checks the new version once it holds the lock.
 VS(t, r) == IF owner[r] \in {None, t} THEN status[r] ELSE saved[r][1]
 VW(t, r) == IF owner[r] \in {None, t} THEN waitOn[r] ELSE saved[r][2]
+VC(t, r) == IF owner[r] \in {None, t} THEN cancelled[r] ELSE saved[r][3]
 OpenV(t, r) == VS(t, r) \in {"pending", "running"}
 ClaimedV(t, r) == VS(t, r) = "running"
 
@@ -141,12 +142,13 @@ CascadeKids(t, x) == IF ClaimedV(t, x) THEN {} ELSE LinkedOf(t, Desc(t, x) \cup 
 \* the open execution holding their onSettled key (p, or h for g)
 Notified(t, S) ==
   (UNION {waiters[r] : r \in S})
-  \cup (IF OnSettledToParent /\ S \cap Children /= {} /\ OpenV(t, "p") THEN {"p"} ELSE {})
-  \cup (IF GNotifiesH /\ "g" \in S /\ OpenV(t, "h") THEN {"h"} ELSE {})
+  \cup (IF OnSettledToParent /\ S \cap Children /= {} /\ OpenV(t, "p") /\ ~VC(t, "p")
+        THEN {"p"} ELSE {})
+  \cup (IF GNotifiesH /\ "g" \in S /\ OpenV(t, "h") /\ ~VC(t, "h") THEN {"h"} ELSE {})
 \* the waiting ancestors that settlement's failure of the rows S fails
 FailingAncestors(t, S) == UNION {SetOf(Chain(t, r)) : r \in S}
 \* the rows of settlement t that fail: reported as failures, or flagged
-Failing(t) == {r \in rows[t] : outc[t][r] = "fail" \/ cancelled[r]}
+Failing(t) == {r \in rows[t] : outc[t][r] = "fail" \/ VC(t, r)}
 \* the set a cancel_execution frame locks at once; "settle" is settlement's _private_lock_notifying
 LockSet(t) ==
   IF fx[t] = "settle"
@@ -313,7 +315,7 @@ Block(t, r) ==
   /\ UNCHANGED <<rowVars, owner, saved, used, pc, txVars>>
 Take(t, r) ==
   /\ owner' = [owner EXCEPT ![r] = t]
-  /\ saved' = [saved EXCEPT ![r] = IF owner[r] = t THEN @ ELSE <<status[r], waitOn[r]>>]
+  /\ saved' = [saved EXCEPT ![r] = IF owner[r] = t THEN @ ELSE <<status[r], waitOn[r], cancelled[r]>>]
   /\ want' = [want EXCEPT ![t] = None]
 \* releasing the rows in R that t holds
 Release(t, R) ==
@@ -363,7 +365,7 @@ FLock(t) ==
      ELSE IF \A r \in fset[t] : CanAcquire(t, r)
           THEN /\ owner' = [r \in Rows |-> IF r \in fset[t] THEN t ELSE owner[r]]
                /\ saved' = [r \in Rows |-> IF r \in fset[t] /\ owner[r] /= t
-                                           THEN <<status[r], waitOn[r]>> ELSE saved[r]]
+                                           THEN <<status[r], waitOn[r], cancelled[r]>> ELSE saved[r]]
                /\ pc' = [pc EXCEPT ![t] = "f_check"]
                /\ UNCHANGED want
           ELSE /\ want' = [want EXCEPT ![t] = FirstIn({r \in fset[t] : ~CanAcquire(t, r)})]

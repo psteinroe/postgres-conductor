@@ -63,8 +63,11 @@ is started by `p`'s `ctx.invoke()` while `p` runs (`LateChild`). With `WithH`, `
 child of `h`, and with `GNotifiesH` its `onSettled` names `h`. Row locks are explicit: `owner[r]`
 holds the transaction that locked `r`, and `want[t]` the row `t` waits for. A transaction keeps its
 locks until it commits. Reads follow READ COMMITTED: a row another transaction holds is read as it
-was last committed (`saved`), so a statement that filters and then locks still waits for that row,
-then re-checks it. Statements that lock one row and hold nothing else are single atomic steps.
+was last committed (`saved`: status, waits and the `cancelled` flag), so a statement that filters
+and then locks still waits for that row, then re-checks it. Statements that lock one row and hold
+nothing else are single atomic steps. An `onSettled` target flagged `cancelled` gets no signal
+(`_private_signal_settled` and `_private_notified_executions` skip it), so it is not locked either;
+the conformance tests found that the model had ignored the flag there.
 
 | Action | Code |
 |---|---|
@@ -96,16 +99,62 @@ clear and batch runs once, and each child is released (suspended) at most once.
 
 | Config | Bounds | Result |
 |---|---|---|
-| `Cancellation.cfg` | g, p, c1, c2 (late), batch, users cancel p and g | passes, 1,649,735 states |
-| `Awaited.cfg` | g, p, w, c1, clearWaitingState, waitForResult(w), users cancel p and g | passes, 1,610,280 states |
-| `Liveness.cfg` | g, p, c1 (late), batch, users cancel p and g, with liveness | passes, 70,238 states |
-| `OnSettledParent.cfg` | c1's `onSettled` names p; users cancel p and c1 | passes, 50,931 states |
-| `ResultWaitParent.cfg` | p in c1's `result_waiters` (waitForResult(c1)); users cancel p and c1 | passes, 107,691 states |
-| `AncestorNotify.cfg` | h → g → p, g's `onSettled` names h; users cancel h and g | passes, 430,095 states |
+| `Cancellation.cfg` | g, p, c1, c2 (late), batch, users cancel p and g | passes, 1,635,306 states |
+| `Awaited.cfg` | g, p, w, c1, clearWaitingState, waitForResult(w), users cancel p and g | passes, 1,600,828 states |
+| `Liveness.cfg` | g, p, c1 (late), batch, users cancel p and g, with liveness | passes, 69,183 states |
+| `OnSettledParent.cfg` | c1's `onSettled` names p; users cancel p and c1 | passes, 52,920 states |
+| `ResultWaitParent.cfg` | p in c1's `result_waiters` (waitForResult(c1)); users cancel p and c1 | passes, 106,896 states |
+| `AncestorNotify.cfg` | h → g → p, g's `onSettled` names h; users cancel h and g | passes, 463,209 states |
 | `AncestorsAfterLock.cfg` | mutation, the design before the second fix: the failed ancestors and their targets are locked after the child | fails `NoWaitCycle`: h's settlement holds h and its cascade waits for p; p's settlement holds p and g, and `_private_signal_settled` for g waits for h |
 | `HoldAndWait.cfg` | mutation: `_private_lock_executions` locks row by row and waits holding them | fails `NoWaitCycle`: `p`'s settlement holds p and g and cascades to c1; a user's `cancel_execution(g)` has locked c1 (its array starts with linked children) and waits for p |
 | `StaleSnapshot.cfg` | mutation: the cascade uses the children of the caller's first snapshot | fails `NoLateCompletion`: `p`'s settlement takes its snapshot, `ctx.invoke()` commits c2, the settlement locks p and cascades only the snapshot's children, and c2 later completes under a failed parent |
 | `NotifyAfterLock.cfg` | mutation, the design before the fix: c1 is locked, then the parent it notifies | fails `NoWaitCycle`: `p`'s settlement holds p and its cascade waits for c1; c1's settlement (or `cancel_execution(c1)`) holds c1 and `_private_signal_settled` waits for p |
+
+`covers` lists the SQL functions and builders these actions stand for (`just verify-drift`).
+
+## Conformance and replay
+
+`packages/pgconductor-js/tests/integration/formal-cancellation.test.ts` runs the real statements
+with the model's transactions. Each `settle_<row>` or `cancel_<row>` is an open transaction on a
+connection of its own, so its statement can finish before its separate `Commit` step:
+- `StartSettle` runs `buildReturnExecutions` in it, and `StartCancel` runs `cancel_execution()`;
+- `Commit` commits it;
+- `Claim` and `Invoke` are `getExecutions` and `startExecution`.
+
+The code takes a statement's steps (`FRead` ... `SNotify`) inside one statement: it runs until it
+waits for a lock or is done. So the tests replay eager behaviours. `eagerBehavior()` asks
+everystate for the behaviour of a configuration where, after each event, the transaction that can
+move steps until it waits or is done. The test compares the real system with the model in two
+places, using `pgrowlocks`, `pg_locks` and statuses:
+- where a model transaction starts to wait: who holds which row, and who waits for which;
+- where its statement is done: what it holds.
+
+It also compares the committed statuses after each commit. The steps inside a statement are not
+compared.
+
+- Conformance:
+  - the resolved deadlock interleaving;
+  - `cancel_execution(c1)` locking the parent its `onSettled` names (no behaviour of
+    `NotifyAfterLock.cfg`);
+  - a failure waiting for an ancestor's notified execution without holding the ancestor (no
+    behaviour of `AncestorsAfterLock.cfg`);
+  - a cancel cascading over a child started while it waited (no behaviour of `StaleSnapshot.cfg`).
+
+  A mutation whose statements take other steps is checked against the run's events and observed
+  states with `-hidden`: as many steps as the largest gap, plus 4.
+- Replay:
+  - the events of the `NotifyAfterLock.cfg` and `AncestorsAfterLock.cfg` counterexamples, taken
+    eagerly on the design the code has and committed: every transaction ends on the code as in the
+    model;
+  - seeded `-simulate` behaviours of `OnSettledParent.cfg`, `AncestorNotify.cfg` and
+    `Cancellation.cfg`, with their events re-taken eagerly. Skipped are behaviours with a batch,
+    since the harness claims each row with its own orchestrator, and behaviours whose events
+    cannot happen once statements run eagerly. The latter is mostly a commit of a statement that,
+    run eagerly, waits for a lock.
+
+`pgrowlocks` gives no backend for a lock taken in a subtransaction (the `begin ... exception`
+blocks of `_private_lock_executions`). So each transaction whose statement is done tests the
+locked rows itself with `for update nowait` in a savepoint.
 
 ## Left out
 
@@ -119,4 +168,4 @@ clear and batch runs once, and each child is released (suspended) at most once.
 - Deeper graphs (grandchildren of linked children, chains longer than g → p → w) and more than two
   concurrent transactions.
 
-Last checked against the code at a51f4cb.
+Last checked against the code at 047826f, with the conformance and replay tests.
