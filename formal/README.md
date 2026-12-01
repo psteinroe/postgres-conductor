@@ -39,6 +39,4 @@ Exit statuses: 0 pass, 11 deadlock, 12 invariant, 13 liveness, 20 a trace that d
 
 ## Models
 
-| Directory | Promise |
-|---|---|
-| [signals](signals) | a completion never drops a signal its handlers did not get |
+Each directory's README states its promise and bounds; `just verify` lists every check it runs.
