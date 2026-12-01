@@ -83,6 +83,45 @@ are those whose dedupe key differs from the new one.
 Each has an integration test in `tests/integration/cron-scheduling.test.ts` ("the slot a removal or
 replacement computed is taken meanwhile") that fails against the code before the fix.
 
+## Keeping it in step with the code
+
+`covers` lists the SQL functions and TypeScript methods the actions stand for (grouped by action),
+so `just verify-drift` flags a change to them that leaves the model alone.
+
+`packages/pgconductor-js/tests/integration/formal-cron.test.ts` drives the real SQL with one driver
+per action, with fake time (`db.clock`): claims (`buildGetExecutions`, batch size 1; the test locks
+the other occurrences while it claims, so the claim takes the slot the model names), settlement
+(`completed`, `permanently_failed` for `"failed"`, `released` for `"suspended"`),
+`_private_schedule_next_occurrence()` with the next slot after the clock (as
+`scheduleNextExecution` computes it), `_private_remove_orchestrators()` for `Recover`, and the
+removers through `DatabaseClient` (`RetrySlot` is one call that reports the slot taken; the caller's
+loop in `ctx.schedule()` and `register` is covered by `cron-scheduling.test.ts`).
+
+A remover is one statement, so the steps inside it are forced with row locks: before `Lock` the
+test locks the row the delete (`DeleteSnap`..`DeleteApply`) or `cancel_execution()`
+(`CancelSnap`..`CancelApply`) will wait for, takes the steps interleaved there inside that
+transaction, and commits it to let the remover go on. The remover's writes are invisible until it
+commits while the model shows them at once, so its own steps are observed as `{}`, the interleaved
+steps as `{now, step, cancelled}` (read inside the lock's transaction) and every other step in full
+(`now`, `st`, `def`, `step`, `cancelled`). No hidden steps or stuttering.
+
+- Conformance: unschedule while the occurrence is claimed (the delete waits, the claim runs, the
+  occurrence is flagged and fails), unschedule while it is released (`cancel_execution()` waits,
+  recovery releases it, it fails), `ctx.schedule()` and registration whose slot was claimed
+  meanwhile (`RetrySlot`, the next slot). Each conforms to `CronChain.cfg` and not to the mutation
+  of the bug it shows.
+- Replay: the counterexamples of `RemovalGap.cfg`, `ClockRaceReplace.cfg` and
+  `ClockRaceRegister.cfg` on the fixed design (`behaviorOf`). The fixed design cannot take each as
+  is, so the test moves the step to where the code puts it: the release happens while
+  `cancel_execution()` waits (and the claim the delete skipped before the removal, since the test
+  cannot hold the same row for both waits), the claim of a replaced slot after the replacement
+  (`_private_schedule()` locks it), and `RetrySlot` before `Lock`.
+- Simulation: 1000 behaviours of seed 7, of which it replays two per removal kind and three with
+  steps interleaved in a remover's wait. Skipped: a removal computing a slot later than the next
+  one (the code computes the next), steps interleaved with a remover anywhere but one wait on one
+  row (a replacement never waits in the middle: `_private_schedule()` locks every live occurrence
+  first), and waits on several rows (the remover's order of visiting them is not the model's).
+
 ## Bounds and what is left out
 
 One schedule, slots 1..3 plus a horizon slot that is never due, two workers, one removal or

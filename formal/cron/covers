@@ -1,0 +1,26 @@
+# what CronChain.tla stands for (see formal/drift.mjs)
+# ScheduleNext, ScheduleNextLost, ScheduleNextTx
+migrations/0000000001_setup.sql _private_schedule_next_occurrence
+packages/pgconductor-js/src/worker.ts scheduleNextExecution
+packages/pgconductor-js/src/query-builder.ts buildScheduleNextCronExecution
+packages/pgconductor-js/src/database-client.ts scheduleNextCronExecution
+packages/pgconductor-js/src/lib/cron.ts
+# Start, RetrySlot, Lock, DeleteSnap/DeleteApply, ReplaceInsert (replacement)
+migrations/0000000001_setup.sql _private_schedule
+packages/pgconductor-js/src/task-context.ts schedule
+packages/pgconductor-js/src/query-builder.ts buildScheduleCronExecution
+packages/pgconductor-js/src/database-client.ts scheduleCronExecution
+# Start, Lock, DeleteSnap/DeleteApply, CancelSnap/CancelApply (removal)
+migrations/0000000001_setup.sql _private_unschedule
+packages/pgconductor-js/src/task-context.ts unschedule
+packages/pgconductor-js/src/query-builder.ts buildUnscheduleCronExecution
+migrations/0000000001_setup.sql cancel_execution
+# Start, RetrySlot, Lock, ... (registration replacing or removing static crons)
+migrations/0000000001_setup.sql _private_register_worker
+packages/pgconductor-js/src/worker.ts register
+packages/pgconductor-js/src/query-builder.ts buildRegisterWorker
+packages/pgconductor-js/src/database-client.ts registerWorker
+# Claim, Settle, Recover
+packages/pgconductor-js/src/query-builder.ts buildGetExecutions
+packages/pgconductor-js/src/query-builder.ts buildReturnExecutions
+migrations/0000000001_setup.sql _private_remove_orchestrators
