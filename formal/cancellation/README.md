@@ -10,20 +10,28 @@ Promises (AGENTS.md, "Cancel With Parent", "Cascade Failures", "Lock Order"):
 3. Cancelling a running execution only flags it, and its settlement cascades.
 
 ```sh
-just verify cancellation    # passes, mutations fail, findings fail (see below)
+just verify cancellation    # passes, mutations fail
 ```
 
-**Finding: promise 1 does not hold when a linked child notifies its own parent.**
-`OnSettledParent.cfg` and `ResultWaitParent.cfg` fail `NoWaitCycle`, and the same interleaving
-against Postgres aborts the parent's settlement with `40P01 deadlock detected`. The parent's
-settlement locks parent, then child (`_private_cancel_linked_children` → `cancel_execution(child)`).
-The child's settlement locks child, then parent, through `_private_signal_settled` (the child was
-started with `onSettled: { signal }` naming the parent's key) or through
-`_private_resolve_result_waits` (the parent is in the child's `result_waiters`). The lock-order
-rules "a parent before its linked children" and "a settled execution before its `onSettled` target
-or result waiters" contradict each other when the target is the linked parent. `DatabaseClient`
-retries `40P01`, so the cost is a `deadlock_timeout` (1s) stall and an aborted statement, not a
-hang.
+**Found and fixed: a linked child notifying its own parent.** The first version of this model
+found a deadlock (Postgres: `40P01`). A parent's settlement locks parent, then child
+(`_private_cancel_linked_children` → `cancel_execution(child)`). A path that ends the child (its
+settlement, or `cancel_execution(child)`) locks child, then parent, through `_private_signal_settled`
+(the child's `onSettled` signal names the parent's key) or `_private_resolve_result_waits` (the
+parent is in the child's `result_waiters`). Now an ending execution is locked together with the
+executions it notifies, all at once with `_private_lock_executions()`:
+- settlement's `notifying` CTE calls `_private_lock_notifying()` before `valid_results`, for claimed
+  rows that are linked children or have result waiters or `onSettled`;
+- `cancel_execution()` adds `_private_notified_executions()` of its graph to its set.
+
+`NotifyAfterLock.cfg` keeps the old order as a mutation. `lock-order.test.ts` has the four
+interleavings: settlement or `cancel_execution` of the child, each with `onSettled` or
+`result_waiters`.
+
+The settlement gate reads the snapshot, and a parent's `ctx.waitForResult(child)` can append it to
+`result_waiters` after that snapshot. The model found this (`ResultWaitParent.cfg` with a gate on
+waiters alone), so linked children always take the combined lock. `cancel_with_parent` is set only
+by the insert.
 
 ## Model
 
@@ -39,15 +47,16 @@ then re-checks it. Statements that lock one row and hold nothing else are single
 |---|---|
 | `Claim` | `buildGetExecutions` (`for update skip locked`) |
 | `Invoke` | `startExecution` (`ctx.invoke()` with `cancelWithParent`): locks the claimed parent row and inserts the child. It does not check `cancelled`, so it can commit while the cancelled attempt is being settled |
-| `StartSettle`, `StartBatch` | `buildReturnExecutions` taking its snapshot. `StartBatch` is `p` (permanent failure) and `c1` (completion) in one flush |
+| `StartSettle`, `StartBatch`, `BeginLock` | `buildReturnExecutions` taking its snapshot. With `LockNotified`, the `notifying` CTE runs a frame with `fx = "settle"` (`_private_lock_notifying`) over the claimed rows and the executions they notify. `StartBatch` is `p` (permanent failure) and `c1` (completion) in one flush |
 | `SLock` | `valid_results ... for update of e`, one claimed row at a time; reads `cancelled` from the locked row |
 | `SLocks` | `_private_complete_children` (waiting parent of a completed child), `_private_fail_waiting_parents` (ancestors, child first), `_private_resolve_result_waits` (result waiters) |
 | `SWrite` | the write CTEs: completed, orphaned, failed, released rows, woken parents, failed ancestors |
 | `SNotify` | `_private_signal_settled` after `writes`: locks the `onSettled` target |
 | `Cascade` | `_private_cancel_linked_children`: children read after the writes, then `cancel_execution(child)` for each one |
-| `StartCancel` | `cancel_execution()` called by a user |
-| `FRead`, `FLock`, `FWait`, `FCheck` | `cancel_execution()`'s loop. The first iteration locks nothing and reads the graph. `_private_lock_executions` takes `for update nowait` on the whole set, or waits for one busy row alone (a rolled-back subtransaction) and retries. The graph (descendants, unclaimed ancestors, linked children) is read again after locking, and a changed graph releases the frame's locks |
+| `StartCancel` | `cancel_execution()` called by a user, on `p`, `g` or `c1` |
+| `FRead`, `FLock`, `FWait`, `FCheck` | `cancel_execution()`'s loop (and `_private_lock_notifying`'s, which has the same shape). The first iteration locks nothing and reads the set: the graph (descendants, unclaimed ancestors, linked children), plus with `LockNotified` the executions it notifies (`Notified`). `_private_lock_executions` takes `for update nowait` on the whole set, or waits for one busy row alone (a rolled-back subtransaction) and retries. The set is read again after locking, and a changed set releases the frame's locks |
 | `FrameAct` | after the loop: a running target is only flagged; otherwise running descendants are flagged, pending rows of the graph fail, and their linked children are cascaded |
+| `FNotify` | `cancel_execution`'s `_private_resolve_result_waits` and `_private_signal_settled` for the rows it failed: lock the executions they notify |
 | `StartClear`, `ClLockP` | `buildClearWaitingState`: `cancel_execution(w)` (a nested frame), then the update locks `p` |
 | `StartRace`, `RLock1`, `RLock2` | `_private_register_event_race` for `ctx.waitForResult()`: `_private_lock_executions(awaited)`, then the waiter, then `result_waiters` |
 
@@ -64,25 +73,29 @@ clear and batch runs once, and each child is released (suspended) at most once.
 
 | Config | Bounds | Result |
 |---|---|---|
-| `Cancellation.cfg` | g, p, c1, c2 (late), batch, users cancel p and g | passes, 1,175,690 states |
-| `Awaited.cfg` | g, p, w, c1, clearWaitingState, waitForResult(w), users cancel p and g | passes, 1,144,636 states |
-| `Liveness.cfg` | g, p, c1 (late), batch, users cancel p and g, with liveness | passes, 50,358 states |
+| `Cancellation.cfg` | g, p, c1, c2 (late), batch, users cancel p and g | passes, 1,515,314 states |
+| `Awaited.cfg` | g, p, w, c1, clearWaitingState, waitForResult(w), users cancel p and g | passes, 1,474,135 states |
+| `Liveness.cfg` | g, p, c1 (late), batch, users cancel p and g, with liveness | passes, 62,587 states |
+| `OnSettledParent.cfg` | c1's `onSettled` names p; users cancel p and c1 | passes, 47,891 states |
+| `ResultWaitParent.cfg` | p in c1's `result_waiters` (waitForResult(c1)); users cancel p and c1 | passes, 100,550 states |
 | `HoldAndWait.cfg` | mutation: `_private_lock_executions` locks row by row and waits holding them | fails `NoWaitCycle`: `p`'s settlement holds p and g and cascades to c1; a user's `cancel_execution(g)` has locked c1 (its array starts with linked children) and waits for p |
 | `StaleSnapshot.cfg` | mutation: the cascade uses the children of the caller's first snapshot | fails `NoLateCompletion`: `p`'s settlement takes its snapshot, `ctx.invoke()` commits c2, the settlement locks p and cascades only the snapshot's children, and c2 later completes under a failed parent |
-| `OnSettledParent.cfg` | finding: linked child with `onSettled` naming its parent | fails `NoWaitCycle` (see above) |
-| `ResultWaitParent.cfg` | finding: parent in its linked child's `result_waiters` | fails `NoWaitCycle` (see above) |
+| `NotifyAfterLock.cfg` | mutation, the design before the fix: c1 is locked, then the parent it notifies | fails `NoWaitCycle`: `p`'s settlement holds p and its cascade waits for c1; c1's settlement (or `cancel_execution(c1)`) holds c1 and `_private_signal_settled` waits for p |
 
 ## Left out
 
 - `drop_queue()`, `signal_with_start()`, `invoke()` superseding, schedule removal, event dispatch
-  and listens. These take locks on other paths.
+  and listens. These take locks on other paths, and the last three also notify.
+- Ancestors failed by `_private_fail_waiting_parents` notify their own result waiters and
+  `onSettled` targets while settlement holds the child and those ancestors. The model gives `g` none.
 - Postgres's deadlock detector and `DatabaseClient` retries. The model reports the cycle instead of
   aborting one side.
 - Claim tokens, crashes, lost responses and stale-orchestrator recovery. `locked_by` is the claim.
 - Deeper graphs (grandchildren of linked children, chains longer than g → p → w) and more than two
   concurrent transactions.
-- An orphaned child (completed, but its parent stopped waiting) fails with "Parent timed out" in
-  `orphaned_children`, not in `terminal_failures`, so its own linked children are not cascaded. The
-  model gives `p` and `w` no linked children of their own, so it does not check this case.
+- Orphaned children (a child that completed after its parent stopped waiting fails in
+  `orphaned_children`, not `terminal_failures`) do not cascade to their linked children. This is
+  intended: the child's handler completed, and a completed execution leaves its linked children
+  running. The failure only reports that nobody took the result.
 
-Last checked against the code at b4d316a.
+Last checked against the code at dd852b9.

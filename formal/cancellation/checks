@@ -4,13 +4,12 @@
 0 -workers auto -config Awaited.cfg Cancellation.tla
 # the same, with the liveness properties (cascade ends children and ancestor, flags settle)
 0 -workers auto -lncheck final -config Liveness.cfg Cancellation.tla
+# a linked child notifying its parent through onSettled, or through result_waiters
+0 -config OnSettledParent.cfg Cancellation.tla
+0 -config ResultWaitParent.cfg Cancellation.tla
 # mutation: _private_lock_executions waits for a row holding the rows it locked so far
 12 -config HoldAndWait.cfg Cancellation.tla
 # mutation: the cascade cancels the children of the caller's first snapshot
 12 -config StaleSnapshot.cfg Cancellation.tla
-# FINDING on the current design (exit 12 until fixed): a linked child whose onSettled signal
-# names its parent deadlocks with the parent's settlement (40P01, confirmed against Postgres)
-12 -config OnSettledParent.cfg Cancellation.tla
-# FINDING on the current design (exit 12 until fixed): the same with the parent in the child's
-# result_waiters (ctx.waitForResult on its own linked child)
-12 -config ResultWaitParent.cfg Cancellation.tla
+# mutation (the design before the fix): the child is locked before the parent it notifies
+12 -config NotifyAfterLock.cfg Cancellation.tla

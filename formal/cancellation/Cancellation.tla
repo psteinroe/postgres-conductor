@@ -33,7 +33,9 @@ CONSTANTS
   CancelTargets,     \* executions a user cancels with cancel_execution(), e.g. {"p", "g"}
   MaxTx,             \* transactions in flight at once
   HoldAndWait,       \* mutation: lock the set one row at a time, holding the rows locked so far
-  StaleSnapshot      \* mutation: the cascade uses the children of the caller's first snapshot
+  StaleSnapshot,     \* mutation: the cascade uses the children of the caller's first snapshot
+  LockNotified       \* TRUE (the code): an execution is locked at once with the ones it notifies
+                     \* when it ends (_private_lock_notifying); FALSE locks them after it
 
 None == "none"
 AllChildren == <<"c1", "c2">>
@@ -44,7 +46,7 @@ Rows == {"g", "p", "w"} \cup Children
 OrderSeq == <<"c1", "c2", "w", "p", "g">>
 
 Txs == {"settle_g", "settle_p", "settle_w", "settle_c1", "settle_c2", "batch",
-        "cancel_p", "cancel_g", "clear", "race"}
+        "cancel_p", "cancel_g", "cancel_c1", "clear", "race"}
 SettleTx(r) == "settle_" \o r
 CancelTx(x) == "cancel_" \o x
 Outcomes == {"complete", "fail", "release"}
@@ -115,6 +117,20 @@ LinkParents(t, x) == Desc(t, x) \cup Anc(t, x) \cup (IF ClaimedV(t, x) THEN {} E
 Graph(t, x) == LinkedOf(t, LinkParents(t, x)) \cup Desc(t, x) \cup {x} \cup Anc(t, x)
 CascadeKids(t, x) == IF ClaimedV(t, x) THEN {} ELSE LinkedOf(t, Desc(t, x) \cup {x} \cup Anc(t, x))
 
+\* _private_notified_executions: the executions S notifies when they end, their result waiters and
+\* the open execution holding their onSettled key (p, when OnSettledToParent)
+Notified(t, S) ==
+  (UNION {waiters[r] : r \in S})
+  \cup (IF OnSettledToParent /\ S \cap Children /= {} /\ OpenV(t, "p") THEN {"p"} ELSE {})
+\* the set a cancel_execution frame locks at once; "settle" is settlement's _private_lock_notifying
+LockSet(t) ==
+  IF fx[t] = "settle" THEN rows[t] \cup Notified(t, rows[t])
+  ELSE Graph(t, fx[t]) \cup (IF LockNotified THEN Notified(t, Graph(t, fx[t])) ELSE {})
+\* settlement calls _private_lock_notifying when its snapshot shows a linked child (all of
+\* Children) or a row with an onSettled signal or result waiters
+Notifies(S) ==
+  LockNotified /\ (S \cap Children /= {} \/ \E r \in S : waiters[r] /= {})
+
 AttemptBusy(r) ==
   \/ pc[SettleTx(r)] /= "idle"
   \/ r \in {"p", "c1"} /\ pc["batch"] /= "idle"
@@ -184,6 +200,16 @@ Invoke(c) ==
 
 CanStart(t) == pc[t] = "idle" /\ Cardinality(Active) < MaxTx
 
+\* the `notifying` CTE: when a claimed row notifies, _private_lock_notifying locks the rows with
+\* the executions they notify (a frame with fx = "settle") before valid_results
+BeginLock(t, S) ==
+  IF Notifies(S)
+  THEN /\ pc' = [pc EXCEPT ![t] = "f_read"]
+       /\ fx' = [fx EXCEPT ![t] = "settle"]
+       /\ ret' = [ret EXCEPT ![t] = "s_lock"]
+  ELSE /\ pc' = [pc EXCEPT ![t] = "s_lock"]
+       /\ UNCHANGED <<fx, ret>>
+
 \* the worker flushes the result of r's attempt: buildReturnExecutions. The snapshot of the
 \* statement (snapK) is taken here; the rows are locked afterwards (valid_results).
 StartSettle(r) ==
@@ -194,9 +220,9 @@ StartSettle(r) ==
        /\ outc' = [outc EXCEPT ![SettleTx(r)] = [x \in Rows |-> IF x = r THEN o ELSE "none"]]
   /\ rows' = [rows EXCEPT ![SettleTx(r)] = {r}]
   /\ snapK' = [snapK EXCEPT ![SettleTx(r)] = LinkedOf(SettleTx(r), {r})]
-  /\ pc' = [pc EXCEPT ![SettleTx(r)] = "s_lock"]
+  /\ BeginLock(SettleTx(r), {r})
   /\ UNCHANGED <<status, cancelled, waitOn, waiters, owner, saved, released, lateCompleted, pFail, used, want>>
-  /\ UNCHANGED <<fx, fset, outer, ret, cont, cq, todo>>
+  /\ UNCHANGED <<fset, outer, cont, cq, todo>>
 
 \* p (failing permanently) and c1 (completing) in one flush
 StartBatch ==
@@ -206,10 +232,10 @@ StartBatch ==
        IF x = "p" THEN "fail" ELSE IF x = "c1" THEN "complete" ELSE "none"]]
   /\ rows' = [rows EXCEPT !["batch"] = {"p", "c1"}]
   /\ snapK' = [snapK EXCEPT !["batch"] = LinkedOf("batch", {"p"})]
-  /\ pc' = [pc EXCEPT !["batch"] = "s_lock"]
+  /\ BeginLock("batch", {"p", "c1"})
   /\ used' = used \cup {"batch"}
   /\ UNCHANGED <<status, cancelled, waitOn, waiters, owner, saved, released, lateCompleted, pFail, want>>
-  /\ UNCHANGED <<fx, fset, outer, ret, cont, cq, todo>>
+  /\ UNCHANGED <<fset, outer, cont, cq, todo>>
 
 \* cancel_execution(x) called by a user
 StartCancel(x) ==
@@ -287,8 +313,8 @@ Commit(t) ==
 \* the first iteration locks nothing (v_locked_ids is null) and reads the graph
 FRead(t) ==
   /\ pc[t] = "f_read"
-  /\ fset' = [fset EXCEPT ![t] = Graph(t, fx[t])]
-  /\ snapK' = [snapK EXCEPT ![t] = CascadeKids(t, fx[t])]
+  /\ fset' = [fset EXCEPT ![t] = LockSet(t)]
+  /\ snapK' = [snapK EXCEPT ![t] = IF fx[t] = "settle" THEN snapK[t] ELSE CascadeKids(t, fx[t])]
   /\ pc' = [pc EXCEPT ![t] = "f_lock"]
   /\ UNCHANGED <<rowVars, owner, saved, used, want, fx, outer, ret, cont, cq, rows, outc, todo>>
 
@@ -348,18 +374,45 @@ FrameAct(t) ==
     /\ pFail' = IF "p" \in fail /\ status["p"] = "pending" THEN t ELSE pFail
     /\ UNCHANGED <<waiters, released, lateCompleted>>
 
+\* the executions the rows a frame fails notify (_private_resolve_result_waits, then
+\* _private_signal_settled): locked after the writes, already held when LockNotified
+FrameNotified(t) ==
+  LET x == fx[t]
+      failing == IF ~Open(x) \/ Claimed(x) THEN {}
+                 ELSE {r \in Desc(t, x) \cup {x} \cup Anc(t, x) : status[r] = "pending"}
+      tg == {e \in Notified(t, failing) \ failing : OpenV(t, e)}
+  IN IF tg = {} THEN <<>> ELSE <<CHOOSE e \in tg : TRUE>>
+
 FCheck(t) ==
   /\ pc[t] = "f_check"
-  /\ LET g == Graph(t, fx[t]) IN
+  /\ LET g == LockSet(t) IN
      IF g = fset[t]
-     THEN /\ FrameAct(t)
-          /\ pc' = [pc EXCEPT ![t] = ret[t]]
-          /\ UNCHANGED <<owner, saved, fset>>
+     THEN /\ UNCHANGED <<owner, saved, fset>>
+          /\ IF fx[t] = "settle"
+             THEN /\ pc' = [pc EXCEPT ![t] = ret[t]]
+                  /\ UNCHANGED <<rowVars, cq, todo>>
+             ELSE /\ FrameAct(t)
+                  /\ todo' = [todo EXCEPT ![t] = FrameNotified(t)]
+                  /\ pc' = [pc EXCEPT ![t] = "f_notify"]
      ELSE /\ Release(t, fset[t] \ outer[t])
           /\ fset' = [fset EXCEPT ![t] = g]
           /\ pc' = [pc EXCEPT ![t] = "f_lock"]
-          /\ UNCHANGED <<rowVars, cq>>
-  /\ UNCHANGED <<used, want, fx, outer, ret, cont, snapK, rows, outc, todo>>
+          /\ UNCHANGED <<rowVars, cq, todo>>
+  /\ UNCHANGED <<used, want, fx, outer, ret, cont, snapK, rows, outc>>
+
+\* cancel_execution notifying the executions waiting for the rows it failed and their onSettled
+\* targets: locks them while holding the graph
+FNotify(t) ==
+  /\ pc[t] = "f_notify"
+  /\ IF todo[t] = <<>>
+     THEN /\ pc' = [pc EXCEPT ![t] = ret[t]]
+          /\ UNCHANGED <<owner, saved, want, todo>>
+     ELSE LET r == Head(todo[t]) IN
+          \/ /\ CanAcquire(t, r) /\ Take(t, r)
+             /\ todo' = [todo EXCEPT ![t] = Tail(todo[t])]
+             /\ UNCHANGED pc
+          \/ Block(t, r)
+  /\ UNCHANGED <<rowVars, used, fx, fset, outer, ret, cont, cq, snapK, rows, outc>>
 
 \* _private_cancel_linked_children: cancel_execution(child) for each child, in any order
 Cascade(t) ==
@@ -488,7 +541,7 @@ RLock2(t) ==
 
 -----------------------------------------------------------------------------
 TxStep(t) ==
-  \/ FRead(t) \/ FLock(t) \/ FWait(t) \/ FCheck(t) \/ Cascade(t) \/ Commit(t)
+  \/ FRead(t) \/ FLock(t) \/ FWait(t) \/ FCheck(t) \/ FNotify(t) \/ Cascade(t) \/ Commit(t)
   \/ SLock(t) \/ SLocks(t) \/ SWrite(t) \/ SNotify(t)
   \/ ClLockP(t) \/ RLock1(t) \/ RLock2(t)
 
