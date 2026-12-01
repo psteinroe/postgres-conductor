@@ -104,4 +104,4 @@ change between the statements (replaced or removed by `ctx.unlisten()`); several
 order; filters (every listen matches the event); non-exclusive listens; `onSettled` targets, which
 take no key lock; `invoke()` superseding; the `queue` and `task` dimensions (one of each).
 
-Last checked against the code at b5e7858.
+Last checked against the code at 30e979b.
