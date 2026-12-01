@@ -20,6 +20,8 @@ fi
 failed=0
 ran=0
 
+node "$root/drift.mjs" --self-test
+
 if [ "$#" -gt 0 ]; then
 	dirs=("$@")
 else

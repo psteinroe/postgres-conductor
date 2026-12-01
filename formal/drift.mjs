@@ -49,7 +49,8 @@ function block(text, path, symbol) {
 	if (start < 0) return null;
 	const indent = head.exec(lines[start])[1];
 	const end = lines.findIndex(
-		(l, i) => i > start && l.startsWith(indent) && /^[}\])]/.test(l.slice(indent.length)),
+		// the line that only closes the body: a multi-line signature's `}: Args): T {` is not one
+		(l, i) => i > start && l.startsWith(indent) && /^[}\])][;,)]*\s*$/.test(l.slice(indent.length)),
 	);
 	return [start + 1, (end < 0 ? lines.length - 1 : end) + 1];
 }
@@ -64,6 +65,39 @@ function changes(path) {
 		ranges.new.push(d === 0 ? [c, c + 1] : [c, c + d - 1]);
 	}
 	return ranges;
+}
+
+// `node formal/drift.mjs --self-test` checks block() on fixtures (run by formal/verify.sh)
+if (process.argv[2] === "--self-test") {
+	const ts = [
+		"class Q {",
+		"\tbuild({",
+		"\t\ta,",
+		"\t}: Args): string {",
+		"\t\treturn `",
+		"\t\t\tselect 1",
+		"\t\t`;",
+		"\t}",
+		"\tother() {}",
+		"}",
+	].join("\n");
+	const sql = [
+		"create or replace function pgconductor.f(p int)",
+		"as $function$",
+		"begin end;",
+		"$function$;",
+		"create function pgconductor.g() as $function$ $function$;",
+	].join("\n");
+	const cases = [
+		[block(ts, "q.ts", "build"), [2, 8]],
+		[block(ts, "q.ts", "missing"), null],
+		[block(sql, "m.sql", "f"), [1, 4]],
+	];
+	const failed = cases.filter(([got, want]) => JSON.stringify(got) !== JSON.stringify(want));
+	for (const [got, want] of failed)
+		console.log(`self-test: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`);
+	console.log(`drift self-test: ${cases.length - failed.length}/${cases.length} passed`);
+	process.exit(failed.length ? 1 : 0);
 }
 
 const overlaps = (r, b) => b && r.some(([s, e]) => s <= b[1] && e >= b[0]);
