@@ -654,12 +654,21 @@ test("heartbeats keep running while handlers hold every pool connection", async 
 		return row?.last_heartbeat_at.getTime() || 0;
 	};
 	const before = await lastHeartbeat();
-	// longer than the stale age
-	for (let seconds = 0; seconds < 60; seconds++) {
+	// Longer than the stale age, then on until a heartbeat lands. Heartbeats run on their own
+	// connection, not in step with the observer's queries, and the fake minute passes in a few real
+	// milliseconds, so a heartbeat whose roundtrip is slower than that has not landed yet. Heartbeats
+	// that wait for a pool connection never land, so the wait ends after 10 real seconds
+	const deadline = performance.now() + 10_000;
+	let after = before;
+	for (
+		let seconds = 1;
+		seconds <= 60 || (after <= before && performance.now() < deadline);
+		seconds++
+	) {
 		vi.advanceTimersByTime(1000);
 		await observer`select 1`;
+		if (seconds >= 60) after = await lastHeartbeat();
 	}
-	const after = await lastHeartbeat();
 	await observer.end();
 
 	finishHandler.resolve();
