@@ -74,4 +74,4 @@ and a second `Worker` for the same orchestrator and queue (the orchestrator refu
 its workers, so the generation only grows). Claims stop once every execution completed (a
 reduction: they would claim nothing).
 
-Last checked against the code at CODE_SHA.
+Last checked against the code at 490a52a.
