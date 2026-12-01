@@ -50,6 +50,41 @@ A model is checked, not run: nothing makes it match the code by itself. Three th
 - **Replay**: step orders taken from the model (its counterexamples and `-simulate` runs) are forced
   on the real code, and its outcome is checked against the model's.
 
+## Conformance and replay
+
+Each model's integration tests live in `packages/pgconductor-js/tests/integration/formal-<model>.test.ts`
+and use the helpers in `packages/pgconductor-js/tests/formal/` (everystate is a devDependency, so
+`pnpm install` provides it; the helpers fall back to `npx`):
+
+| File | |
+|---|---|
+| `trace.ts` | `TraceRecorder` (observations `{ action, params?, state }` in order, `write(path)`), `conform({ model, spec, config?, trace, hidden?, stutter? })` returning `{ status, output, json }`, `expectConforms()` / `expectDoesNotConform()` |
+| `replay.ts` | `counterexample({ model, spec, config })` and `simulate({ model, spec, config?, num, depth?, seed })` return steps (`{ action, params, state }`); `behaviorOf({ model, spec, config?, actions })` gives a configuration's states for a sequence of actions; `replay(steps, { drivers, observe })` forces them on the code and compares; `drive()` forces steps from `stepsOf(["Init", "Send(s1)", ...])` and only records |
+| `control.ts` | `Gate`/`Gates` to pause handlers, `Valve` to let calls through one at a time, `intercept(object, method, { before, around, after, filter })`, `holdRowLock(url, table, where)` and `OpenTransaction`, `waitUntilBlocked(sql, pid)`, `waitForBlockedOn(sql, blockerPid)` |
+| `values.ts` | TLA+ values as everystate prints them, to and from trace JSON, and how conform matches them |
+
+**A conformance test** runs the real code, forces the interleaving it wants with `control.ts`
+(a handler waiting on a gate, a sender holding the row lock settlement needs), pushes one
+observation per model step to a `TraceRecorder` and calls `expectConforms(conform(...))`. With
+drivers for the model's actions (see below), `drive(stepsOf([...]), { drivers, observe })` does the
+forcing and recording. Checking the
+same trace against a mutation with `expectDoesNotConform()` shows the trace tells the two apart.
+
+**A replay test** takes steps from the model instead of writing them by hand: a mutation's
+`counterexample()`, re-run on the configuration the code has with `behaviorOf()` (the code must end
+where the model of its design does, not where the mutation does), and seeded `simulate()`
+behaviours. `replay()` calls the test's driver for each action with its parameters, the model's
+state after it and the next step, then the test's `observe()`, and throws at the first variable that
+differs. Its observations can be checked with `conform()` too. Drivers may make the code take only
+part of the model's behaviours (e.g. `SignalInbox` delivers in order); the test filters the
+behaviours it replays and says why.
+
+**Observations must be in commit order.** Read the variables after the step committed, on a
+connection of the test's own (never the code's, never in the middle of its statement), or, when the
+next step commits right after it (a statement waiting on a lock the test holds), inside the
+transaction that holds the lock, which sees its own writes before anyone else does. A driver returns
+such a state itself instead of leaving it to `observe()`.
+
 ## Models
 
 Each directory's README states its promise and bounds; `just verify` lists every check it runs.

@@ -61,6 +61,7 @@
 		"@opentelemetry/sdk-trace-base": "catalog:",
 		"@testcontainers/postgresql": "catalog:",
 		"@types/node": "catalog:",
+		"everystate": "catalog:",
 		"expect-type": "catalog:",
 		"tsx": "catalog:",
 		"typescript": "catalog:",

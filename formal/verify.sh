@@ -7,8 +7,16 @@
 #   bash formal/verify.sh signals    # one model
 set -euo pipefail
 
+# keep in step with the everystate entry of the pnpm catalog (pnpm-workspace.yaml)
 EVERYSTATE_VERSION="${EVERYSTATE_VERSION:-0.4.6}"
 root="$(cd "$(dirname "$0")" && pwd)"
+# The version pinned in packages/pgconductor-js (pnpm install), else npx with EVERYSTATE_VERSION
+installed="$root/../packages/pgconductor-js/node_modules/.bin/everystate"
+if [ -x "$installed" ]; then
+	everystate=("$installed")
+else
+	everystate=(npx -y "everystate@$EVERYSTATE_VERSION")
+fi
 failed=0
 ran=0
 
@@ -30,7 +38,7 @@ for dir in "${dirs[@]}"; do
 		log="$(mktemp)"
 		# shellcheck disable=SC2086
 		set +e
-		(cd "$root/$dir" && npx -y "everystate@$EVERYSTATE_VERSION" $args) >"$log" 2>&1
+		(cd "$root/$dir" && "${everystate[@]}" $args) >"$log" 2>&1
 		status=$?
 		set -e
 		if [ "$status" = "$expected" ]; then
