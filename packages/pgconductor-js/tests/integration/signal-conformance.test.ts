@@ -224,9 +224,7 @@ describe("SignalSettlement trace conformance", () => {
 		let settlements = 0;
 		const returnExecutions = conductor.db.returnExecutions.bind(conductor.db);
 		conductor.db.returnExecutions = async (args, opts) => {
-			if (
-				!args.results.some((r) => r.execution_id === recorder.executionId)
-			) {
+			if (!args.results.some((r) => r.execution_id === recorder.executionId)) {
 				return returnExecutions(args, opts);
 			}
 			const n = ++settlements;
