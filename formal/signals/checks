@@ -1,0 +1,4 @@
+# the design keeps the promise
+0 SignalSettlement.tla
+# mutation: signal_count read from the snapshot instead of the locked row
+12 -config SnapshotCount.cfg SignalSettlement.tla

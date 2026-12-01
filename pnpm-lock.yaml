@@ -18,6 +18,9 @@ catalogs:
     '@types/node':
       specifier: 24.19.2
       version: 24.19.2
+    everystate:
+      specifier: 0.4.6
+      version: 0.4.6
     expect-type:
       specifier: 1.2.2
       version: 1.2.2
@@ -84,6 +87,9 @@ importers:
       '@types/node':
         specifier: 'catalog:'
         version: 24.19.2
+      everystate:
+        specifier: 'catalog:'
+        version: 0.4.6
       expect-type:
         specifier: 'catalog:'
         version: 1.2.2
@@ -317,6 +323,7 @@ packages:
   '@opentelemetry/sdk-trace-base@1.30.1':
     resolution: {integrity: sha512-jVPgBbH1gCy2Lb7X0AVQ8XAfgg0pJ4nvl8/IiQA6nxOsPvS+0zMJaFSs2ltXe0J6C8dqjcnpyqINDJmU30+uOg==}
     engines: {node: '>=14'}
+    deprecated: Use @opentelemetry/sdk-trace package
     peerDependencies:
       '@opentelemetry/api': '>=1.0.0 <1.10.0'
 
@@ -852,6 +859,11 @@ packages:
   events@3.3.0:
     resolution: {integrity: sha512-mQw+2fkQbALzQ7V0MY0IqdnXNOeTtP4r0lN9z7AAawCXgqea7bDii20AYrIBrFd/Hx0M2Ocz6S111CaFkUcb0Q==}
     engines: {node: '>=0.8.x'}
+
+  everystate@0.4.6:
+    resolution: {integrity: sha512-F3hYKL4Bwme4twBvSo5rJQMqZGMjXxG8Ov7jO9Qhirvgi8qJ6Ugp3cGcG4oTlRqR1qr3EQZU0XMMq8OIVVQlqw==}
+    engines: {node: '>=20'}
+    hasBin: true
 
   expect-type@1.2.2:
     resolution: {integrity: sha512-JhFGDVJ7tmDJItKhYgJCGLOWjuK9vPxiXoUFLwLDc99NlmklilbiQJwoctZtt13+xMw91MCk/REan6MWHqDjyA==}
@@ -2020,6 +2032,8 @@ snapshots:
       - bare-abort-controller
 
   events@3.3.0: {}
+
+  everystate@0.4.6: {}
 
   expect-type@1.2.2: {}
 
