@@ -4,15 +4,19 @@
 12 -config NoShareLock.cfg BreakingMigration.tla
 # mutation: the wait sweeps once, so an older orchestrator restarted meanwhile is never signalled
 13 -config SweepOnce.cfg BreakingMigration.tla
-# stale recovery at the default ratio (staleAfterMs = 6 intervals), round trips within a tick
+# stale recovery (the cycle rule): default ratio with a crash and liveness, fast round trips
 0 StaleRecovery.tla
+# the cycle rule with round trips up to the heartbeat's deadline, at the default and the least ratio
+0 -workers auto -config CycleDefault.cfg StaleRecovery.tla
+0 -workers auto -config CycleMinRatio.cfg StaleRecovery.tla
+# mutation: the cycle rule without the recovery deadline
+12 -workers auto -config NoRecoveryDeadline.cfg StaleRecovery.tla
+# mutation: the earlier rule (round trip > interval is slow) at the new least ratio
+12 -workers auto -config TripMinRatio.cfg StaleRecovery.tla
+# the earlier code: default ratio with round trips up to an interval, and its least ratio (2)
+12 -config SlowRoundTrips.cfg StaleRecovery.tla
+12 -config MinStaleAfter.cfg StaleRecovery.tla
 # mutation: staleAfterMs = 1 interval
 12 -config OneInterval.cfg StaleRecovery.tla
 # mutation: an orchestrator may recover others right after it registers
 12 -config RecoverAtStart.cfg StaleRecovery.tla
-# finding: staleAfterMs = 2 intervals, the minimum the constructor accepts, recovers a live
-# orchestrator after a short outage the recovering orchestrator never hit
-12 -config MinStaleAfter.cfg StaleRecovery.tla
-# finding: with round trips up to one interval (not "slow" in runHeartbeats), even the default
-# 6 intervals recover a live orchestrator after an outage the recovering one never hit
-12 -config SlowRoundTrips.cfg StaleRecovery.tla

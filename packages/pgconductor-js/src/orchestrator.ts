@@ -23,8 +23,8 @@ export type OrchestratorOptions<TTasks extends readonly AnyTask[] = readonly Any
 	heartbeatIntervalMs?: number;
 	/**
 	 * How long an orchestrator may go without a heartbeat before others remove it and release its
-	 * executions (default 30000). At least twice `heartbeatIntervalMs`; use the same value on every
-	 * orchestrator of a database
+	 * executions (default 30000). At least four times `heartbeatIntervalMs`; use the same value on
+	 * every orchestrator of a database
 	 */
 	staleAfterMs?: number;
 	/**
@@ -89,9 +89,11 @@ export class Orchestrator {
 		this.heartbeatIntervalMs = options.heartbeatIntervalMs || DEFAULT_HEARTBEAT_INTERVAL_MS;
 		this.staleAfterMs = options.staleAfterMs || DEFAULT_STALE_AFTER_MS;
 		this.handleSignals = options.handleSignals !== false;
-		if (!(this.heartbeatIntervalMs > 0) || !(this.staleAfterMs >= this.heartbeatIntervalMs * 2)) {
+		// A heartbeat cycle may take a third of the stale age (see runHeartbeats), which leaves the round
+		// trips of a cycle a third of the interval at the least
+		if (!(this.heartbeatIntervalMs > 0) || !(this.staleAfterMs >= this.heartbeatIntervalMs * 4)) {
 			throw new Error(
-				`staleAfterMs (${this.staleAfterMs}) must be at least twice heartbeatIntervalMs (${this.heartbeatIntervalMs}), or live orchestrators look stale`,
+				`staleAfterMs (${this.staleAfterMs}) must be at least 4 times heartbeatIntervalMs (${this.heartbeatIntervalMs}), or live orchestrators look stale`,
 			);
 		}
 
@@ -224,6 +226,8 @@ export class Orchestrator {
 					throw new Error("The database schema is newer than this version of Postgres Conductor");
 				}
 
+				// Registration is the first heartbeat: the first cycle starts when it is sent
+				const registrationSentAt = Date.now();
 				const { shutdown_reason } = await heartbeatDb.registerOrchestrator(
 					{
 						orchestratorId: this.orchestratorId,
@@ -238,7 +242,11 @@ export class Orchestrator {
 				}
 
 				this.heartbeatController = new AbortController();
-				this.heartbeats = this.runHeartbeats(heartbeatDb, this.heartbeatController.signal);
+				this.heartbeats = this.runHeartbeats(
+					heartbeatDb,
+					this.heartbeatController.signal,
+					registrationSentAt,
+				);
 
 				const shutdown = this.waitForShutdownSignal();
 				const workerLifecycles: Promise<void>[] = [];
@@ -333,15 +341,29 @@ export class Orchestrator {
 	 * - Recovers stale orchestrators after every heartbeat once its heartbeats have succeeded for the
 	 *   stale age. This holds from registration on, so an orchestrator that starts right after a
 	 *   database outage does not remove others that are still reconnecting
+	 *
+	 * A cycle runs from sending a heartbeat to the reply of the next one, and covers the recovery in
+	 * between. Cycles of at most a third of the stale age keep this orchestrator's statements that far
+	 * apart, so an outage it does not notice is shorter than that, and another orchestrator whose
+	 * cycles keep the same bound heartbeats again within the stale age. A longer cycle starts the
+	 * stale age anew, like a failed heartbeat (formal/orchestrators/StaleRecovery.tla)
 	 */
-	private async runHeartbeats(db: DatabaseClient, signal: AbortSignal): Promise<void> {
+	private async runHeartbeats(
+		db: DatabaseClient,
+		signal: AbortSignal,
+		registrationSentAt: number,
+	): Promise<void> {
+		const maxCycleMs = this.staleAfterMs / 3;
 		// Registration heartbeated. Null after a failed heartbeat
 		let liveSince: number | null = Date.now();
+		let previousSentAt = registrationSentAt;
 		while (true) {
 			await waitFor(this.heartbeatIntervalMs, { signal });
 			if (signal.aborted) return;
 
 			const sentAt = Date.now();
+			const cycleStartedAt = previousSentAt;
+			previousSentAt = sentAt;
 			try {
 				// A heartbeat that takes the stale age is cancelled, so the next one can find out that the
 				// orchestrator was recovered; stopping cancels it at once
@@ -362,14 +384,20 @@ export class Orchestrator {
 					this.abortController.abort();
 				}
 
-				// The database may have been unreachable for the others as well, so after a failed or slow
-				// heartbeat they get the stale age to heartbeat again
+				// The database may have been unreachable for the others as well, so after a failed heartbeat
+				// or a slow cycle they get the stale age to heartbeat again
 				const now = Date.now();
-				liveSince = now - sentAt > this.heartbeatIntervalMs ? now : liveSince || now;
+				liveSince = now - cycleStartedAt > maxCycleMs ? now : liveSince || now;
 				if (now - liveSince >= this.staleAfterMs) {
+					// Like a heartbeat, the recovery must run within a third of the stale age after this
+					// heartbeat was sent; it is cancelled after that
+					const deadline = AbortSignal.any([
+						signal,
+						AbortSignal.timeout(Math.max(0, sentAt + maxCycleMs - now)),
+					]);
 					await db.recoverStaleOrchestrators(
 						{ maxAge: `${this.staleAfterMs} milliseconds` },
-						{ signal, deadline: signal },
+						{ signal, deadline },
 					);
 				}
 			} catch (err) {

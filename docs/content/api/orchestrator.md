@@ -27,7 +27,7 @@ const orchestrator = Orchestrator.create({
 - `workers`: (optional) Array of custom workers from `conductor.createWorker()`
 - `defaultWorker`: (optional) Configuration for default worker
 - `heartbeatIntervalMs`: (optional) How often the orchestrator heartbeats. Default `5000`
-- `staleAfterMs`: (optional) How long an orchestrator may go without a heartbeat before other orchestrators remove it and release its executions. Default `30000`; at least twice `heartbeatIntervalMs`, and the same on every orchestrator of a database. See [Crash Recovery](../scaling/horizontal.md#crash-recovery)
+- `staleAfterMs`: (optional) How long an orchestrator may go without a heartbeat before other orchestrators remove it and release its executions. Default `30000`; at least 4 times `heartbeatIntervalMs`, and the same on every orchestrator of a database. See [Crash Recovery](../scaling/horizontal.md#crash-recovery)
 - `handleSignals`: (optional) Stop gracefully on SIGINT, SIGTERM, SIGHUP, SIGUSR2 and SIGABRT, and exit at once on a second SIGINT or SIGTERM: the orchestrator removes its listeners and raises the signal again, so the process ends as it would without them. Default `true`; set `false` when your application handles process signals and calls `stop()` itself
 
 The Orchestrator is the registration authority for its workers. Configure at

@@ -91,7 +91,7 @@ const orchestrator = Orchestrator.create({
   conductor,
   tasks,
   heartbeatIntervalMs: 5_000, // default
-  staleAfterMs: 30_000, // default; at least twice heartbeatIntervalMs
+  staleAfterMs: 30_000, // default; at least 4 times heartbeatIntervalMs
 });
 ```
 
@@ -99,7 +99,7 @@ A shorter stale age releases a crashed process's work sooner, but makes a proces
 
 A heartbeat can still be late when the process is blocked: a handler that keeps the event loop busy for 30 seconds makes its orchestrator look stale. Other orchestrators then recover it, its handlers are aborted, its executions run again elsewhere, and it stops. Keep CPU-heavy work off the event loop, for example in worker threads.
 
-After a database outage, every orchestrator's last heartbeat is old. An orchestrator recovers others only once its heartbeats have succeeded for the stale age (30 seconds), counting from when it registered or from its last failed or slow heartbeat. This holds for an orchestrator that just started too, so the others have that long to reconnect: an orchestrator that was removed stops for good.
+After a database outage, every orchestrator's last heartbeat is old. An orchestrator recovers others only once its heartbeats have succeeded for the stale age (30 seconds), counting from when it registered, its last failed heartbeat, or its last heartbeat cycle (from sending one heartbeat to the reply of the next) that took more than a third of the stale age (10 seconds). This holds for an orchestrator that just started too, so the others have that long to reconnect: an orchestrator that was removed stops for good. An outage short enough to fall between two of its heartbeats goes unnoticed, so another orchestrator is safe from it as long as its own heartbeat cycles take at most a third of the stale age as well.
 
 Liveness uses the database's real time, so the fake time of [tests](../crafting-tasks/testing.md#controlling-time) does not make orchestrators stale.
 

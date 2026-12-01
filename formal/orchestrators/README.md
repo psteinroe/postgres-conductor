@@ -56,66 +56,72 @@ commit (their writes are fenced by `locked_by` and the claim token).
 
 ## Stale recovery (`StaleRecovery.tla`)
 
-Promises: (1) a live orchestrator is never recovered as stale, also across database outages
-("after a database outage the others get the stale age to reconnect, whether this orchestrator was
-running or just started"); (2) a crashed orchestrator's row is eventually deleted, which releases its
-executions.
+Promises: (1) a live orchestrator whose heartbeat cycles take at most a third of the stale age is
+never recovered as stale, also across database outages and right after it or another orchestrator
+started; (2) a crashed orchestrator's row is eventually deleted, which releases its executions.
+
+A cycle runs from sending a heartbeat to the reply of the next one (the first from sending
+registration) and includes the recovery in between. The rule of the code (`Rule = "cycle"`): a cycle
+longer than `staleAfterMs / 3` starts the stale age anew, like a failed heartbeat, and the recovery
+after a heartbeat is cancelled `staleAfterMs / 3` after that heartbeat was sent. Then the recovering
+orchestrator's statements are at most a third of the stale age apart, so an outage it does not hit is
+shorter than that, and a victim whose cycles keep the same bound misses at most a third before the
+outage, the outage, and a third after it: the stale age. The constructor requires `staleAfterMs` of
+at least 4 intervals, so a cycle leaves a third of an interval for its round trips.
 
 Time is discrete: `Tick` moves real time by one unit (`clock_timestamp()` and `Date.now()` alike),
-every other step takes none. Each heartbeat and recovery statement answers within `MaxLatency`
-ticks (an assumption about the environment). Ages and timers are capped where larger values compare
-the same, so time is unbounded. Three orchestrators: two registered at the start (one may crash), one
-that registers later; one database outage of any length.
+every other step takes none. Each statement answers within `MaxLatency` ticks; `MaxLatency =
+StaleAfter` covers round trips up to the heartbeat's deadline, after which it is cancelled. Ages and
+timers are capped where larger values compare the same, so time is unbounded. `MaxCycle` is the
+promise's bound on the victim's cycles (`healthy`, and the cycle in progress).
 
 | Action | Code |
 |---|---|
-| `Register` | `registerOrchestrator`; `runHeartbeats` starts with `liveSince = Date.now()` |
-| `SendHeartbeat` | `waitFor(heartbeatIntervalMs)` ended, `orchestratorHeartbeat` sent (`sentAt`) |
+| `Register` | `registerOrchestrator` (`registrationSentAt`); `runHeartbeats` starts with `liveSince = Date.now()` |
+| `SendHeartbeat` | `waitFor(heartbeatIntervalMs)` ended, `orchestratorHeartbeat` sent (`sentAt`, `cycleStartedAt`) |
 | `CommitHeartbeat` | the update commits `last_heartbeat_at = clock_timestamp()`, returning a row only if it exists |
-| `FailHeartbeat` | the statement fails while the database is down |
-| `HeartbeatReply` | the `runHeartbeats` loop after the await: no row stops, an error sets `liveSince = null`, success keeps `liveSince` unless the heartbeat took longer than the interval, and recovers once `now - liveSince >= staleAfterMs` |
-| `Recover`, `FailRecover` | `recoverStaleOrchestrators` -> `_private_remove_orchestrators(p_max_age)` deletes rows older than the stale age and releases their executions |
+| `FailHeartbeat`, `CancelHeartbeat` | the statement fails while the database is down, or its deadline (`staleAfterMs`) cancels it |
+| `HeartbeatReply` | the `runHeartbeats` loop after the await: no row stops, an error sets `liveSince = null`, a slow cycle sets `liveSince = now`, and it recovers once `now - liveSince >= staleAfterMs` |
+| `Recover`, `FailRecover` | `recoverStaleOrchestrators` -> `_private_remove_orchestrators(p_max_age)` deletes rows older than the stale age and releases their executions; fails in an outage or at its deadline |
 | `Crash`, `DbDown`, `DbUp` | the environment |
 
-Invariant `LiveKeepsRow` (only stale recovery deletes a row of a running orchestrator); liveness
+Invariant `HealthyKeepsRow` (only stale recovery deletes a row of a running orchestrator); liveness
 `CrashedReleased`.
 
-| Config | Interval, staleAfter, latency (ticks) | Result |
-|---|---|---|
-| `StaleRecovery.cfg` | 1, 6, 0 (the default 5s/30s) | passes, 471,534 distinct states |
-| `OneInterval.cfg` (mutation) | 1, 1, 0 | exit 12: one failed heartbeat, and an orchestrator that registered meanwhile recovers the live one |
-| `RecoverAtStart.cfg` (mutation: `liveSince` the stale age ago at registration) | 1, 6, 0 | exit 12: an orchestrator registers right after an outage and at its first heartbeat recovers one whose heartbeats failed during it |
-| `MinStaleAfter.cfg` (finding) | 1, 2, 0 | exit 12, see below |
-| `SlowRoundTrips.cfg` (finding) | 1, 6, 1 | exit 12, see below |
+| Config | Rule | Interval, staleAfter, latency, MaxCycle (ticks) | Result |
+|---|---|---|---|
+| `StaleRecovery.cfg` (3 orchestrators, a crash, a late start) | cycle | 1, 6, 0, 2 | passes with liveness, 471,534 distinct states |
+| `CycleDefault.cfg` (one running, one starting later) | cycle | 1, 6, 6, 2 | passes, 5,822,212 distinct states |
+| `CycleMinRatio.cfg` (the least ratio, half-interval ticks) | cycle | 2, 8, 8, 2 | passes, 8,430,303 distinct states |
+| `NoRecoveryDeadline.cfg` (mutation) | cycle without the recovery deadline | 1, 6, 6, 2 | exit 12 |
+| `TripMinRatio.cfg` (mutation: the earlier rule at the new least ratio) | trip | 2, 8, 8, 2 | exit 12 |
+| `SlowRoundTrips.cfg` (the earlier code) | trip | 1, 6, 1, 2 | exit 12 |
+| `MinStaleAfter.cfg` (the earlier code) | trip | 1, 2, 0, 1 | exit 12 |
+| `OneInterval.cfg` (mutation) | trip | 1, 1, 0, 1 | exit 12 |
+| `RecoverAtStart.cfg` (mutation: `liveSince` the stale age ago at registration) | cycle | 1, 6, 0, 2 | exit 12 |
 
-### Findings
+The counterexamples, in the code's words:
 
-The grace after an outage comes from the recovering orchestrator's own failed heartbeat
-(`liveSince = null`). An outage that falls between two of its heartbeats resets nothing, while a
-live orchestrator whose heartbeats fell into it may have missed two in a row. `staleAfterMs` must
-cover those missed heartbeats on its own.
+- `MinStaleAfter.cfg`, the earlier least ratio (2 intervals) and rule, instant round trips: A
+  registered at T. The database goes down just after T + 1 and comes back just before T + 2. A's
+  heartbeats at T + 1 and T + 2 both fail; C registers at T + 1 just before the outage and heartbeats
+  at T + 2 just after it, so it never fails. At its heartbeat at T + 3, C has been live for 2
+  intervals, A's `last_heartbeat_at` is 3 intervals old, and C deletes A's row and releases its
+  executions while A runs them.
+- `SlowRoundTrips.cfg`, the earlier rule at the default 6 intervals: round trips of up to one
+  interval are not slow there, so C's heartbeats can be 3 intervals apart and an outage of nearly 3
+  intervals falls between two of them. A's heartbeats fail through it, and C recovers A before A's
+  first success after it.
+- `NoRecoveryDeadline.cfg`: C's recovery is sent, waits through an outage C never sees, and runs
+  after it, when A's last heartbeat is older than the stale age.
+- `TripMinRatio.cfg`: 4 intervals with the earlier rule fail too; the ratio alone is not enough.
+- `OneInterval.cfg`: one failed heartbeat, and an orchestrator that registered meanwhile recovers A.
+- `RecoverAtStart.cfg`: an orchestrator registers right after an outage and at its first heartbeat
+  recovers one whose heartbeats failed during it.
 
-- `MinStaleAfter.cfg`: with `staleAfterMs` = 2 intervals, the least the constructor accepts, and
-  instant round trips: A registered at T. The database goes down just after T + 1 interval and comes
-  back just before T + 2. A's heartbeats at T + 1 and T + 2 both fail; C registers at T + 1 just
-  before the outage and heartbeats at T + 2 just after it, so it never fails. At its heartbeat at
-  T + 3, C has been live for 2 intervals, A's `last_heartbeat_at` is 3 intervals old (A's retry is
-  due at the same moment), and C deletes A's row and releases its executions while A runs them.
-  3 intervals pass at these bounds.
-- `SlowRoundTrips.cfg`: with the default 6 intervals and round trips of up to one interval (which
-  `runHeartbeats` does not count as slow), the heartbeat period of an orchestrator is up to 3
-  intervals, so an outage of nearly 3 intervals can fall between two of C's heartbeats. A's
-  heartbeats fail through it, and before its first success after the outage, 7 intervals after its
-  last one, C recovers A.
-  (8 intervals fail too at these bounds.)
-
-In both, the recovered orchestrator's executions are claimed again by others while its handlers
-still run (its settlements are fenced by the claim token), and its next heartbeat finds no row and
-stops it. The default configuration with fast round trips passes.
-
-Left out: heartbeat deadlines (a heartbeat taking the stale age is cancelled; with `MaxLatency` below
-the interval it never happens), outages seen by only some connections (they are the same as a
-global outage that the others do not hit), more than one outage, clock drift between processes (all
-times are database `clock_timestamp()`, `Date.now()` measures only durations).
+Left out: more than one outage; outages seen by only some connections (the same as a global outage
+the others do not hit); a cancelled statement that still runs later (the model takes a deadline to
+cancel it); clock drift between processes (all times are database `clock_timestamp()`, `Date.now()`
+measures only durations).
 
 Last checked against the code at b5e7858.
