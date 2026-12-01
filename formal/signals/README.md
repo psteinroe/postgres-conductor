@@ -21,29 +21,37 @@ finds: claim, settlement starts, a sender commits a signal, settlement completes
 Bounds: 3 signals, one worker, one execution. Left out: delayed signals, actors, `ctx.complete()`,
 crashes and retries, several workers and claim tokens, signal names without a handler.
 
-## Trace conformance
+## Conformance and replay
 
-`packages/pgconductor-js/tests/integration/signal-conformance.test.ts` runs the real worker and
-settlement and records one observation per model step (`action`, `params` and the variables the
-database shows: `status`, `stored`, `delivered`, `count`; `inbox`, `phase` and the snapshot stay
-unlogged). The test drives every step itself, with no hook in product code: it sends signals at
-chosen points, gates the handler and its `ctx.onSignal` acknowledgements, wraps
-`returnExecutions`, and reads the row and its signals on its own connection after each step, so
-observations are in commit order. `status` is `running` only for the claim token of the last
-recorded `Claim`. `Poll` is logged when a handler starts for a signal sent during the attempt.
-Each run is checked with `everystate conform` (exit 0).
+`packages/pgconductor-js/tests/integration/formal-signals.test.ts` has one driver per action that
+forces the step on the real worker and settlement (see "Conformance and replay" in
+`formal/README.md`): claims and running polls pass a valve one call at a time (`Claim`, `Poll`), the
+handler and its `ctx.onSignal` acknowledgements wait on gates (`Deliver`, `BeginSettle`), and
+settlement waits until `Settle` lets it run. A `Send` between `BeginSettle` and `Settle` is stored by
+a sender holding the row lock settlement waits for, and observed in that transaction. After every
+step the test reads `status`, `stored`, `delivered` and `count` on its own connection (`inbox`,
+`phase` and the snapshot stay unlogged).
+
+- Conformance: two hand-picked step orders, checked with `everystate conform` (exit 0).
+- Replay: `SnapshotCount.cfg`'s counterexample, taken on `SignalSettlement.cfg` with `behaviorOf()`
+  and continued to completion: the real settlement re-queues and the next attempt delivers the
+  signal. Against the mutation's own states the replay fails at `Settle`. Then five behaviours of
+  `-simulate num=40 -depth 24 -seed 3` are replayed and compared step by step.
+- The code takes only the behaviours that deliver signals in the order they were sent:
+  `SignalInbox` runs one handler at a time in `seq` order, the model delivers any signal read. The
+  replay skips the others.
 
 | Trace | Run |
 |---|---|
 | `traces/settle-race.jsonl` | a sender holds the row lock with `s3` uncommitted while settlement takes its snapshot and waits for the lock; `s3` commits, settlement re-queues, attempt 2 delivers `s3` and completes. It does not conform to `SnapshotCount.cfg` (exit 20). |
-| `traces/send-after-return.jsonl` | `s2` is sent after the handler returned, before settlement starts; settlement re-queues |
+| `traces/unread-signal.jsonl` | `s2` is stored after the last poll of the attempt; settlement re-queues and attempt 2 delivers it |
 | `traces/settle-race-completed.jsonl` | hand-mutated `settle-race`: settlement completes with `s3` undelivered (exit 20) |
 
 ```sh
 cd packages/pgconductor-js
-AGENT=1 pnpm vitest run tests/integration/signal-conformance.test.ts
+AGENT=1 pnpm vitest run tests/integration/formal-signals.test.ts
 # refresh the fixtures from a run
-AGENT=1 PGC_TRACE_DIR=/tmp/pgc-traces pnpm vitest run tests/integration/signal-conformance.test.ts
+AGENT=1 PGC_TRACE_DIR=/tmp/pgc-traces pnpm vitest run tests/integration/formal-signals.test.ts
 ```
 
 Last checked against the code at b5e7858.
