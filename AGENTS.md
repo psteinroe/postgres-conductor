@@ -368,7 +368,7 @@ Worker settings (`pollIntervalMs`, `flushIntervalMs`, `concurrency`, ...) are co
 
 ## Formal Models
 
-`formal/` holds TLA+ models of the promises above (one directory each), checked with everystate by `just verify` and in CI. Each model lists its checks in `checks` (`<expected exit> <everystate args>`), including mutations that must fail, and its README maps every action to the function it stands for and names the commit it was last checked against. When changing code a model describes, update the model and rerun it. See `formal/README.md`.
+`formal/` holds TLA+ models of the promises above (one directory each), checked with everystate by `just verify` and in CI. Each model lists its checks in `checks` (`<expected exit> <everystate args>`), including mutations that must fail, and its README maps every action to the function it stands for and names the commit it was last checked against. Each model's `covers` lists the SQL functions and TS methods it stands for; the CI drift check (`just verify-drift`) fails a PR that changes one of them without changing the model, unless a commit carries the trailer `Model-Unaffected: <model>`. When changing code a model describes, update the model and rerun it. See `formal/README.md`.
 
 ## Query Optimization Principles
 
