@@ -124,4 +124,4 @@ the others do not hit); a cancelled statement that still runs later (the model t
 cancel it); clock drift between processes (all times are database `clock_timestamp()`, `Date.now()`
 measures only durations).
 
-Last checked against the code at b5e7858.
+Last checked against the code at 0e4d951.
