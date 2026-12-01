@@ -587,9 +587,18 @@ test.each(["stop()", "a shutdown signal"])(
 			return row?.last_heartbeat_at.getTime() || 0;
 		};
 		const heartbeatAtShutdown = await lastHeartbeat();
-		// longer than the stale age
+		// Longer than the stale age, then on until a heartbeat lands. Heartbeats run on their own
+		// connection, not in step with these queries, and the fake minute passes in well under a real
+		// second, so a heartbeat whose roundtrip is slower than that has not landed yet. Heartbeats that
+		// stopped never land, so the wait ends after 10 real seconds
 		await advance(db, 60_000);
-		expect(await lastHeartbeat()).toBeGreaterThan(heartbeatAtShutdown);
+		const deadline = performance.now() + 10_000;
+		let heartbeatAfter = await lastHeartbeat();
+		while (heartbeatAfter <= heartbeatAtShutdown && performance.now() < deadline) {
+			await advance(db, 1000);
+			heartbeatAfter = await lastHeartbeat();
+		}
+		expect(heartbeatAfter).toBeGreaterThan(heartbeatAtShutdown);
 		const locked = await db.sql`
 			select id from pgconductor._private_executions
 			where task_key = 'slow-task' and locked_by = ${orch.info.id}::uuid
