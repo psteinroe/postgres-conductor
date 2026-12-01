@@ -1,0 +1,17 @@
+# the design keeps the promise, with and without a timeout
+0 ResultWaits.tla
+0 -config NoTimeout.cfg ResultWaits.tla
+# mutation: result_waiters read from the statement snapshot instead of the locked row
+12 -config SnapshotWaiters.cfg ResultWaits.tla
+13 -config SnapshotWaitersNoTimeout.cfg ResultWaits.tla
+# mutation: the race locks the waiter before the awaited executions (lock cycle with settlement)
+12 -config WaiterFirst.cfg ResultWaits.tla
+# mutation: an outcome after the deadline is stored
+12 -config NoExpiryCheck.cfg ResultWaits.tla
+# mutation: a settled race does not remove its result_waiters entries
+12 -config NoCleanup.cfg ResultWaits.tla
+# the design before #141: an ending awaited row is locked first and its waiter after it. It passes
+# here: nothing in this model holds the waiter's row while it waits for an awaited row (the race
+# locks the awaited rows first). The deadlock it caused needs the waiter's own cascade to a linked
+# child (formal/cancellation, NotifyAfterLock.cfg)
+0 -config RowThenWaiter.cfg ResultWaits.tla
