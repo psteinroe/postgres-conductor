@@ -8,6 +8,11 @@ import { TaskSchemas } from "../../src/schemas";
 import { defineTask } from "../../src/task-definition";
 import { z } from "zod";
 
+// Slots are aligned to the epoch, so a test that invokes at the wall clock time could straddle a
+// 60-second slot boundary and land in two slots. Fake time ten seconds into a slot gives the
+// invokes of a test 50 seconds before the next boundary
+const MID_SLOT = new Date("2024-01-01T12:00:10Z");
+
 let pool: TestDatabasePool;
 const databases: TestDatabase[] = [];
 
@@ -40,6 +45,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		await conductor.ensureInstalled();
+		await db.clock.set(MID_SLOT);
 
 		// First invoke with throttle - should succeed
 		const id1 = await conductor.invoke(
@@ -93,6 +99,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		await conductor.ensureInstalled();
+		await db.clock.set(MID_SLOT);
 
 		// First invoke for user1 - should succeed
 		const id1 = await conductor.invoke(
@@ -158,6 +165,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		await conductor.ensureInstalled();
+		await db.clock.set(MID_SLOT);
 
 		// First invoke with debounce - should create execution in next slot
 		const id1 = await conductor.invoke(
@@ -212,6 +220,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		await conductor.ensureInstalled();
+		await db.clock.set(MID_SLOT);
 
 		// First invoke for user1 - should succeed
 		const id1 = await conductor.invoke(
@@ -305,6 +314,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		await conductor.ensureInstalled();
+		await db.clock.set(MID_SLOT);
 
 		// First invoke without dedupe_key - should succeed
 		const id1 = await conductor.invoke(
@@ -422,6 +432,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		await conductor.ensureInstalled();
+		await db.clock.set(MID_SLOT);
 
 		const first = await conductor.invoke({ name: "test-task" }, [
 			{ payload: { value: 1 }, throttle: { seconds: 60 } },
