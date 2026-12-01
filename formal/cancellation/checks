@@ -7,9 +7,14 @@
 # a linked child notifying its parent through onSettled, or through result_waiters
 0 -config OnSettledParent.cfg Cancellation.tla
 0 -config ResultWaitParent.cfg Cancellation.tla
+# a failed waiting ancestor notifying its linked parent (h -> g -> p)
+0 -workers auto -config AncestorNotify.cfg Cancellation.tla
 # mutation: _private_lock_executions waits for a row holding the rows it locked so far
 12 -config HoldAndWait.cfg Cancellation.tla
 # mutation: the cascade cancels the children of the caller's first snapshot
 12 -config StaleSnapshot.cfg Cancellation.tla
 # mutation (the design before the fix): the child is locked before the parent it notifies
 12 -config NotifyAfterLock.cfg Cancellation.tla
+# mutation (the design before the fix): the failed ancestors and the executions they notify are
+# locked after the failing child
+12 -config AncestorsAfterLock.cfg Cancellation.tla

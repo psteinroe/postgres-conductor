@@ -30,14 +30,37 @@ interleavings: settlement or `cancel_execution` of the child, each with `onSettl
 
 The settlement gate reads the snapshot, and a parent's `ctx.waitForResult(child)` can append it to
 `result_waiters` after that snapshot. The model found this (`ResultWaitParent.cfg` with a gate on
-waiters alone), so linked children always take the combined lock. `cancel_with_parent` is set only
-by the insert.
+waiters alone), so children (`parent_execution_id`, set only by the insert) always take the
+combined lock.
+
+**Found and fixed: a failed waiting ancestor notifying its linked parent.** `AncestorNotify.cfg`
+covers h → g → p: g is a linked child of h, g's `onSettled` names h, and g waits on p
+(invokeAndWait). Postgres also returned `40P01` for this case. p's settlement held p, then g
+(`_private_fail_waiting_parents`), then waited for h (`_private_signal_settled` for g). h's failure
+held h, and its cascade `cancel_execution(g)` waited for g and p. `_private_lock_notifying` now also
+locks, in the same step:
+- the waiting ancestors that the failure of the rows it gets as failing (or finds flagged) fails;
+- the executions those ancestors notify.
+
+`AncestorsAfterLock.cfg` keeps the old order as a mutation.
+
+**Lost notifications:** no ending path can drop a notification. Each one sends its notifications
+after its writes, and locks the target only after re-reading it. When the target is still open, it
+is notified under its lock, and a target that ended meanwhile needs nothing. The model checks the
+locking, not delivery.
+
+**Orphans:** a child that completed after its parent stopped waiting fails in `orphaned_children`
+with "Parent timed out before child completed". It now cascades to its linked children like
+`terminal_failures`. Its result is discarded and it ends as failed, as a superseded execution does,
+and superseding cancels the linked children too. The model counts orphans as terminal for the
+cascade.
 
 ## Model
 
 Executions: `g` waits on `p` (invokeAndWait, no timeout). `p` waits on `w` (invokeAndWait with a
 timeout, `WithAwaited`). `c1` and `c2` are linked children of `p` (`cancel_with_parent`), and `c2`
-is started by `p`'s `ctx.invoke()` while `p` runs (`LateChild`). Row locks are explicit: `owner[r]`
+is started by `p`'s `ctx.invoke()` while `p` runs (`LateChild`). With `WithH`, `g` is a linked
+child of `h`, and with `GNotifiesH` its `onSettled` names `h`. Row locks are explicit: `owner[r]`
 holds the transaction that locked `r`, and `want[t]` the row `t` waits for. A transaction keeps its
 locks until it commits. Reads follow READ COMMITTED: a row another transaction holds is read as it
 was last committed (`saved`), so a statement that filters and then locks still waits for that row,
@@ -51,7 +74,7 @@ then re-checks it. Statements that lock one row and hold nothing else are single
 | `SLock` | `valid_results ... for update of e`, one claimed row at a time; reads `cancelled` from the locked row |
 | `SLocks` | `_private_complete_children` (waiting parent of a completed child), `_private_fail_waiting_parents` (ancestors, child first), `_private_resolve_result_waits` (result waiters) |
 | `SWrite` | the write CTEs: completed, orphaned, failed, released rows, woken parents, failed ancestors |
-| `SNotify` | `_private_signal_settled` after `writes`: locks the `onSettled` target |
+| `SNotify` | `_private_resolve_result_waits` and `_private_signal_settled`: lock the executions that the ended rows (completed, failed, orphaned, failed ancestors) notify |
 | `Cascade` | `_private_cancel_linked_children`: children read after the writes, then `cancel_execution(child)` for each one |
 | `StartCancel` | `cancel_execution()` called by a user, on `p`, `g` or `c1` |
 | `FRead`, `FLock`, `FWait`, `FCheck` | `cancel_execution()`'s loop (and `_private_lock_notifying`'s, which has the same shape). The first iteration locks nothing and reads the set: the graph (descendants, unclaimed ancestors, linked children), plus with `LockNotified` the executions it notifies (`Notified`). `_private_lock_executions` takes `for update nowait` on the whole set, or waits for one busy row alone (a rolled-back subtransaction) and retries. The set is read again after locking, and a changed set releases the frame's locks |
@@ -73,11 +96,13 @@ clear and batch runs once, and each child is released (suspended) at most once.
 
 | Config | Bounds | Result |
 |---|---|---|
-| `Cancellation.cfg` | g, p, c1, c2 (late), batch, users cancel p and g | passes, 1,515,314 states |
-| `Awaited.cfg` | g, p, w, c1, clearWaitingState, waitForResult(w), users cancel p and g | passes, 1,474,135 states |
-| `Liveness.cfg` | g, p, c1 (late), batch, users cancel p and g, with liveness | passes, 62,587 states |
-| `OnSettledParent.cfg` | c1's `onSettled` names p; users cancel p and c1 | passes, 47,891 states |
-| `ResultWaitParent.cfg` | p in c1's `result_waiters` (waitForResult(c1)); users cancel p and c1 | passes, 100,550 states |
+| `Cancellation.cfg` | g, p, c1, c2 (late), batch, users cancel p and g | passes, 1,649,735 states |
+| `Awaited.cfg` | g, p, w, c1, clearWaitingState, waitForResult(w), users cancel p and g | passes, 1,610,280 states |
+| `Liveness.cfg` | g, p, c1 (late), batch, users cancel p and g, with liveness | passes, 70,238 states |
+| `OnSettledParent.cfg` | c1's `onSettled` names p; users cancel p and c1 | passes, 50,931 states |
+| `ResultWaitParent.cfg` | p in c1's `result_waiters` (waitForResult(c1)); users cancel p and c1 | passes, 107,691 states |
+| `AncestorNotify.cfg` | h → g → p, g's `onSettled` names h; users cancel h and g | passes, 430,095 states |
+| `AncestorsAfterLock.cfg` | mutation, the design before the second fix: the failed ancestors and their targets are locked after the child | fails `NoWaitCycle`: h's settlement holds h and its cascade waits for p; p's settlement holds p and g, and `_private_signal_settled` for g waits for h |
 | `HoldAndWait.cfg` | mutation: `_private_lock_executions` locks row by row and waits holding them | fails `NoWaitCycle`: `p`'s settlement holds p and g and cascades to c1; a user's `cancel_execution(g)` has locked c1 (its array starts with linked children) and waits for p |
 | `StaleSnapshot.cfg` | mutation: the cascade uses the children of the caller's first snapshot | fails `NoLateCompletion`: `p`'s settlement takes its snapshot, `ctx.invoke()` commits c2, the settlement locks p and cascades only the snapshot's children, and c2 later completes under a failed parent |
 | `NotifyAfterLock.cfg` | mutation, the design before the fix: c1 is locked, then the parent it notifies | fails `NoWaitCycle`: `p`'s settlement holds p and its cascade waits for c1; c1's settlement (or `cancel_execution(c1)`) holds c1 and `_private_signal_settled` waits for p |
@@ -86,16 +111,12 @@ clear and batch runs once, and each child is released (suspended) at most once.
 
 - `drop_queue()`, `signal_with_start()`, `invoke()` superseding, schedule removal, event dispatch
   and listens. These take locks on other paths, and the last three also notify.
-- Ancestors failed by `_private_fail_waiting_parents` notify their own result waiters and
-  `onSettled` targets while settlement holds the child and those ancestors. The model gives `g` none.
+- Result waiters of failed ancestors (only `onSettled` is modelled for `g`). They are locked by the
+  same function.
 - Postgres's deadlock detector and `DatabaseClient` retries. The model reports the cycle instead of
   aborting one side.
 - Claim tokens, crashes, lost responses and stale-orchestrator recovery. `locked_by` is the claim.
 - Deeper graphs (grandchildren of linked children, chains longer than g → p → w) and more than two
   concurrent transactions.
-- Orphaned children (a child that completed after its parent stopped waiting fails in
-  `orphaned_children`, not `terminal_failures`) do not cascade to their linked children. This is
-  intended: the child's handler completed, and a completed execution leaves its linked children
-  running. The failure only reports that nobody took the result.
 
-Last checked against the code at dd852b9.
+Last checked against the code at a51f4cb.
