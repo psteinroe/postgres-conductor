@@ -175,3 +175,7 @@ target
 
 docs/site/
 docs/.venv/
+
+# Copied into the package when it is packed (prepack)
+packages/pgconductor-js/README.md
+packages/pgconductor-js/LICENSE

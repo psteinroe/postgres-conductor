@@ -29,8 +29,10 @@
 	],
 	"repository": {
 		"type": "git",
-		"url": "https://github.com/psteinroe/pgconductor"
+		"url": "git+https://github.com/psteinroe/postgres-conductor.git",
+		"directory": "packages/pgconductor-js"
 	},
+	"homepage": "https://pg-conductor.dev",
 	"keywords": [
 		"postgres",
 		"queue",
@@ -45,11 +47,11 @@
 	"license": "MIT",
 	"publishConfig": {
 		"access": "public",
-		"tag": "latest",
 		"provenance": true
 	},
 	"scripts": {
 		"build": "rm -rf dist && tsc -p tsconfig.build.json",
+		"prepack": "pnpm run build && cp ../../README.md ../../LICENSE .",
 		"test": "vitest run",
 		"test:unit": "vitest run --project unit",
 		"test:integration": "vitest run --project integration",

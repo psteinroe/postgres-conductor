@@ -1,32 +1,65 @@
 name: Publish
 
+# Publishes pgconductor-js to npm when a GitHub release (release.yml) is published. The version comes
+# from the release tag: it is set in package.json and src/versions.ts (PACKAGE_VERSION) before the
+# package is packed and checked, and that tarball is published through npm trusted publishing (OIDC,
+# with provenance). A version npm has already is skipped, so a failed run can be re-run.
+
 on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish (for example, 0.2.0)
+        required: true
+        type: string
 
 permissions:
   contents: read
-  id-token: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Publish to NPM
+  package:
+    name: Package
     runs-on: ubuntu-latest
-    steps:
-      - name: Get latest release tag
-        id: latest_release
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          TAG=$(gh release list --repo ${{ github.repository }} --limit 1 --json tagName --jq '.[0].tagName')
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    services:
+      postgres:
+        image: postgres:17
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - name: Read version from tag
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          if [[ ! "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag $TAG is no version"
+            exit 1
+          fi
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || steps.latest_release.outputs.tag }}
+          ref: refs/tags/${{ steps.version.outputs.version }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
@@ -36,50 +69,77 @@ jobs:
         with:
           node-version: lts/*
           cache: pnpm
-          registry-url: https://registry.npmjs.org
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Extract version from tag
-        id: version
+      - name: Set version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          if [ "${{ github.event_name }}" == "release" ]; then
-            echo "version=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=${{ steps.latest_release.outputs.tag }}" >> "$GITHUB_OUTPUT"
-          fi
+          (cd packages/pgconductor-js && npm pkg set version="$VERSION")
+          bash ./scripts/build-migrations.sh
+
+      # prepack builds the package and copies the root README.md and LICENSE into it
+      - name: Pack
+        working-directory: packages/pgconductor-js
+        run: pnpm pack --pack-destination "$RUNNER_TEMP/release"
 
       - name: Check package
-        run: bash ./scripts/check-package.sh
-
-      - name: Build
-        working-directory: packages/pgconductor-js
-        run: pnpm run build
-
-      - name: Copy README
-        run: cp README.md packages/pgconductor-js/README.md
-
-      - name: Publish to NPM
-        working-directory: packages/pgconductor-js
-        run: pnpm publish --provenance --no-git-checks
+        run: bash ./scripts/check-package.sh "$RUNNER_TEMP/release/pgconductor-js-$VERSION.tgz"
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+
+  # Installs and runs nothing but npm, since every step of a job with id-token: write could publish
+  publish:
+    name: Publish to npm
+    needs: package
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/pgconductor-js/v/${{ needs.package.outputs.version }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.package.outputs.version }}
+    steps:
+      - name: Download
+        uses: actions/download-artifact@v4
+        with:
+          name: package
+
+      # Trusted publishing needs npm 11.5.1 or later
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+
+      - name: Publish
+        run: |
+          if [ "$(npm view "pgconductor-js@$VERSION" version 2>/dev/null || true)" = "$VERSION" ]; then
+            echo "pgconductor-js@$VERSION is on npm already"
+            exit 0
+          fi
+          # A prerelease (1.2.3-rc.1) does not become latest
+          tag=latest
+          if [[ "$VERSION" == *-* ]]; then tag=next; fi
+          npm publish "pgconductor-js-$VERSION.tgz" --provenance --access public --tag "$tag"
 
       - name: Output Summary
         run: |
           {
-            echo "# 🚀 Package Published!"
+            echo "# 🚀 pgconductor-js $VERSION Published!"
             echo ""
-            echo "## Install the package"
-            echo "\`\`\`bash"
-            echo "pnpm install pgconductor-js@${{ steps.version.outputs.version }}"
-            echo "\`\`\`"
-            echo ""
-            echo "Or use latest:"
-            echo "\`\`\`bash"
-            echo "pnpm install pgconductor-js"
-            echo "\`\`\`"
-            echo ""
+            echo '```bash'
+            echo "pnpm add pgconductor-js@$VERSION @opentelemetry/api"
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-

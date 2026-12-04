@@ -134,6 +134,13 @@ Migrations are append-only. A database that ran a migration never runs it again,
 
 `0000000001_setup.sql` is the schema as first released (the version operations-platform's database runs); `0000000002_claim_fencing_and_notify_locks.sql` carries what was edited into it in place afterwards.
 
+### Releases
+
+`pgconductor-js` is published to npm from `packages/pgconductor-js`. The version lives in the release tag (`0.2.0`), not in the repository: `package.json` and `src/versions.ts` keep a placeholder, and publishing sets both from the tag. Release notes come from the conventional commits since the last stable tag that touch the package or `migrations/` (git-cliff, `cliff.toml`); before 1.0.0, `fix` bumps the patch and `feat` or a breaking change the minor version.
+
+1. The Release workflow (`.github/workflows/release.yml`, run by hand with an optional version) checks that no migration of the previous release changed (`check-migrations.sh --release <tag>`, no trailer excuses it), runs the pull request workflow on the commit (`workflow_call`) and creates a draft GitHub release for it with the notes
+2. Publishing the draft tags the commit and runs `.github/workflows/publish.yml`: it sets the tag's version in `package.json`, regenerates `src/versions.ts`, packs the package (`prepack` builds it and copies the root `README.md` and `LICENSE`), checks the tarball with `check-package.sh <tarball>` (which also compares `PACKAGE_VERSION` and `MIGRATION_NUMBER` with `package.json` and `migrations/`), and in the `npm` environment publishes that tarball with provenance through npm trusted publishing (OIDC, no token). A prerelease (`1.2.3-rc.1`) goes to the `next` dist-tag. A version npm has is skipped, so a failed run can be re-run, or started by hand with the tag
+
 Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_executions`, `_private_tasks`, `_private_steps`, `_private_queues`, `_private_orchestrators`, ...). `_private_executions` is list-partitioned by queue.
 
 ## Architecture
