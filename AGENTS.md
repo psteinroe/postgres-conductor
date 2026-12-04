@@ -99,7 +99,7 @@ test("example", async () => {
 
   const conductor = Conductor.create({
     sql: db.sql,
-    tasks: TaskSchemas.fromSchema([taskDefinition]),
+    tasks: [taskDefinition],
     context: {},
   });
 

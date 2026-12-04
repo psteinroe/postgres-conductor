@@ -13,7 +13,7 @@ import { z } from "zod";
 
 const conductor = Conductor.create({
   sql,
-  tasks: TaskSchemas.fromSchema([handleMention, postReply]),
+  tasks: [handleMention, postReply],
   events: [mentioned],
   metadata: z.object({ tenant: z.string(), replyTo: z.string().optional() }),
   context: {},

@@ -62,13 +62,12 @@ The Conductor manages task definitions and the database connection:
 
 ```typescript
 import { Conductor } from "pgconductor-js";
-import { TaskSchemas } from "pgconductor-js";
 
 const sql = postgres();
 
 const conductor = Conductor.create({
   connectionString: "postgres://localhost:5432/mydb",
-  tasks: TaskSchemas.fromSchema([greetTask])
+  tasks: [greetTask]
 });
 ```
 

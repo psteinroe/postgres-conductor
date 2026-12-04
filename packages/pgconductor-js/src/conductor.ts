@@ -97,6 +97,7 @@ import {
 	EventSchemas,
 	type EventCatalog,
 	type InferTasksFromSchema,
+	type TaskCatalog,
 	type InferEventsFromSchema,
 } from "./schemas.js";
 
@@ -221,7 +222,7 @@ type ResolvedBatchTaskEvent<
 > = BatchTaskEvent<ResolvedTaskEvent<Tasks, Events, TDef, TTriggers>>;
 
 export type ConductorOptions<
-	TTaskSchemas extends TaskSchemas<any> | undefined,
+	TTaskSchemas extends TaskCatalog | undefined,
 	TEventSchemas extends EventCatalog | undefined,
 	ExtraContext extends object,
 > = ConnectionOptions & {
@@ -256,7 +257,7 @@ export type ConductorOptions<
 // similar to inngest client
 // exposes the main createTask methods and handles types
 export class Conductor<
-	TTaskSchemas extends TaskSchemas<any> | undefined = undefined,
+	TTaskSchemas extends TaskCatalog | undefined = undefined,
 	TEventSchemas extends EventCatalog | undefined = undefined,
 	ExtraContext extends object = {},
 	// Inferred types from schemas
@@ -285,6 +286,9 @@ export class Conductor<
 	/** @internal */
 	readonly events: readonly EventDefinition<string, any, any>[];
 
+	/** @internal The task definitions `tasks` gives, as an array or `TaskSchemas`. */
+	readonly taskDefinitions: readonly TaskDefinition<string, any, any, string, any, any>[];
+
 	private constructor(
 		public readonly options: ConductorOptions<TTaskSchemas, TEventSchemas, ExtraContext>,
 	) {
@@ -293,12 +297,14 @@ export class Conductor<
 		this.telemetry = new Telemetry(options.telemetry !== false);
 		this.events =
 			options.events instanceof EventSchemas ? options.events.definitions : options.events || [];
+		this.taskDefinitions =
+			options.tasks instanceof TaskSchemas ? options.tasks.definitions : options.tasks || [];
 
 		this.db = new DatabaseClient({ ...options, logger: this.logger });
 	}
 
 	static create<
-		TTaskSchemas extends TaskSchemas<any> | undefined = undefined,
+		const TTaskSchemas extends TaskCatalog | undefined = undefined,
 		const TEventSchemas extends EventCatalog | undefined = undefined,
 		TExtraContext extends object = {},
 		TMetadataSchema extends MetadataSchema | undefined = undefined,
@@ -397,7 +403,7 @@ export class Conductor<
 		TaskEventFromTriggers<TTriggers, ResolvedPayload<Tasks, TDef>, Events>
 	> {
 		const queue = definition.queue || "default";
-		const schemas = this.options.tasks?.definitions.find(
+		const schemas = this.taskDefinitions.find(
 			(task: TaskDefinition<string, unknown, unknown, string>) =>
 				task.name === definition.name && task.queue === queue,
 		);
@@ -423,7 +429,7 @@ export class Conductor<
 			this.events,
 			this.options.metadata,
 			schemas,
-			this.options.tasks?.definitions,
+			this.taskDefinitions,
 		);
 	}
 
@@ -499,7 +505,7 @@ export class Conductor<
 	): Promise<string | null | (string | null)[]> {
 		const taskName = task.name;
 		const queue = task.queue || "default";
-		const definitions = this.options.tasks?.definitions || [];
+		const definitions = this.taskDefinitions;
 
 		if (Array.isArray(payloadOrItems)) {
 			for (const item of payloadOrItems)
@@ -670,7 +676,7 @@ export class Conductor<
 	): Promise<boolean> {
 		const sent = sentSignal(signal);
 		await checkSignal(
-			this.options.tasks?.definitions || [],
+			this.taskDefinitions,
 			typeof target === "string" ? undefined : target.task,
 			sent,
 		);
@@ -715,18 +721,10 @@ export class Conductor<
 		const metadata = await this.validateMetadata(options.metadata);
 		const state =
 			options.state &&
-			(await validateState(
-				this.options.tasks?.definitions || [],
-				{ name: options.task, queue },
-				options.state,
-			));
+			(await validateState(this.taskDefinitions, { name: options.task, queue }, options.state));
 		const signal = sentSignal(options.signal);
-		await checkSignal(this.options.tasks?.definitions || [], { name: options.task, queue }, signal);
-		await checkPayload(
-			this.options.tasks?.definitions || [],
-			{ name: options.task, queue },
-			options.input || {},
-		);
+		await checkSignal(this.taskDefinitions, { name: options.task, queue }, signal);
+		await checkPayload(this.taskDefinitions, { name: options.task, queue }, options.input || {});
 		return this.telemetry.send({
 			taskKey: options.task,
 			queue,

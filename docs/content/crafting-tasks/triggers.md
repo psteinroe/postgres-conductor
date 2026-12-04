@@ -73,7 +73,7 @@ Register the event in your conductor and create a task to handle it:
 ```typescript
 const conductor = Conductor.create({
   connectionString: "postgres://localhost/mydb",
-  tasks: TaskSchemas.fromSchema([taskDef]),
+  tasks: [taskDef],
   events: [userCreated],
   context: {},
 });

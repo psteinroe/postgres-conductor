@@ -23,6 +23,7 @@ export type {
 	TaskIdentifier,
 } from "./task.js";
 export { TaskSchemas, EventSchemas } from "./schemas.js";
+export type { TaskCatalog, EventCatalog } from "./schemas.js";
 export { TaskContext, BatchTaskContext, WaitForEventTimeoutError } from "./task-context.js";
 export type {
 	BatchTaskEvent,

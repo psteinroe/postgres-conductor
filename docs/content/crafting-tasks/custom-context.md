@@ -12,7 +12,7 @@ import { S3Client } from "./services/storage";
 
 const conductor = Conductor.create({
   sql,
-  tasks: TaskSchemas.fromSchema([myTask]),
+  tasks: [myTask],
   context: {
     email: new EmailService(),
     storage: new S3Client(),
@@ -56,7 +56,7 @@ TypeScript infers the context type automatically.
 ```typescript
 const conductor = Conductor.create({
   sql,
-  tasks: TaskSchemas.fromSchema([myTask]),
+  tasks: [myTask],
   context: { db },
   middleware: [
     async ({ execution, ctx }, next) => {

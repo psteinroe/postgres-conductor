@@ -74,7 +74,7 @@ class CustomLogger implements Logger {
 
 const conductor = Conductor.create({
   connectionString: "postgres://localhost:5432/mydb",
-  tasks: TaskSchemas.fromSchema([tasks]),
+  tasks: [tasks],
   context: {},
   logger: new CustomLogger(),
 });

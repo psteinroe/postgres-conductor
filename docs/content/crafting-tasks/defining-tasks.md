@@ -66,7 +66,7 @@ import { Conductor, TaskSchemas } from "pgconductor-js";
 // With StandardSchema
 const conductor = Conductor.create({
   connectionString: "postgres://localhost/mydb",
-  tasks: TaskSchemas.fromSchema([sendEmailTask, processOrderTask]),
+  tasks: [sendEmailTask, processOrderTask],
   context: {},
 });
 
@@ -195,7 +195,7 @@ Custom events require runtime Standard Schema definitions so pgconductor can val
 ```typescript
 const conductor = Conductor.create({
   connectionString: "postgres://localhost/mydb",
-  tasks: TaskSchemas.fromSchema([...]),
+  tasks: [...],
   events: [userCreated, orderPlaced],
   context: {},
 });
@@ -324,13 +324,13 @@ export const userCreated = defineEvent({
 `worker/src/index.ts`:
 
 ```typescript
-import { Conductor, Orchestrator, TaskSchemas } from "pgconductor-js";
+import { Conductor, Orchestrator } from "pgconductor-js";
 import { sendEmailTask, processOrderTask } from "@myapp/schemas/tasks";
 import { userCreated } from "@myapp/schemas/events";
 
 const conductor = Conductor.create({
   connectionString: process.env.DATABASE_URL,
-  tasks: TaskSchemas.fromSchema([sendEmailTask, processOrderTask]),
+  tasks: [sendEmailTask, processOrderTask],
   events: [userCreated],
   context: {},
 });
@@ -370,7 +370,7 @@ import { userCreated } from "@myapp/schemas/events";
 
 const conductor = Conductor.create({
   connectionString: process.env.DATABASE_URL,
-  tasks: TaskSchemas.fromSchema([sendEmailTask, processOrderTask]),
+  tasks: [sendEmailTask, processOrderTask],
   events: [userCreated],
   context: {},
 });

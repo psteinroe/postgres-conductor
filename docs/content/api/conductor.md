@@ -8,11 +8,10 @@ Create a new Conductor instance:
 
 ```typescript
 import { Conductor } from "pgconductor-js";
-import { TaskSchemas } from "pgconductor-js";
 
 const conductor = Conductor.create({
   sql,                  // postgres.js SQL instance (or use connectionString)
-  tasks,                // TaskSchemas from defineTask
+  tasks,                // task definitions from defineTask, e.g. [sendEmail]
   context,              // Custom context object
   middleware?,          // Optional per-attempt middleware
   logger?,              // Optional custom logger
@@ -28,7 +27,7 @@ const conductor = Conductor.create({
 
 - `sql`: postgres.js SQL instance (mutually exclusive with `connectionString`)
 - `connectionString`: Postgres connection string (mutually exclusive with `sql`)
-- `tasks`: `TaskSchemas.fromSchema([...])` array of task definitions
+- `tasks`: the task definitions from `defineTask`, as an array (`[sendEmail, processOrder]`), or `TaskSchemas` to add type-only ones (`TaskSchemas.fromUnion<…>()`, which chains `.fromSchema([…])`)
 - `context`: Object passed to task handlers as `ctx.{property}` (see [Custom Context](../crafting-tasks/custom-context.md))
 - `middleware`: (optional) Functions that run around every attempt of a non-batch task and can add to `ctx` (see [Middleware](../crafting-tasks/custom-context.md#middleware))
 - `logger`: (optional) Custom logger implementation
