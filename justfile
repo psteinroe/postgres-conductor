@@ -10,6 +10,10 @@ alias t := test
 build-migrations:
     bash ./scripts/build-migrations.sh
 
+# Fail when an existing migration changed since the base (migrations are append-only)
+check-migrations base='origin/main':
+    bash ./scripts/check-migrations.sh {{base}}
+
 lint:
     pnpm exec oxlint --type-aware --deny-warnings
     (cd packages/pgconductor-js && pnpm run typecheck)

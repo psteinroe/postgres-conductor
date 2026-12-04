@@ -12,7 +12,9 @@ pgconductor/
 ├── docs/                             # User documentation (zensical)
 ├── formal/                          # TLA+ models of concurrency promises (just verify)
 ├── migrations/
-│   └── 0000000001_setup.sql          # Core schema, tables, SQL functions
+│   ├── 0000000000_migrations.sql     # The migrations ledger
+│   ├── 0000000001_setup.sql          # Core schema, tables, SQL functions, as first released
+│   └── 0000000002_*.sql …            # Each change since: append-only
 └── packages/
     └── pgconductor-js/
         ├── cli/                      # pgconductor CLI (database type generation)
@@ -122,11 +124,15 @@ test("example", async () => {
 
 ### Modifying Migrations
 
-1. Edit `migrations/0000000001_setup.sql` directly (in-place)
-2. Run `just build-migrations` to regenerate types
-3. Run tests to verify changes
+Migrations are append-only. A database that ran a migration never runs it again, so an edit to an existing file reaches fresh databases only and leaves every installed one behind (in production, missing columns and functions).
 
-**Note**: This project is under active development. All SQL changes should be made **in-place** by editing the existing migration file, not by creating new migration files.
+1. Add `migrations/<next number>_<name>.sql`, e.g. `0000000003_step_timeouts.sql`; never edit, rename or delete an existing one (`just check-migrations`, CI's Check Migrations, fails the PR; a deliberate rewrite carries the commit trailer `Migrations-Rewritten: <why>`)
+2. Write it to upgrade the schema the migrations before it leave: `alter table … add column if not exists`, `create or replace function`, and `drop function if exists <old signature>` first when a function's arguments or return type change (`create or replace` cannot change them, and a new argument list would add an overload)
+3. Start it with `--!breaking` when an orchestrator of the previous version cannot run against it (a changed signature or result it relies on): the migrating orchestrator signals older ones to shut down and waits for them to exit before it applies
+4. Run `just build-migrations` (regenerates `src/generated/sql.ts` and `MIGRATION_NUMBER`), and point `formal/*/covers` entries of a function it redefines at the new file
+5. Run tests: `schema-manager.test.ts` upgrades a database installed up to every earlier migration, with an execution in it
+
+`0000000001_setup.sql` is the schema as first released (the version operations-platform's database runs); `0000000002_claim_fencing_and_notify_locks.sql` carries what was edited into it in place afterwards.
 
 Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_executions`, `_private_tasks`, `_private_steps`, `_private_queues`, `_private_orchestrators`, ...). `_private_executions` is list-partitioned by queue.
 
@@ -402,7 +408,7 @@ Guidelines for SQL:
 
 ### Adding New SQL Function
 
-1. Add function to `migrations/0000000001_setup.sql`
+1. Add the function in a new migration (see [Modifying Migrations](#modifying-migrations)); never in an existing one
 2. Run `just build-migrations` to regenerate types
 3. Add a wrapper in `database-client.ts`
 4. Add tests

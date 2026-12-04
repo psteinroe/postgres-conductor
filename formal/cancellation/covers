@@ -1,8 +1,8 @@
 # what Cancellation.tla stands for (see formal/drift.mjs and README.md)
-migrations/0000000001_setup.sql cancel_execution
+migrations/0000000002_claim_fencing_and_notify_locks.sql cancel_execution
 migrations/0000000001_setup.sql _private_lock_executions
-migrations/0000000001_setup.sql _private_notified_executions
-migrations/0000000001_setup.sql _private_lock_notifying
+migrations/0000000002_claim_fencing_and_notify_locks.sql _private_notified_executions
+migrations/0000000002_claim_fencing_and_notify_locks.sql _private_lock_notifying
 migrations/0000000001_setup.sql _private_cancel_linked_children
 migrations/0000000001_setup.sql _private_complete_children
 migrations/0000000001_setup.sql _private_fail_waiting_parents
