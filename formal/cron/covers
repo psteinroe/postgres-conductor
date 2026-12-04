@@ -6,17 +6,17 @@ packages/pgconductor-js/src/query-builder.ts buildScheduleNextCronExecution
 packages/pgconductor-js/src/database-client.ts scheduleNextCronExecution
 packages/pgconductor-js/src/lib/cron.ts
 # Start, RetrySlot, Lock, DeleteSnap/DeleteApply, ReplaceInsert (replacement)
-migrations/0000000001_setup.sql _private_schedule
+migrations/0000000002_claim_fencing_and_notify_locks.sql _private_schedule
 packages/pgconductor-js/src/task-context.ts schedule
 packages/pgconductor-js/src/query-builder.ts buildScheduleCronExecution
 packages/pgconductor-js/src/database-client.ts scheduleCronExecution
 # Start, Lock, DeleteSnap/DeleteApply, CancelSnap/CancelApply (removal)
-migrations/0000000001_setup.sql _private_unschedule
+migrations/0000000002_claim_fencing_and_notify_locks.sql _private_unschedule
 packages/pgconductor-js/src/task-context.ts unschedule
 packages/pgconductor-js/src/query-builder.ts buildUnscheduleCronExecution
-migrations/0000000001_setup.sql cancel_execution
+migrations/0000000002_claim_fencing_and_notify_locks.sql cancel_execution
 # Start, RetrySlot, Lock, ... (registration replacing or removing static crons)
-migrations/0000000001_setup.sql _private_register_worker
+migrations/0000000002_claim_fencing_and_notify_locks.sql _private_register_worker
 packages/pgconductor-js/src/worker.ts register
 packages/pgconductor-js/src/query-builder.ts buildRegisterWorker
 packages/pgconductor-js/src/database-client.ts registerWorker

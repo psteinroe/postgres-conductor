@@ -9,6 +9,9 @@ import { waitFor } from "../../src/lib/wait-for";
 import { waitForCondition } from "../test-utils";
 
 describe("SchemaManager", () => {
+	const latest = new MigrationStore().getLatestMigrationNumber();
+	/** A migration after the latest, which tests fake. */
+	const next = latest + 1;
 	let pool: TestDatabasePool;
 	const databases: TestDatabase[] = [];
 
@@ -67,7 +70,7 @@ describe("SchemaManager", () => {
 		await client.registerOrchestrator({
 			orchestratorId: olderId,
 			version: "old",
-			migrationNumber: 1,
+			migrationNumber: latest,
 		});
 
 		const getMigration = MigrationStore.prototype.getMigration;
@@ -75,7 +78,7 @@ describe("SchemaManager", () => {
 			this: MigrationStore,
 			version: number,
 		) {
-			if (version === 2) {
+			if (version === next) {
 				return { version, name: "breaking", sql: "select 1", breaking: true };
 			}
 			return getMigration.call(this, version);
@@ -98,7 +101,7 @@ describe("SchemaManager", () => {
 			const { shutdown_reason } = await client.registerOrchestrator({
 				orchestratorId: restartedId,
 				version: "old",
-				migrationNumber: 1,
+				migrationNumber: latest,
 			});
 			expect(shutdown_reason).toBeNull();
 			await waitForCondition(
@@ -116,7 +119,7 @@ describe("SchemaManager", () => {
 
 			const result = await migrating;
 			expect(result.migrated).toBe(true);
-			expect(await client.getInstalledMigrationNumber()).toBe(2);
+			expect(await client.getInstalledMigrationNumber()).toBe(next);
 		} finally {
 			spy.mockRestore();
 		}
@@ -131,7 +134,7 @@ describe("SchemaManager", () => {
 		await client.registerOrchestrator({
 			orchestratorId: crypto.randomUUID(),
 			version: "old",
-			migrationNumber: 1,
+			migrationNumber: latest,
 		});
 
 		const getMigration = MigrationStore.prototype.getMigration;
@@ -139,7 +142,7 @@ describe("SchemaManager", () => {
 			this: MigrationStore,
 			version: number,
 		) {
-			if (version === 2) {
+			if (version === next) {
 				return { version, name: "breaking", sql: "select 1", breaking: true };
 			}
 			return getMigration.call(this, version);
@@ -160,9 +163,36 @@ describe("SchemaManager", () => {
 				waitFor(1000).then(() => "waiting"),
 			]);
 			expect(state).toBe("aborted");
-			expect(await client.getInstalledMigrationNumber()).toBe(1);
+			expect(await client.getInstalledMigrationNumber()).toBe(latest);
 		} finally {
 			spy.mockRestore();
 		}
 	}, 30000);
+
+	test("a database installed up to any earlier migration upgrades to the latest, with its executions", async () => {
+		const store = new MigrationStore();
+		for (let installed = 1; installed < latest; installed++) {
+			const db = await pool.child();
+			databases.push(db);
+			const client = new DatabaseClient({ sql: db.sql, logger: new DefaultLogger() });
+			// As a release that knew migrations up to `installed` left the database
+			for (let version = 0; version <= installed; version++) {
+				const migration = store.getMigration(version);
+				if (migration) await client.applyMigration(migration);
+			}
+			expect(await client.getInstalledMigrationNumber()).toBe(installed);
+			const [{ id }] = await db.sql<[{ id: string }]>`
+				select id from pgconductor.invoke('upgraded', p_payload => '{"kept": true}'::jsonb)
+			`;
+
+			const result = await new SchemaManager(client).ensureLatest(new AbortController().signal);
+
+			expect(result.migrated).toBe(true);
+			expect(await client.getInstalledMigrationNumber()).toBe(latest);
+			const [kept] = await db.sql<{ payload: unknown }[]>`
+				select payload from pgconductor._private_executions where id = ${id}
+			`;
+			expect(kept?.payload).toEqual({ kept: true });
+		}
+	}, 60000);
 });
