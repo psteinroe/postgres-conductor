@@ -87,13 +87,23 @@ export class EventSchemas<
 	}
 }
 
+/**
+ * A conductor's task definitions: the array itself, e.g. `tasks: [sendEmail]`, or `TaskSchemas`,
+ * which also adds type-only definitions (`fromUnion`).
+ */
+export type TaskCatalog =
+	| readonly TaskDefinition<string, any, any, string>[]
+	| TaskSchemas<any, any>;
+
 // Type helpers to extract inner types from schema adapters
 export type InferTasksFromSchema<T> =
 	T extends TaskSchemas<infer TSchema, infer TUnion>
 		? [TUnion] extends [never]
 			? TSchema
 			: readonly [...TSchema, TUnion]
-		: readonly [];
+		: T extends readonly TaskDefinition<string, any, any, string>[]
+			? T
+			: readonly [];
 
 export type EventCatalog = readonly EventDefinition<string, any, any>[] | EventSchemas<any>;
 

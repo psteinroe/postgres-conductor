@@ -26,13 +26,12 @@ The Conductor manages task definitions and the database connection:
 
 ```typescript
 import { Conductor } from "pgconductor-js";
-import { TaskSchemas } from "pgconductor-js";
 
 const sql = postgres();
 
 const conductor = Conductor.create({
   connectionString: "postgres://localhost:5432/mydb",
-  tasks: TaskSchemas.fromSchema([greetTask])
+  tasks: [greetTask]
 });
 ```
 
@@ -103,13 +102,13 @@ export const greetTask = defineTask({
 **worker.ts** - Runs continuously to process tasks:
 
 ```typescript
-import { Conductor, Orchestrator, TaskSchemas } from "pgconductor-js";
+import { Conductor, Orchestrator } from "pgconductor-js";
 
 import { greetTask } from './tasks';
 
 const conductor = Conductor.create({
   connectionString: "postgres://localhost:5432/mydb",
-  tasks: TaskSchemas.fromSchema([greetTask])
+  tasks: [greetTask]
 });
 
 const greet = conductor.createTask(
@@ -133,13 +132,13 @@ await conductor.close();
 **invoke.ts** - Triggers tasks:
 
 ```typescript
-import { Conductor, TaskSchemas } from "pgconductor-js";
+import { Conductor } from "pgconductor-js";
 
 import { greetTask } from './tasks';
 
 const conductor = Conductor.create({
   connectionString: "postgres://localhost:5432/mydb",
-  tasks: TaskSchemas.fromSchema([greetTask])
+  tasks: [greetTask]
 });
 
 await conductor.invoke({ name: "greet" }, { name: "World" });
