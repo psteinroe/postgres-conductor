@@ -1,178 +1,79 @@
 name: Release
 
+# Creates a draft GitHub release of pgconductor-js for the commit it runs on, with notes from the
+# conventional commits since the last release (git-cliff, cliff.toml). Publishing the draft tags the
+# commit and publishes the package to npm (publish.yml).
+
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (for example, 0.2.0 or 0.3.0-rc.1). Leave blank to calculate it from commits.
+        required: false
+        type: string
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
-  extract_version:
-    name: Extract Version
+  version:
+    name: Version
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.set_version.outputs.version }}
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - name: Set up git-cliff
         uses: kenji-miyake/setup-git-cliff@v1
 
-      - name: Set version name
-        id: set_version
-        run: echo "version=$(git cliff --bumped-version --include-path \"packages/**/*\")" >> "$GITHUB_OUTPUT"
-
-  migrations:
-    name: Check Migrations
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: lts/*
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build migrations
-        run: bash ./scripts/build-migrations.sh
-
-      - name: Format
-        run: pnpm exec oxfmt
-
-      - name: Check for changes
+      - name: Set version
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          git diff --exit-code || \
-          (echo "Error: Generated migration files are out of date. Run 'just build-migrations && just format' and commit the changes." && exit 1)
+          version="${REQUESTED_VERSION:-$(git cliff --bumped-version)}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release version: $version"
+            exit 1
+          fi
+          if git rev-parse --verify --quiet "refs/tags/$version" >/dev/null; then
+            echo "::error::$version is tagged already"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  lint:
-    name: Lint
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout PR branch
-        uses: actions/checkout@v4
+      # A release never edits a migration an earlier release shipped. 0.1.0 predates the rule, so the
+      # check starts with the first release that has scripts/check-migrations.sh
+      - name: Migrations are append-only since the previous release
+        run: |
+          previous=$(git describe --tags --abbrev=0 --match '[0-9]*.[0-9]*.[0-9]*' HEAD)
+          if git cat-file -e "$previous:scripts/check-migrations.sh" 2>/dev/null; then
+            bash ./scripts/check-migrations.sh --release "$previous"
+          else
+            echo "::notice::$previous predates append-only migrations; not checking against it"
+          fi
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: lts/*
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Lint
-        run: pnpm exec oxlint --type-aware --deny-warnings
-
-  typecheck:
-    name: Typecheck
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout PR branch
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: lts/*
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Typecheck
-        working-directory: packages/pgconductor-js
-        run: pnpm run typecheck
-
-  unit_test:
-    name: Unit Test
-    runs-on: ubuntu-22.04
-
-    steps:
-      - name: Checkout PR branch
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: lts/*
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Unit Tests
-        working-directory: packages/pgconductor-js
-        run: pnpm run test:unit
-
-  integration_test:
-    name: Integration Test (Postgres ${{ matrix.pg }})
-    runs-on: ubuntu-22.04
-    strategy:
-      fail-fast: false
-      matrix:
-        pg: [15, 16, 17]
-
-    services:
-      postgres:
-        image: postgres:${{ matrix.pg }}
-        env:
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_USER: postgres
-          POSTGRES_DB: postgres
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - 5432:5432
-
-    steps:
-      - name: Checkout PR branch
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: lts/*
-          cache: pnpm
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Integration Tests
-        working-directory: packages/pgconductor-js
-        run: pnpm run test:integration
-        env:
-          DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+  checks:
+    name: Checks
+    needs: version
+    uses: ./.github/workflows/pull_request.yml
 
   create_release:
     name: Create GitHub Release Draft
     runs-on: ubuntu-latest
-    needs: [extract_version, migrations, lint, typecheck, unit_test, integration_test]
+    needs: [version, checks]
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -184,23 +85,18 @@ jobs:
         id: changelog
         with:
           config: cliff.toml
-          args: --bump --unreleased --include-path "packages/**/*"
+          args: --unreleased --tag ${{ needs.version.outputs.version }} --strip header
         env:
           GITHUB_REPO: ${{ github.repository }}
-
-      - name: Ensure tag matches
-        if: steps.changelog.outputs.version != needs.extract_version.outputs.version
-        run: |
-          echo "Tag does not match: ${{ steps.changelog.outputs.version }} vs ${{ needs.extract_version.outputs.version }}"
-          exit 1
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         id: create-release
         with:
-          body: |
-            ${{ steps.changelog.outputs.content }}
-          tag_name: ${{ steps.changelog.outputs.version }}
+          body: ${{ steps.changelog.outputs.content }}
+          tag_name: ${{ needs.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ contains(needs.version.outputs.version, '-') }}
           draft: true
 
       - name: Output Link to Workflow Summary
@@ -211,8 +107,6 @@ jobs:
             echo "## Next Steps"
             echo "1. Review the release draft: [Link](${{ steps.create-release.outputs.url }})"
             echo "2. Edit the release notes if needed"
-            echo "3. Click **Publish Release**"
+            echo "3. Click **Publish Release** to tag $GITHUB_SHA as $VERSION and publish pgconductor-js@$VERSION to npm"
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
-
-

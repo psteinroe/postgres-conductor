@@ -38,6 +38,8 @@ pnpm install pgconductor-js @opentelemetry/api
 
 The package is ESM-only and runs on Node.js 22+. It ships its own TypeScript types. CommonJS projects can load it with `await import("pgconductor-js")`.
 
+Releases follow semantic versioning; before 1.0.0, a minor release may contain breaking changes, so depend on a minor version (`~0.2.0`) and read the [release notes](https://github.com/psteinroe/postgres-conductor/releases) before upgrading. Each package version carries the schema migrations it needs and applies them on startup.
+
 ## Quick Start
 
 Here's a minimal example to get you started:

@@ -4,9 +4,19 @@
 # or deletes a migration the base has, unless a commit since the base carries the trailer
 # `Migrations-Rewritten: <why>` (for a deliberate rewrite, e.g. restoring a released file).
 #
-#   bash scripts/check-migrations.sh [base]    # base defaults to origin/main
+# With --release the base is the previous release tag and no trailer excuses a change: a release
+# never ships an edited migration of an earlier release. Migrations added since that release may
+# still change before they are released.
+#
+#   bash scripts/check-migrations.sh [base]                # base defaults to origin/main
+#   bash scripts/check-migrations.sh --release <tag>
 set -euo pipefail
 
+release=false
+if [ "${1:-}" = "--release" ]; then
+	release=true
+	shift
+fi
 base="${1:-origin/main}"
 cd "$(git rev-parse --show-toplevel)"
 
@@ -16,7 +26,7 @@ if [ -z "$changed" ]; then
 	exit 0
 fi
 
-if git log --format=%B "$base..HEAD" | grep -q '^Migrations-Rewritten: '; then
+if [ "$release" = false ] && git log --format=%B "$base..HEAD" | grep -q '^Migrations-Rewritten: '; then
 	echo "Existing migrations changed, and a commit says why (Migrations-Rewritten):"
 	echo "$changed"
 	exit 0
