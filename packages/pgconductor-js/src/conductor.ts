@@ -637,6 +637,26 @@ export class Conductor<
 	}
 
 	/**
+	 * Pause an execution: it is not claimed until `resume()`. A running execution stops at its
+	 * worker's next poll: `ctx.signal` aborts and it hangs up at its next step, sleep or wait once
+	 * running steps saved, like on shutdown. Signals, events and settled children it waits for are
+	 * kept and take effect when it resumes; a paused execution can still be cancelled.
+	 * @returns false if the execution is completed, failed or unknown
+	 */
+	async pause(executionId: string): Promise<boolean> {
+		return this.db.pauseExecution(executionId);
+	}
+
+	/**
+	 * Resume a paused execution. It runs when it is due, which a signal or event it received while
+	 * paused may have made it already.
+	 * @returns false if the execution is not paused
+	 */
+	async resume(executionId: string): Promise<boolean> {
+		return this.db.resumeExecution(executionId);
+	}
+
+	/**
 	 * Signal an execution by id, an execution of a task by `{ task, id }`, or the open execution
 	 * of `{ task, key }` that holds the key (see `signalWithStart()`). A running execution receives
 	 * it right away in `ctx.onSignal`, any other when its handler next runs. Idempotent by signal

@@ -148,6 +148,11 @@ export type ExecutionInfo<
 	createdAt: Date;
 	completedAt: Date | null;
 	failedAt: Date | null;
+	/**
+	 * When it was paused (`conductor.pause()`), or null. A paused execution is not claimed until it
+	 * is resumed; a running one is paused at its worker's next poll and stays `running` until then.
+	 */
+	pausedAt: Date | null;
 };
 
 /** An open execution an event would reach, as `conductor.listListeners()` returns it. */
@@ -355,6 +360,8 @@ export type ClaimResult = {
 	signals: (StoredSignal & { execution_id: string })[];
 	/** Running executions that were cancelled */
 	cancelled: string[];
+	/** Running executions that were paused, to release */
+	paused: string[];
 };
 
 export type EventWaitResult =
@@ -659,6 +666,30 @@ export class DatabaseClient {
 			{ label: "cancelExecution", ...options },
 		);
 		return result[0]?.cancel_execution || false;
+	}
+
+	/** Returns false when the execution is completed, failed or unknown */
+	async pauseExecution(executionId: string, options?: QueryMethodOptions): Promise<boolean> {
+		const [row] = await this.query(
+			(sql) =>
+				sql<{ paused: boolean }[]>`
+				select pgconductor.pause_execution(${executionId}::uuid) as paused
+			`,
+			{ label: "pauseExecution", ...options },
+		);
+		return row?.paused || false;
+	}
+
+	/** Returns false when the execution is not paused */
+	async resumeExecution(executionId: string, options?: QueryMethodOptions): Promise<boolean> {
+		const [row] = await this.query(
+			(sql) =>
+				sql<{ resumed: boolean }[]>`
+				select pgconductor.resume_execution(${executionId}::uuid) as resumed
+			`,
+			{ label: "resumeExecution", ...options },
+		);
+		return row?.resumed || false;
 	}
 
 	async getDatabaseTime(options?: QueryMethodOptions): Promise<Date> {

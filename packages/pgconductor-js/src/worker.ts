@@ -436,7 +436,7 @@ export class Worker<
 				after_seq: inbox ? inbox.afterSeq : null,
 			}));
 			if (batchSize === 0 && running.length === 0) return [];
-			const { executions, signals, cancelled } = await this.db.getExecutions({
+			const { executions, signals, cancelled, paused } = await this.db.getExecutions({
 				orchestratorId,
 				queueName: this.queueName,
 				batchSize,
@@ -445,6 +445,10 @@ export class Worker<
 				held: { ids: [...this.held.keys()], generation: ++this.claimGeneration },
 			});
 			for (const id of cancelled) this._running.get(id)?.controller.abort({ reason: "cancelled" });
+			// A paused execution stops where it is and waits, unclaimed, until it is resumed
+			for (const id of paused) {
+				this._running.get(id)?.controller.abort({ reason: "released", reschedule_in_ms: 0 });
+			}
 			for (const stored of signals) this._running.get(stored.execution_id)?.inbox?.push(stored);
 			for (const exec of executions) this.held.set(exec.id, exec.claim_token);
 			return executions;

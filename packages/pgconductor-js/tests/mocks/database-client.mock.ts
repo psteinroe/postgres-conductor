@@ -25,7 +25,7 @@ export class MockDatabaseClient implements IDatabaseClient {
 	getEvent = vi.fn(async () => null);
 	listEvents = vi.fn(async () => []);
 	countEvents = vi.fn(async () => 0);
-	getExecutions = vi.fn(async () => ({ executions: [], signals: [], cancelled: [] }));
+	getExecutions = vi.fn(async () => ({ executions: [], signals: [], cancelled: [], paused: [] }));
 	returnExecutions = vi.fn(async (_results) => {});
 	removeExecutions = vi.fn(async () => false);
 	failUnregisteredExecutions = vi.fn(async () => false);
@@ -49,6 +49,8 @@ export class MockDatabaseClient implements IDatabaseClient {
 	registerEventWait = vi.fn(async () => null);
 	registerEventRace = vi.fn(async () => null);
 	cancelExecution = vi.fn(async () => true);
+	pauseExecution = vi.fn(async () => true);
+	resumeExecution = vi.fn(async () => true);
 	ackSignals = vi.fn(async () => {});
 	signalExecution = vi.fn(async () => true);
 	signalWithStart = vi.fn(async () => ({ id: "mock-execution-id", started: true }));

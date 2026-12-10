@@ -66,7 +66,7 @@ type Harness = {
 	cleanup: () => Promise<void>;
 };
 
-const EMPTY_CLAIM: ClaimResult = { executions: [], signals: [], cancelled: [] };
+const EMPTY_CLAIM: ClaimResult = { executions: [], signals: [], cancelled: [], paused: [] };
 const connectionError = () => new Error("Connection terminated unexpectedly");
 
 function isObject(value: JsonValue | undefined): value is { [key: string]: JsonValue } {

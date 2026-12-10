@@ -232,6 +232,17 @@ Returns `true` if cancelled, `false` if already completed.
 
 Executions it waits on with `ctx.invokeAndWait()` and executions it started with `ctx.invoke(..., { cancelWithParent: true })` are cancelled with it. See [Cancellation](../task-execution/cancellation.md#cancellation-states).
 
+## conductor.pause()
+
+Pause an execution until `conductor.resume()`; a running one stops at its worker's next poll:
+
+```typescript
+const paused = await conductor.pause(executionId);   // false if it ended or does not exist
+const resumed = await conductor.resume(executionId); // false if it is not paused
+```
+
+See [Pausing](../task-execution/pausing.md).
+
 ## conductor.signal()
 
 Send a signal to an execution by ID, or to the non-terminal execution of a task that holds a key (the key [`signalWithStart()`](#conductorsignalwithstart) addresses it by). Returns `false` if the execution is completed, failed, cancelled or unknown, or no non-terminal execution holds the key. Sending a signal id again stores it once. See [Signals](../task-execution/signals.md#sending-signals).
@@ -319,6 +330,7 @@ Returns `null` if nothing matches or the execution was removed by its [retention
   createdAt: Date;
   completedAt: Date | null;
   failedAt: Date | null;
+  pausedAt: Date | null;      // when it was paused, see Pausing
 }
 ```
 

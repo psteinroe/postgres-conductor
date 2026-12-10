@@ -16,6 +16,7 @@ select * from pgconductor.queue_stats;
 | `running` | Executions claimed by a worker |
 | `suspended` | Executions scheduled for later: sleeping, waiting on a child, event, result or signal, backing off before a retry, or delayed |
 | `idle` | [Actors](../task-execution/actors.md) between activations, waiting for a signal or their alarm |
+| `paused` | Executions that have not ended and are [paused](../task-execution/pausing.md) |
 | `failed_last_hour` | Executions that failed permanently in the last hour, not counting cancellations or executions already removed by their [retention policy](../crafting-tasks/retention.md) |
 
 A growing `ready` count or `oldest_ready_age` means workers do not keep up with the queue: add workers or raise their concurrency (see [Horizontal Scaling](horizontal.md)). Ready executions of a task outside its [time window](../task-execution/time-windows.md) or at its [concurrency](../task-execution/concurrency.md) limit also wait here.

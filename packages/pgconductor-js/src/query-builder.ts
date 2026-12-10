@@ -615,6 +615,7 @@ export class QueryBuilder {
 					-- Matches the partial index, which leaves out idle actors and waits without a timeout
 					and e.run_at < 'infinity'::timestamptz
 					and e.is_available = true
+					and e.paused_at is null
 					and e.task_key = any(${this.sql.array(taskKeys, 1009)}::text[])
 				order by e.priority asc, e.run_at asc, e.created_at asc, e.id asc
 				limit ${batchSize}::integer
@@ -673,6 +674,7 @@ export class QueryBuilder {
 						and e.run_at <= (select now_ts from claim_clock)
 						and e.run_at < 'infinity'::timestamptz
 						and e.is_available = true
+						and e.paused_at is null
 						and (t.group_concurrency_limit is null
 							or e."group" is null
 							or coalesce(ag.active_count, 0) < t.group_concurrency_limit)
@@ -722,6 +724,7 @@ export class QueryBuilder {
 					claim_generation = ${held ? held.generation : null}::bigint
 				from claimable c
 				where e.id = c.id and e.queue = ${queueName}::text and e.is_available = true
+					and e.paused_at is null
 				returning e.id, e.task_key, e.queue, e.payload, e.waiting_on_execution_id,
 					e.waiting_step_key, e.cancelled, e.last_error, e.dedupe_key, e.cron_expression,
 					e.locked_by, e.claim_token, e."group", e.priority, e.run_at, e.created_at,
@@ -781,7 +784,7 @@ export class QueryBuilder {
 			),`
 					: this.sql``
 			} running as materialized (
-				select e.id, e.cancelled, r.after_seq
+				select e.id, e.cancelled, e.paused_at is not null as paused, r.after_seq
 				from jsonb_to_recordset(${this.sql.json(running)}::jsonb)
 					as r(execution_id uuid, claim_token uuid, after_seq bigint)
 				join pgconductor._private_executions e
@@ -833,7 +836,10 @@ export class QueryBuilder {
 				), '[]'::jsonb) as signals,
 				coalesce((
 					select jsonb_agg(r.id) from running r where r.cancelled
-				), '[]'::jsonb) as cancelled
+				), '[]'::jsonb) as cancelled,
+				coalesce((
+					select jsonb_agg(r.id) from running r where r.paused and not r.cancelled
+				), '[]'::jsonb) as paused
 		`;
 	}
 
@@ -1600,7 +1606,7 @@ export class QueryBuilder {
 				${this.waitingStepKey()},
 				key, payload, state, metadata, ${this.listensOf(this.sql`execution.id`)} as listens, result,
 				last_error as error, attempts, created_at as "createdAt",
-				completed_at as "completedAt", failed_at as "failedAt"
+				completed_at as "completedAt", failed_at as "failedAt", paused_at as "pausedAt"
 			from pgconductor._private_executions execution
 			where ${this.executionLookup(args)}
 		`;
@@ -1657,7 +1663,8 @@ export class QueryBuilder {
 					end as status,
 					${this.waitingStepKey()},
 					key, payload, state, metadata, result, last_error as error, attempts,
-					created_at as "createdAt", completed_at as "completedAt", failed_at as "failedAt"
+					created_at as "createdAt", completed_at as "completedAt", failed_at as "failedAt",
+					paused_at as "pausedAt"
 				from pgconductor._private_executions
 				where task_key = ${task.key}::text and queue = ${task.queue}::text
 					${open ? this.sql`and completed_at is null and failed_at is null` : this.sql``}
@@ -2394,6 +2401,7 @@ export class QueryBuilder {
 				e.result, e.last_error as error, e.attempts,
 				case when e.locked_by is null then e.waiting_step_key end as "waitingStepKey",
 				e.created_at as "createdAt", e.completed_at as "completedAt", e.failed_at as "failedAt",
+				e.paused_at as "pausedAt",
 				array_agg(
 					substr(subscription.step_key, length('pgconductor.listen:') + 1)
 					order by subscription.created_at, subscription.id
