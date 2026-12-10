@@ -30,7 +30,7 @@ import { coerceError } from "./lib/coerce-error.js";
 import { TypedAbortController } from "./lib/typed-abort-controller.js";
 import { Telemetry } from "./telemetry.js";
 import { noop } from "./lib/noop.js";
-import type { Middleware, MiddlewareResult } from "./middleware.js";
+import type { Middleware, MiddlewareOutcome, MiddlewareResult } from "./middleware.js";
 import { SignalInbox } from "./signal-inbox.js";
 import { isPermanentError } from "./permanent-error.js";
 import { parseSchema } from "./lib/validate-schema.js";
@@ -693,10 +693,11 @@ export class Worker<
 			queue: exec.queue,
 			metadata: exec.metadata || undefined,
 		};
-		// next() also settles when the handler suspends, so middleware finally blocks run.
-		// The outer race below sees the abort first, so middleware cannot turn it into a result.
+		// next() also settles when the handler suspends, with `completed: false`, so middleware
+		// finally blocks run. The outer race below sees the abort first, so middleware cannot turn
+		// it into a result.
 		const run = (isMaintenance ? [] : this.middleware).reduceRight<
-			() => ReturnType<AnyTask["execute"]>
+			() => Promise<MiddlewareOutcome>
 		>(
 			(next, middleware) => () =>
 				middleware({ execution, ctx: context }, <TNext extends object>(added: TNext) => {
@@ -704,7 +705,13 @@ export class Worker<
 					Object.assign(context, added);
 					return next() as Promise<MiddlewareResult<TNext>>;
 				}),
-			() => Promise.race([task.execute(taskEvent, context), aborted]),
+			() =>
+				Promise.race([
+					task
+						.execute(taskEvent, context)
+						.then((output): MiddlewareOutcome => ({ completed: true, output })),
+					aborted.then((): MiddlewareOutcome => ({ completed: false })),
+				]),
 		);
 
 		try {
@@ -721,8 +728,9 @@ export class Worker<
 				traceContexts: [exec.trace_context],
 				run: () =>
 					Promise.race([
-						run().then(async (output) => ({
-							output,
+						run().then(async (outcome) => ({
+							// A middleware that swallowed an error may return nothing
+							output: outcome?.completed ? outcome.output : undefined,
 							// Deliver the signals already read, still racing the abort. Ones stored later
 							// re-queue the execution. An activation of an actor ended with what it holds, so
 							// its next one gets them.

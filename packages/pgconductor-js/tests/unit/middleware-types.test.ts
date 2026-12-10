@@ -84,6 +84,25 @@ describe("middleware types", () => {
 		});
 	});
 
+	test("next resolves with the outcome, and output only when completed", () => {
+		Conductor.create({
+			sql: {} as any,
+			context: {},
+			middleware: [
+				async ({ ctx }, next) => {
+					const result = await next(ctx);
+					if (result.completed) {
+						expectTypeOf(result.output).toEqualTypeOf<unknown>();
+					} else {
+						// @ts-expect-error output exists only when the handler completed
+						void result.output;
+					}
+					return result;
+				},
+			],
+		});
+	});
+
 	test("requires middleware to return the result of next", () => {
 		Conductor.create({
 			sql: {} as any,

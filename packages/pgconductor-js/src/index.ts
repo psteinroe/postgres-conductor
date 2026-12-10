@@ -41,7 +41,12 @@ export type {
 } from "./task-context.js";
 export type { StartedExecution, StepsInfo } from "./query-builder.js";
 export type { ReceivedSignal, SignalHandler, SignalInfo } from "./signal-inbox.js";
-export type { Middleware, MiddlewareExecution, MiddlewareResult } from "./middleware.js";
+export type {
+	Middleware,
+	MiddlewareExecution,
+	MiddlewareOutcome,
+	MiddlewareResult,
+} from "./middleware.js";
 export { defineTask, SETTLED_SIGNAL } from "./task-definition.js";
 export type {
 	TaskDefinition,

@@ -15,6 +15,11 @@ const approval = defineEvent({ name: "middleware.approval", payload: z.object({}
 const parentDefinition = defineTask({ name: "middleware.parent", payload: z.object({}) });
 const childDefinition = defineTask({ name: "middleware.child", payload: z.object({}) });
 const batchDefinition = defineTask({ name: "middleware.batch", payload: z.object({}) });
+const returningDefinition = defineTask({
+	name: "middleware.returning",
+	payload: z.object({}),
+	returns: z.object({ pages: z.number() }),
+});
 
 describe("Middleware", () => {
 	let pool: TestDatabasePool;
@@ -159,6 +164,50 @@ describe("Middleware", () => {
 		]);
 		expect(runs.map((run) => run.metadata)).toEqual(Array(5).fill({ tenant: "acme" }));
 		expect(runs[0]).toMatchObject({ id: parentId, queue: "default" });
+	}, 30000);
+
+	test("next reports whether the handler completed, with its output", async () => {
+		const db = await database();
+		const outcomes: unknown[] = [];
+		let finished = 0;
+
+		const conductor = Conductor.create({
+			sql: db.sql,
+			tasks: TaskSchemas.fromSchema([returningDefinition]),
+			context: {},
+			middleware: [
+				async ({ ctx }, next) => {
+					const result = await next(ctx);
+					outcomes.push({ ...result });
+					// A step after the handler returned is saved like any other
+					if (result.completed) await ctx.step("after", () => void finished++);
+					return result;
+				},
+			],
+		});
+		const parent = conductor.createTask(
+			{ name: "middleware.returning" },
+			{ invocable: true },
+			async (_event, ctx) => {
+				await ctx.sleep("nap", 1);
+				return { pages: 2 };
+			},
+		);
+		const orchestrator = Orchestrator.create({
+			conductor,
+			tasks: [parent],
+			defaultWorker: { pollIntervalMs: 10, flushIntervalMs: 10 },
+		});
+		orchestrators.push(orchestrator);
+		await orchestrator.start();
+
+		const id = await conductor.invoke({ name: "middleware.returning" }, {});
+		await completed(db, "middleware.returning");
+
+		expect(outcomes).toEqual([{ completed: false }, { completed: true, output: { pages: 2 } }]);
+		expect(finished).toBe(1);
+		const [execution] = await conductor.listExecutions({ task: { name: "middleware.returning" } });
+		expect(execution).toMatchObject({ id, result: { pages: 2 } });
 	}, 30000);
 
 	test("adds context and wraps every attempt", async () => {

@@ -3,8 +3,20 @@ import type { TaskContext } from "./task-context.js";
 
 declare const middlewareContext: unique symbol;
 
-/** Opaque result of `next`. Returning it lets the added context flow into handler types. */
-export type MiddlewareResult<TContext extends object> = {
+/**
+ * How the attempt `next` wrapped ended. `completed` is true when the handler returned, and
+ * `output` is what it returned (before the task's `returns` schema parses it). It is false
+ * when the attempt suspended (sleep, event wait, child invocation), was cancelled or timed out.
+ */
+export type MiddlewareOutcome =
+	| { readonly completed: true; readonly output: unknown }
+	| { readonly completed: false };
+
+/**
+ * Result of `next`: the attempt's outcome. Returning it lets the added context flow into
+ * handler types; the worker settles the attempt with the returned outcome.
+ */
+export type MiddlewareResult<TContext extends object> = MiddlewareOutcome & {
 	readonly [middlewareContext]: TContext;
 };
 
@@ -19,7 +31,8 @@ export type MiddlewareExecution<Metadata extends object = Payload> = {
 /**
  * Runs once per handler attempt, including every resume. The object passed to `next` is merged
  * into the task context. `next` settles when the attempt ends: it resolves when the handler
- * returns, suspends, is cancelled or times out, and rejects when the handler throws.
+ * returns, suspends, is cancelled or times out, with `completed` telling them apart, and
+ * rejects when the handler throws.
  */
 export type Middleware<
 	TContext extends object = TaskContext,
