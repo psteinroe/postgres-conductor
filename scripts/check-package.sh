@@ -84,6 +84,8 @@ const expected = {
 			"Orchestrator",
 			"PermanentError",
 			"SETTLED_SIGNAL",
+			"StepFailedError",
+			"StepTimeoutError",
 			"Task",
 			"TaskContext",
 			"TaskSchemas",
