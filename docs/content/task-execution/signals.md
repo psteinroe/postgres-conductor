@@ -59,7 +59,7 @@ const session = conductor.createTask(
 
 - The branch wins at once when the execution holds a signal with that name whose handler has not returned, including one stored before the wait. Otherwise the next signal with that name, from `conductor.signal()`, `ctx.sendSignal()` or `signalWithStart()`, wakes the execution
 - `winner.signal` holds the signal's `id`, `name` and `payload` (`null` when it was sent without one). The winner is memoized under the step key, so a replay returns the same signal and payload
-- The wait does not consume the signal. The next attempt delivers it to `ctx.onSignal()` handlers as usual
+- The wait does not consume the signal. The next attempt delivers it to `ctx.onSignal()` handlers as usual. A branch with `consume: true` takes it instead (see [Consuming Signals](../api/task-context.md#consuming-signals))
 - Signals for other names are kept and do not wake the execution
 - `winner.signal.payload` is typed by the task's declaration of the signal, and parsed with its schema (see [Typed Signals](#typed-signals)). Annotate a branch as `SignalBranch<T>` to type another; like the type of a `ctx.onSignal<T>()` handler, it is not checked. Otherwise the payload is a `JsonValue`
 

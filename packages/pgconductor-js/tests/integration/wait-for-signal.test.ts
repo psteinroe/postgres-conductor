@@ -708,4 +708,86 @@ describe("ctx.waitForAny signal branches (Postgres integration)", () => {
 		});
 		expect(handled).toEqual(expect.arrayContaining(["early", "late"]));
 	});
+
+	test("consuming branches take one signal each, whether stored before or during the wait", async () => {
+		const database = await db();
+		const winners: string[][] = [];
+		const { conductor } = await setup(database, {
+			session: async (_id, ctx) => {
+				const ids: string[] = [];
+				for (let n = 0; n < 4; n++) {
+					const winner = await ctx.waitForAny(`next:${n}`, {
+						input: { signal: "input", consume: true },
+					});
+					ids.push(winner.signal.id);
+				}
+				winners.push(ids);
+			},
+		});
+
+		const sessionId = await conductor.invoke({ name: "session" }, { id: "consume" });
+		await conductor.signal(sessionId, { name: "input", id: "a" });
+		await conductor.signal(sessionId, { name: "input", id: "b" });
+		await suspendedAt(database, sessionId, "next:2");
+		await conductor.signal(sessionId, { name: "input", id: "c" });
+		await suspendedAt(database, sessionId, "next:3");
+		await conductor.signal(sessionId, { name: "input", id: "d" });
+		await conductor.waitForResult(sessionId, { pollIntervalMs: 10 });
+
+		// Each replay after a suspension returned the memoized winners and took nothing new
+		expect(winners.at(-1)).toEqual(["a", "b", "c", "d"]);
+		const undelivered = await database.sql`
+			select id from pgconductor._private_execution_signals
+			where execution_id = ${sessionId}::uuid and delivered_at is null
+		`;
+		expect(undelivered).toHaveLength(0);
+	});
+
+	test("a branch without consume leaves the signal to the next wait", async () => {
+		const database = await db();
+		const winners: string[] = [];
+		const { conductor, start } = await setup(database, {
+			session: async (_id, ctx) => {
+				const ids: string[] = [];
+				for (let n = 0; n < 2; n++) {
+					const winner = await ctx.waitForAny(`next:${n}`, { input: { signal: "input" } });
+					ids.push(winner.signal.id);
+				}
+				winners.push(...ids);
+			},
+			orchestratorCount: 0,
+		});
+		const sessionId = await conductor.invoke({ name: "session" }, { id: "keep" });
+		await conductor.signal(sessionId, { name: "input", id: "a" });
+		await conductor.signal(sessionId, { name: "input", id: "b" });
+		await start();
+		await conductor.waitForResult(sessionId, { pollIntervalMs: 10 });
+
+		expect(winners).toEqual(["a", "a"]);
+	});
+
+	test("a signal a consuming branch took reaches no handler", async () => {
+		const database = await db();
+		const handled: string[] = [];
+		const { conductor, start } = await setup(database, {
+			session: async (_id, ctx) => {
+				const first = await ctx.waitForAny("first", {
+					input: { signal: "input", consume: true },
+				});
+				ctx.onSignal("input", (_payload: unknown, { id }: { id: string }) => {
+					handled.push(id);
+				});
+				await ctx.untilIdle(async () => {});
+				handled.push(`won:${first.signal.id}`);
+			},
+			orchestratorCount: 0,
+		});
+		const sessionId = await conductor.invoke({ name: "session" }, { id: "handlers" });
+		await conductor.signal(sessionId, { name: "input", id: "a" });
+		await conductor.signal(sessionId, { name: "input", id: "b" });
+		await start();
+		await conductor.waitForResult(sessionId, { pollIntervalMs: 10 });
+
+		expect(handled).toEqual(["b", "won:a"]);
+	});
 });

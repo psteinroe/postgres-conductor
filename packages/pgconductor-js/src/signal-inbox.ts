@@ -55,6 +55,8 @@ export class SignalInbox {
 	private readonly queue = new AsyncQueue<StoredSignal>(Infinity);
 	/** Ids received: a delayed signal is read on every poll until it is delivered */
 	private readonly ids = new Set<string>();
+	/** Ids a `ctx.waitForAny()` consumed: no handler receives them */
+	private readonly taken = new Set<string>();
 	private lastSeq = 0;
 	private delivering: SignalInfo | null = null;
 	private holds = 0;
@@ -108,6 +110,17 @@ export class SignalInbox {
 		this.lastSeq = Math.max(this.lastSeq, signal.seq);
 		this.received++;
 		void this.queue.push(signal);
+	}
+
+	/**
+	 * Take a signal away from the handlers, as a consuming `ctx.waitForAny()` branch that it won
+	 * does, and mark it delivered. One received already is skipped, a later read of it ignored.
+	 * A handler already running for it still runs to its end.
+	 */
+	take(id: string): Promise<void> {
+		this.ids.add(id);
+		this.taken.add(id);
+		return this.opts.ack(id);
 	}
 
 	/**
@@ -176,7 +189,7 @@ export class SignalInbox {
 			}
 			if (this.stopped) return;
 			const handler = this.handlers.get(signal.name);
-			if (!handler) {
+			if (!handler || this.taken.has(signal.id)) {
 				this.markHandled();
 				continue;
 			}
