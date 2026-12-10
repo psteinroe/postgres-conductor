@@ -181,6 +181,8 @@ export type LoadStepArgs = {
 	key: string;
 };
 
+export type LoadRetriedStepArgs = LoadStepArgs & { attemptsKey: string };
+
 export type CountStepsArgs = {
 	executionIds: string[];
 	key: string;
@@ -1721,6 +1723,57 @@ export class QueryBuilder {
 		return this.sql<[{ result: Payload | null }]>`
 			select result from pgconductor._private_steps
 			where execution_id = ${executionId}::uuid and queue = ${queue}::text and key = ${key}::text
+		`;
+	}
+
+	/** A step and the failed tries saved for it under `attemptsKey`, in one read */
+	buildLoadRetriedStep({
+		executionId,
+		queue,
+		key,
+		attemptsKey,
+	}: LoadRetriedStepArgs): PendingQuery<
+		[{ found: boolean; result: Payload | null; attempts: Payload | null }]
+	> {
+		return this.sql<[{ found: boolean; result: Payload | null; attempts: Payload | null }]>`
+			with steps as materialized (
+				select key, result from pgconductor._private_steps
+				where execution_id = ${executionId}::uuid and queue = ${queue}::text
+					and key in (${key}::text, ${attemptsKey}::text)
+			)
+			select
+				exists (select 1 from steps where key = ${key}::text) as found,
+				(select result from steps where key = ${key}::text) as result,
+				(select result from steps where key = ${attemptsKey}::text) as attempts
+		`;
+	}
+
+	/** Save or replace a step's result; fenced by the claim like saveStep */
+	buildPutStep({
+		executionId,
+		queue,
+		key,
+		result,
+		orchestratorId,
+		claimToken,
+	}: SaveStepArgs): PendingQuery<[{ claimed: boolean }]> {
+		return this.sql<[{ claimed: boolean }]>`
+			with claimed_execution as materialized (
+				select e.id, e.queue
+				from pgconductor._private_executions e
+				where e.id = ${executionId}::uuid
+					and e.queue = ${queue}::text
+					and e.locked_by = ${orchestratorId}::uuid
+					and e.claim_token = ${claimToken}::uuid
+				for update
+			), saved as (
+				insert into pgconductor._private_steps (execution_id, queue, key, result)
+				select e.id, e.queue, ${key}::text, ${this.sql.json(result)}::jsonb
+				from claimed_execution e
+				on conflict (execution_id, key) do update set result = excluded.result
+				returning 1
+			)
+			select exists (select 1 from claimed_execution) as claimed
 		`;
 	}
 

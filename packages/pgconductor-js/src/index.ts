@@ -24,7 +24,13 @@ export type {
 } from "./task.js";
 export { TaskSchemas, EventSchemas } from "./schemas.js";
 export type { TaskCatalog, EventCatalog } from "./schemas.js";
-export { TaskContext, BatchTaskContext, WaitForEventTimeoutError } from "./task-context.js";
+export {
+	TaskContext,
+	BatchTaskContext,
+	WaitForEventTimeoutError,
+	StepFailedError,
+	StepTimeoutError,
+} from "./task-context.js";
 export type {
 	BatchTaskEvent,
 	EventSubscription,
@@ -35,6 +41,9 @@ export type {
 	SignalMessage,
 	SignalOptions,
 	SignalTarget,
+	StepOptions,
+	StepRetries,
+	StepRun,
 	TaskExecution,
 	TaskSignalMessage,
 	WaitForAnyResult,

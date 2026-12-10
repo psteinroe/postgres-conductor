@@ -9,7 +9,16 @@ Run a callback and save its result under the step name:
 ```typescript
 const result = await ctx.step(
   stepName: string,
-  fn: () => Promise<T>
+  fn: (run: { attempt: number, signal: AbortSignal }) => Promise<T>
+): Promise<T>
+
+const result = await ctx.step(
+  stepName: string,
+  options: {
+    retries?: { limit: number, delay: DurationInput, backoff?: "constant" | "linear" | "exponential" },
+    timeout?: DurationInput,
+  },
+  fn: (run: { attempt: number, signal: AbortSignal }) => Promise<T>
 ): Promise<T>
 ```
 
@@ -38,6 +47,9 @@ const task = conductor.createTask(
 - Later calls (retries and resumes): Return the saved result without executing `fn`
 - `fn` runs again if the attempt ends before its result is saved, for example when it throws or the worker crashes after its side effect. Pass idempotency keys to external services (see [What Steps Guarantee](../crafting-tasks/retries-and-steps.md#what-steps-guarantee))
 - Step names must be unique within a task execution
+- With `retries`, a callback that throws is tried again in a later attempt after the backoff, without spending one of the task's `maxAttempts`. Once its tries are used up, its error is saved and thrown as a `StepFailedError`, on that attempt and on every replay. See [Retrying a Step](../crafting-tasks/retries-and-steps.md#retrying-a-step)
+- With `timeout`, a try that runs longer fails with a `StepTimeoutError`, and `run.signal` aborts
+- `run.attempt` counts the tries of the step from 1
 
 ## ctx.sleep()
 
