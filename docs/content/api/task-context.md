@@ -205,6 +205,7 @@ if (winner.key === "tool") {
 A `{ signal: name }` branch wins when this execution receives a signal with that name, so a
 long-running execution can wait for its next input instead of ending. The wait does not consume
 the signal: [`ctx.onSignal()`](../task-execution/signals.md) handlers still receive it.
+With `consume: true` it does (see [Consuming Signals](#consuming-signals)).
 
 ```typescript
 ctx.onSignal("input", (payload, { id }) => saveInput(id, payload));
@@ -238,6 +239,30 @@ if (winner.key === "decision") {
 }
 ```
 
+### Consuming Signals
+
+A branch with `consume: true` takes the signal it wins: the signal is marked delivered, so the
+next wait for that name gets the next signal, and handlers do not receive it. Use it to receive
+signals one at a time without a handler, such as approvals or messages in a loop:
+
+```typescript
+for (let n = 0; ; n++) {
+  const winner = await ctx.waitForAny(`message:${n}`, {
+    message: { signal: "message", consume: true },
+  }, { timeout: "1d" });
+  if (winner.key === "timeout") break;
+  await ctx.step(`handle:${winner.signal.id}`, () => handle(winner.signal.payload));
+}
+```
+
+- Signals are taken in the order they were stored, whether they arrived before the wait or
+  while it was suspended
+- Every replay takes the memoized winner again, so a retry neither loses it nor takes another
+- Do not also register a `ctx.onSignal()` handler for the name: a signal that wins while the
+  execution is suspended is handed to that handler when the next attempt starts, before the
+  replay reaches the wait
+- Two consuming waits for the same name running at once (`Promise.all`) may take the same signal
+
 **Behavior:**
 - Each value is a subscription from `ctx.subscribe()`, an `{ execution: id }` branch or a
   `{ signal: name }` branch, and `winner.key` is the name you gave it in the object. Execution
@@ -248,7 +273,8 @@ if (winner.key === "decision") {
   the next signal with that name wakes the execution. No signal handler starts from the call
   until the wait has registered, so only a signal handled before the call does not count.
 - A signal stays undelivered until a handler for its name returns, so register a handler for
-  every signal branch: without one, the signal wins every later wait at once.
+  every signal branch, or make the branch consume it: otherwise the signal wins every later wait
+  at once.
 - Add `task` to an execution branch to type `winner.outcome.result` by that task's return type.
   An execution of another task is then not found.
 - Exactly one branch wins. One that already holds an event or outcome wins without suspending,

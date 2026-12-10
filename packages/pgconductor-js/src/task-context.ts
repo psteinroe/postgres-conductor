@@ -134,14 +134,20 @@ export type ExecutionBranch = { execution: string; task?: TaskIdentifier<string,
 declare const signalPayload: unique symbol;
 
 /**
- * A `ctx.waitForAny()` branch that waits for a signal with this name. It does not consume the
- * signal: `ctx.onSignal()` handlers still receive it. The winner carries the signal's payload,
+ * A `ctx.waitForAny()` branch that waits for a signal with this name. Unless it has `consume`,
+ * it does not consume the signal: `ctx.onSignal()` handlers still receive it, and it stays
+ * undelivered for later waits until one does. The winner carries the signal's payload,
  * typed by the task's declaration of the signal when it declares one. Annotate the branch as
  * `SignalBranch<T>` to type another; that is not checked, like the type of a `ctx.onSignal<T>()`
  * handler.
  */
 export type SignalBranch<TPayload = JsonValue> = {
 	signal: string;
+	/**
+	 * Take the signal that wins the branch: it is marked delivered, so no later wait wins with it
+	 * and no `ctx.onSignal()` handler receives it afterwards
+	 */
+	consume?: boolean;
 	/** Type only: the payload type of the signal that wins this branch */
 	readonly [signalPayload]?: TPayload;
 };
@@ -840,43 +846,54 @@ export class TaskContext<
 	): Promise<WaitForAnyResult<TBranches, Tasks, Signals>> {
 		// From the call on, no signal handler starts, and the one running is passed along: a signal
 		// handled before the wait registers would neither win nor wake it
+		let taking: Promise<void> | undefined;
 		const result = await this.#opts.signals.hold(async (delivering) => {
-			const cached = await this.#opts.db.loadStep(
-				{
-					executionId: this.#opts.execution.id,
-					queue: this.#opts.execution.queue,
-					key: stepKey,
-				},
-				{ signal: this.signal },
-			);
-			if (cached !== undefined) return cached;
-			return this.#opts.db.registerEventRace(
-				{
-					executionId: this.#opts.execution.id,
-					queue: this.#opts.execution.queue,
-					taskKey: this.#opts.execution.task_key,
-					stepKey,
-					branches: Object.entries(branches).map(([key, branch]) =>
-						"execution" in branch
-							? {
-									key,
-									stepKey: `${stepKey}:${key}`,
-									executionId: branch.execution,
-									taskKey: branch.task?.name,
-									queue: branch.task?.queue || "default",
-								}
-							: "signal" in branch
-								? { key, stepKey: `${stepKey}:${key}`, signal: branch.signal }
-								: { key, stepKey: branch.key },
-					),
-					timeoutMs: options.timeout === undefined ? null : parseDuration(options.timeout),
-					orchestratorId: this.#opts.execution.locked_by,
-					claimToken: this.#opts.execution.claim_token,
-					deliveringSignalId: delivering?.id || null,
-				},
-				{ signal: this.signal },
-			);
+			const raced = await (async () => {
+				const cached = await this.#opts.db.loadStep(
+					{
+						executionId: this.#opts.execution.id,
+						queue: this.#opts.execution.queue,
+						key: stepKey,
+					},
+					{ signal: this.signal },
+				);
+				if (cached !== undefined) return cached;
+				return this.#opts.db.registerEventRace(
+					{
+						executionId: this.#opts.execution.id,
+						queue: this.#opts.execution.queue,
+						taskKey: this.#opts.execution.task_key,
+						stepKey,
+						branches: Object.entries(branches).map(([key, branch]) =>
+							"execution" in branch
+								? {
+										key,
+										stepKey: `${stepKey}:${key}`,
+										executionId: branch.execution,
+										taskKey: branch.task?.name,
+										queue: branch.task?.queue || "default",
+									}
+								: "signal" in branch
+									? { key, stepKey: `${stepKey}:${key}`, signal: branch.signal }
+									: { key, stepKey: branch.key },
+						),
+						timeoutMs: options.timeout === undefined ? null : parseDuration(options.timeout),
+						orchestratorId: this.#opts.execution.locked_by,
+						claimToken: this.#opts.execution.claim_token,
+						deliveringSignalId: delivering?.id || null,
+					},
+					{ signal: this.signal },
+				);
+			})();
+			// Taken before a handler can start for it, and again on every replay
+			const won = raced as { key?: string; signal?: ReceivedSignal } | null;
+			const branch = won?.key === undefined ? undefined : branches[won.key];
+			if (won?.signal && branch && "signal" in branch && branch.consume) {
+				taking = this.#opts.signals.take(won.signal.id);
+			}
+			return raced;
 		});
+		await taking;
 		if (!result) return this.abortAndHangup({ reason: "suspended" });
 		if ("signal" in result) {
 			// The branch already won, so a payload that does not match fails like a thrown error
