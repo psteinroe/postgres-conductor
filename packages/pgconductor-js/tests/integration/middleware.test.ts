@@ -166,9 +166,9 @@ describe("Middleware", () => {
 		expect(runs[0]).toMatchObject({ id: parentId, queue: "default" });
 	}, 30000);
 
-	test("next reports whether the handler completed, with its output", async () => {
+	test("a step after next runs once, when the handler has returned", async () => {
 		const db = await database();
-		const outcomes: unknown[] = [];
+		const aborted: boolean[] = [];
 		let finished = 0;
 
 		const conductor = Conductor.create({
@@ -178,14 +178,13 @@ describe("Middleware", () => {
 			middleware: [
 				async ({ ctx }, next) => {
 					const result = await next(ctx);
-					outcomes.push({ ...result });
-					// A step after the handler returned is saved like any other
-					if (result.completed) await ctx.step("after", () => void finished++);
+					aborted.push(ctx.signal.aborted);
+					if (!ctx.signal.aborted) await ctx.step("after", () => void finished++);
 					return result;
 				},
 			],
 		});
-		const parent = conductor.createTask(
+		const returning = conductor.createTask(
 			{ name: "middleware.returning" },
 			{ invocable: true },
 			async (_event, ctx) => {
@@ -195,7 +194,7 @@ describe("Middleware", () => {
 		);
 		const orchestrator = Orchestrator.create({
 			conductor,
-			tasks: [parent],
+			tasks: [returning],
 			defaultWorker: { pollIntervalMs: 10, flushIntervalMs: 10 },
 		});
 		orchestrators.push(orchestrator);
@@ -204,10 +203,8 @@ describe("Middleware", () => {
 		const id = await conductor.invoke({ name: "middleware.returning" }, {});
 		await completed(db, "middleware.returning");
 
-		expect(outcomes).toEqual([
-			{ completed: false, task_key: "middleware.returning" },
-			{ completed: true, task_key: "middleware.returning", output: { pages: 2 } },
-		]);
+		// Suspended by the sleep, then returned
+		expect(aborted).toEqual([true, false]);
 		expect(finished).toBe(1);
 		const [execution] = await conductor.listExecutions({ task: { name: "middleware.returning" } });
 		expect(execution).toMatchObject({ id, result: { pages: 2 } });

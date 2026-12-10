@@ -78,27 +78,18 @@ Each middleware receives the execution and the task context, and returns the res
 - `id`, `task_key`, `queue`
 - `metadata`: the [execution metadata](execution-metadata.md), typed by the metadata schema and `undefined` when the execution has none
 
-`next` settles when the attempt ends. It resolves when the handler returns, suspends (sleep, event wait, child invocation), is cancelled or times out, and rejects when the handler throws, so `try`/`finally` cleanup runs for every attempt. The result tells them apart: `completed` is `true` only when the handler returned, and then `output` is what it returned. It carries the `task_key` too, and with a task catalog, checking it narrows `output` to that task's `returns` type:
-
-```typescript
-const result = await next(ctx);
-if (result.completed && result.task_key === "sync-customers") {
-  result.output.pages; // typed by sync-customers' returns schema
-}
-```
-
- An abort always wins: whatever middleware returns or throws after the attempt was suspended, cancelled or timed out is ignored.
+`next` settles when the attempt ends. It resolves when the handler returns, suspends (sleep, event wait, child invocation), is cancelled or times out, and rejects when the handler throws, so `try`/`finally` cleanup runs for every attempt. Use `ctx.signal.aborted` to tell these apart from a completed handler. An abort always wins: whatever middleware returns or throws after the attempt was suspended, cancelled or timed out is ignored.
 
 ### Running code once an execution is done
 
-Middleware runs once per attempt, so work that must happen once per execution goes in a step. A step called before `next` runs before the first attempt only; one called after a completed `next` runs once the handler has returned. Both are saved like any step, so retries and resumes skip them:
+Middleware runs once per attempt, so work that must happen once per execution goes in a step. A step called before `next` runs before the first attempt only; one called after `next` when `ctx.signal` is not aborted runs once the handler has returned. Both are saved like any step, so retries and resumes skip them:
 
 ```typescript
 async ({ execution, ctx }, next) => {
   await ctx.step("$audit:started", () => audit.started(execution.id));
   const result = await next(ctx);
-  if (result.completed) {
-    await ctx.step("$audit:finished", () => audit.finished(execution.id, result.output));
+  if (!ctx.signal.aborted) {
+    await ctx.step("$audit:finished", () => audit.finished(execution.id));
   }
   return result;
 };

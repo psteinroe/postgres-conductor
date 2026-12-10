@@ -84,50 +84,6 @@ describe("middleware types", () => {
 		});
 	});
 
-	test("next resolves with the outcome, its output typed by the task that ran", () => {
-		const counted = defineTask({
-			name: "middleware.counted",
-			payload: z.object({}),
-			returns: z.object({ pages: z.number() }),
-		});
-		Conductor.create({
-			sql: {} as any,
-			tasks: TaskSchemas.fromSchema([task, counted]),
-			context: {},
-			middleware: [
-				async ({ ctx }, next) => {
-					const result = await next(ctx);
-					if (result.completed) {
-						expectTypeOf(result.task_key).toEqualTypeOf<
-							"middleware.typed" | "middleware.counted"
-						>();
-						if (result.task_key === "middleware.counted") {
-							expectTypeOf(result.output).toEqualTypeOf<{ pages: number }>();
-						}
-					} else {
-						// @ts-expect-error output exists only when the handler completed
-						void result.output;
-					}
-					return result;
-				},
-			],
-		});
-	});
-
-	test("middleware written for any conductor fits a typed one", () => {
-		const anyConductor: Middleware = async ({ ctx }, next) => {
-			const result = await next(ctx);
-			if (result.completed) expectTypeOf(result.output).toEqualTypeOf<object | void>();
-			return result;
-		};
-		Conductor.create({
-			sql: {} as any,
-			tasks: TaskSchemas.fromSchema([task]),
-			context: {},
-			middleware: [anyConductor],
-		});
-	});
-
 	test("requires middleware to return the result of next", () => {
 		Conductor.create({
 			sql: {} as any,
