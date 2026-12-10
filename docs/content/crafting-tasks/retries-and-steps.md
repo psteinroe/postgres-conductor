@@ -87,6 +87,27 @@ The handler always runs from the start: on every retry and every resume after `c
 
 Steps can run concurrently, for example with `Promise.all()`. When one of them throws or the handler hangs up in another (`ctx.sleep()`, a wait, or `orchestrator.stop()`), the attempt ends only after the callbacks still running return and save their results, or once `timeoutMs` elapses. A timeout or cancellation ends the attempt at once.
 
+## Retrying a Step
+
+By default, a step whose callback throws fails the attempt, and the task retries as a whole with its [backoff](../task-execution/retries.md). Give a step `retries` to retry only its callback instead:
+
+```typescript
+const rates = await ctx.step(
+  "fetch-rates",
+  { retries: { limit: 5, delay: "10s", backoff: "exponential" }, timeout: "30s" },
+  async ({ attempt, signal }) => {
+    return await fetchRates({ signal });
+  },
+);
+```
+
+- A failed try releases the execution, which runs again after the backoff and replays the handler up to the step: steps before it return their saved results. These attempts do not count against the task's `maxAttempts`
+- `limit` is the number of tries after the first. The n-th retry waits `delay` (`constant`), `delay × n` (`linear`) or `delay × 2^(n-1)` (`exponential`, the default)
+- Once the tries are used up, the step saves its error and throws a `StepFailedError` with its `message`, `errorName`, `stepKey` and `attempts`. A replay throws it again without running the callback, so code that catches it takes the same path every time. Uncaught, it fails the attempt like any error
+- A [`PermanentError`](../task-execution/retries.md#failing-without-retries) is never retried: it fails the execution at once
+- `timeout` fails a try that runs longer with a `StepTimeoutError` and aborts the `signal` the callback gets. The try fails at once; a callback that ignores the signal runs on, and its result is not saved
+- `attempt` counts the tries from 1
+
 ## Working with Loops
 
 Loops without steps re-process all items on retry:

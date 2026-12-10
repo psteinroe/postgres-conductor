@@ -25,6 +25,7 @@ import {
 	type GetStepsArgs,
 	type StepsInfo,
 	type LoadStepArgs,
+	type LoadRetriedStepArgs,
 	type CountStepsArgs,
 	type SaveStepArgs,
 	type StartExecutionArgs,
@@ -1001,6 +1002,27 @@ export class DatabaseClient {
 			return undefined;
 		}
 		return rows[0].result;
+	}
+
+	/** A step's stored result (undefined when it has none) and what its failed tries saved */
+	async loadRetriedStep(
+		args: LoadRetriedStepArgs,
+		opts?: QueryMethodOptions,
+	): Promise<{ cached: Payload | null | undefined; attempts: Payload | null }> {
+		const [row] = await this.query(() => this.builder.buildLoadRetriedStep(args), {
+			label: "loadRetriedStep",
+			...opts,
+		});
+		return { cached: row.found ? row.result : undefined, attempts: row.attempts };
+	}
+
+	/** Save or replace a step's result. Returns false when this worker no longer holds the execution. */
+	async putStep(args: SaveStepArgs, opts?: QueryMethodOptions): Promise<boolean> {
+		const [row] = await this.query(() => this.builder.buildPutStep(args), {
+			label: "putStep",
+			...opts,
+		});
+		return row.claimed;
 	}
 
 	async countSteps(args: CountStepsArgs, opts?: QueryMethodOptions): Promise<number> {

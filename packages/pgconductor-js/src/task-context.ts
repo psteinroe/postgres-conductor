@@ -53,6 +53,8 @@ import {
 import { compileEventFilter, compileListens, type Listen } from "./event-trigger-validation.js";
 import type { StartedExecution, StepsInfo } from "./query-builder.js";
 import { validateSchema } from "./lib/validate-schema.js";
+import { coerceError } from "./lib/coerce-error.js";
+import { isPermanentError } from "./permanent-error.js";
 import {
 	hangUpSignalHandler,
 	type ReceivedSignal,
@@ -189,6 +191,101 @@ export type WaitForAnyResult<
 						: never;
 	  }[keyof TBranches & string]
 	| { key: "timeout" };
+
+/**
+ * Retries of a `ctx.step()` callback. Each retry runs in a later attempt of the execution, which
+ * replays the handler up to the step; these attempts do not count against `maxAttempts`.
+ */
+export type StepRetries = {
+	/** Tries after the first one; 0 fails the step on its first error */
+	limit: number;
+	/** Wait before the first retry; numbers are milliseconds */
+	delay: DurationInput;
+	/**
+	 * How the wait grows with the n-th retry: `constant` (delay), `linear` (delay × n) or
+	 * `exponential` (delay × 2^(n-1), the default)
+	 */
+	backoff?: "constant" | "linear" | "exponential";
+};
+
+export type StepOptions = {
+	retries?: StepRetries;
+	/**
+	 * Fail a try of the callback that runs longer than this, and abort the `signal` it gets. The
+	 * try fails at once; a callback that ignores the signal keeps running without its result being
+	 * saved.
+	 */
+	timeout?: DurationInput;
+};
+
+/** What a `ctx.step()` callback gets */
+export type StepRun = {
+	/** The try of this step, from 1; only steps with `retries` try more than once per attempt chain */
+	attempt: number;
+	/** Aborted when the attempt ends, or when the step's `timeout` elapses */
+	signal: AbortSignal;
+};
+
+/**
+ * A step with `retries` failed on its last try. Its error is saved as the step's outcome, so a
+ * replay throws this again without running the callback.
+ */
+export class StepFailedError extends Error {
+	readonly code = "PGCONDUCTOR_STEP_FAILED";
+	constructor(
+		public readonly stepKey: string,
+		public readonly attempts: number,
+		message: string,
+		/** `name` of the error the callback threw */
+		public readonly errorName: string,
+		options?: { cause?: unknown },
+	) {
+		super(message, options);
+		this.name = "StepFailedError";
+	}
+}
+
+/** A try of a step ran longer than its `timeout` */
+export class StepTimeoutError extends Error {
+	readonly code = "PGCONDUCTOR_STEP_TIMEOUT";
+	constructor(
+		public readonly stepKey: string,
+		public readonly timeoutMs: number,
+	) {
+		super(`Step "${stepKey}" timed out after ${timeoutMs}ms`);
+		this.name = "StepTimeoutError";
+	}
+}
+
+type StoredStepFailure = { error: { message: string; name: string }; attempts: number };
+
+/** A step's saved outcome: its result, or the error of its last try */
+function storedStepOutcome<T>(key: string, stored: Payload | null): T {
+	if (stored && typeof stored === "object" && "error" in stored) {
+		const { error, attempts } = stored as StoredStepFailure;
+		throw new StepFailedError(key, attempts, error.message, error.name);
+	}
+	return (stored as { result: T }).result;
+}
+
+/** The wait before the `failed`-th retry */
+function stepRetryDelay(retries: StepRetries, failed: number): number {
+	const delay = parseDuration(retries.delay);
+	switch (retries.backoff || "exponential") {
+		case "constant":
+			return delay;
+		case "linear":
+			return delay * failed;
+		case "exponential":
+			return delay * 2 ** (failed - 1);
+	}
+}
+
+/** How a step's callback ended, decided inside the tracked promise */
+type StepOutcome<T> =
+	| { value: T }
+	| { error: Error }
+	| { hangup: Extract<TaskAbortReasons, { reason: "suspended" | "released" }> };
 
 export type TaskContextOptions = {
 	abortController: TypedAbortController<TaskAbortReasons>;
@@ -452,24 +549,49 @@ export class TaskContext<
 	 * Run `fn` and save its result under `name`. Retries and resumes return the saved result.
 	 * `fn` runs again if the attempt ends before the result is saved, so external side effects
 	 * need an idempotency key.
+	 *
+	 * Without `retries`, an error thrown by `fn` fails the attempt and nothing is saved. With
+	 * `retries`, a failed try releases the execution for the next one after the backoff, without
+	 * counting an attempt, and once the tries are used up the step's error is saved and thrown as
+	 * a `StepFailedError`, now and on every replay. A `PermanentError` is never retried.
 	 */
-	async step<T extends JsonValue | void>(name: string, fn: () => Promise<T> | T): Promise<T> {
-		// Check if step already completed
-		const cached = await this.#opts.db.loadStep(
-			{
-				executionId: this.#opts.execution.id,
-				queue: this.#opts.execution.queue,
-				key: name,
-			},
-			{ signal: this.signal },
-		);
+	async step<T extends JsonValue | void>(
+		name: string,
+		fn: (run: StepRun) => Promise<T> | T,
+	): Promise<T>;
+	async step<T extends JsonValue | void>(
+		name: string,
+		options: StepOptions,
+		fn: (run: StepRun) => Promise<T> | T,
+	): Promise<T>;
+	async step<T extends JsonValue | void>(
+		name: string,
+		optionsOrFn: StepOptions | ((run: StepRun) => Promise<T> | T),
+		maybeFn?: (run: StepRun) => Promise<T> | T,
+	): Promise<T> {
+		const [options, fn] =
+			typeof optionsOrFn === "function"
+				? [{} as StepOptions, optionsOrFn]
+				: [optionsOrFn, maybeFn as (run: StepRun) => Promise<T> | T];
+		const target = { executionId: this.#opts.execution.id, queue: this.#opts.execution.queue };
+		const attemptsKey = `pgconductor.step-attempts:${name}`;
 
-		if (cached !== undefined) {
-			return (cached as { result: T }).result;
-		}
+		// Check if step already completed, and how many of its tries failed
+		const { cached, attempts } = options.retries
+			? await this.#opts.db.loadRetriedStep(
+					{ ...target, key: name, attemptsKey },
+					{ signal: this.signal },
+				)
+			: {
+					cached: await this.#opts.db.loadStep({ ...target, key: name }, { signal: this.signal }),
+					attempts: null,
+				};
+
+		if (cached !== undefined) return storedStepOutcome<T>(name, cached);
 
 		// After the read, so fn never starts once the attempt aborted
 		await this.checkpoint();
+		const failed = (attempts as { failures?: number } | null)?.failures || 0;
 
 		// Execute and save. A cache hit intentionally has no span.
 		return this.#opts.telemetry.trace({
@@ -481,28 +603,120 @@ export class TaskContext<
 				"pgconductor.queue": this.#opts.execution.queue,
 			},
 			run: async () => {
-				const running = (async () => {
-					const result = await fn();
+				const fence = {
+					...target,
+					orchestratorId: this.#opts.execution.locked_by,
+					claimToken: this.#opts.execution.claim_token,
+				};
+				const running = (async (): Promise<StepOutcome<T>> => {
+					let result: T;
+					try {
+						result = await this.runStepFn(name, fn, failed + 1, options.timeout);
+					} catch (err) {
+						if (!options.retries || isPermanentError(err)) throw err;
+						return this.failStepTry(name, attemptsKey, options.retries, failed + 1, err);
+					}
 					const saved = await this.#opts.db.saveStep(
-						{
-							executionId: this.#opts.execution.id,
-							queue: this.#opts.execution.queue,
-							orchestratorId: this.#opts.execution.locked_by,
-							claimToken: this.#opts.execution.claim_token,
-							key: name,
-							result: { result: result as JsonValue },
-						},
+						{ ...fence, key: name, result: { result: result as JsonValue } },
 						{ signal: this.signal },
 					);
-					return { result, saved };
+					if (!saved) return { hangup: { reason: "suspended" } };
+					// A concurrent step of the same name saved first; return its outcome, as replays do
+					return saved.existing ? this.outcomeOf<T>(name, saved.existing) : { value: result };
 				})();
 				this.#opts.steps.add(running);
-				const { result, saved } = await running.finally(() => this.#opts.steps.delete(running));
-				if (!saved) return this.abortAndHangup({ reason: "suspended" });
-				// A concurrent step of the same name saved first; return its result, as replays do
-				return saved.existing ? (saved.existing as { result: T }).result : result;
+				const outcome = await running.finally(() => this.#opts.steps.delete(running));
+				if ("hangup" in outcome) return this.abortAndHangup(outcome.hangup);
+				if ("error" in outcome) throw outcome.error;
+				return outcome.value;
 			},
 		});
+	}
+
+	private outcomeOf<T>(name: string, stored: Payload | null): StepOutcome<T> {
+		try {
+			return { value: storedStepOutcome<T>(name, stored) };
+		} catch (error) {
+			return { error: error as Error };
+		}
+	}
+
+	/** Run one try of a step's callback, failing it with a `StepTimeoutError` after `timeout` */
+	private async runStepFn<T>(
+		name: string,
+		fn: (run: StepRun) => Promise<T> | T,
+		attempt: number,
+		timeout: DurationInput | undefined,
+	): Promise<T> {
+		if (timeout === undefined) return fn({ attempt, signal: this.signal });
+		const timeoutMs = parseDuration(timeout);
+		// Aborted by whichever comes first, with its reason
+		const controller = new AbortController();
+		const forward = () => controller.abort(this.signal.reason);
+		this.signal.addEventListener("abort", forward, { once: true });
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timedOut = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => {
+				const error = new StepTimeoutError(name, timeoutMs);
+				controller.abort(error);
+				reject(error);
+			}, timeoutMs);
+		});
+		const running = (async () => fn({ attempt, signal: controller.signal }))();
+		// A callback that ignores the signal settles later, unobserved
+		running.catch(() => {});
+		try {
+			return await Promise.race([running, timedOut]);
+		} finally {
+			clearTimeout(timer);
+			this.signal.removeEventListener("abort", forward);
+		}
+	}
+
+	/**
+	 * Record the `failed`-th failed try of a step with retries: release the execution for the next
+	 * try after the backoff, or save the error once the tries are used up.
+	 */
+	private async failStepTry<T>(
+		name: string,
+		attemptsKey: string,
+		retries: StepRetries,
+		failed: number,
+		err: unknown,
+	): Promise<StepOutcome<T>> {
+		const error = coerceError(err);
+		const fence = {
+			executionId: this.#opts.execution.id,
+			queue: this.#opts.execution.queue,
+			orchestratorId: this.#opts.execution.locked_by,
+			claimToken: this.#opts.execution.claim_token,
+		};
+		if (failed > retries.limit) {
+			const failure: StoredStepFailure = {
+				error: { message: error.message, name: error.name },
+				attempts: failed,
+			};
+			const saved = await this.#opts.db.saveStep(
+				{ ...fence, key: name, result: failure },
+				{ signal: this.signal },
+			);
+			if (!saved) return { hangup: { reason: "suspended" } };
+			if (saved.existing) return this.outcomeOf<T>(name, saved.existing);
+			return {
+				error: new StepFailedError(name, failed, error.message, error.name, { cause: err }),
+			};
+		}
+		this.#opts.logger.warn(
+			`Step "${name}" failed (try ${failed} of ${retries.limit + 1}), retrying: ${error.message}`,
+		);
+		const saved = await this.#opts.db.putStep(
+			{ ...fence, key: attemptsKey, result: { failures: failed, error: error.message } },
+			{ signal: this.signal },
+		);
+		if (!saved) return { hangup: { reason: "suspended" } };
+		return {
+			hangup: { reason: "released", reschedule_in_ms: stepRetryDelay(retries, failed) },
+		};
 	}
 
 	/**
