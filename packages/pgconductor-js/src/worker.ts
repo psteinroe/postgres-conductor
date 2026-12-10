@@ -707,10 +707,14 @@ export class Worker<
 				}),
 			() =>
 				Promise.race([
-					task
-						.execute(taskEvent, context)
-						.then((output): MiddlewareOutcome => ({ completed: true, output })),
-					aborted.then((): MiddlewareOutcome => ({ completed: false })),
+					task.execute(taskEvent, context).then(
+						(output): MiddlewareOutcome => ({
+							completed: true,
+							task_key: exec.task_key,
+							output: output as object | void,
+						}),
+					),
+					aborted.then((): MiddlewareOutcome => ({ completed: false, task_key: exec.task_key })),
 				]),
 		);
 

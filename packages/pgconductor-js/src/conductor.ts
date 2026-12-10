@@ -242,7 +242,7 @@ export type ConductorOptions<
 	metadata?: MetadataSchema;
 
 	/** Runs around every attempt of a non-batch task. Added context is typed in handlers. */
-	middleware?: readonly Middleware<any, object, any>[];
+	middleware?: readonly Middleware<any, object, any, any>[];
 
 	logger?: Logger;
 	/**
@@ -325,7 +325,8 @@ export class Conductor<
 					> &
 						TExtraContext,
 					TAdded[K],
-					InferMetadata<TMetadataSchema>
+					InferMetadata<TMetadataSchema>,
+					InferTasksFromSchema<TTaskSchemas>
 				>;
 			};
 			logger?: Logger;

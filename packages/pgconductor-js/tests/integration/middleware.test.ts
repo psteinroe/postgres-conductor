@@ -204,7 +204,10 @@ describe("Middleware", () => {
 		const id = await conductor.invoke({ name: "middleware.returning" }, {});
 		await completed(db, "middleware.returning");
 
-		expect(outcomes).toEqual([{ completed: false }, { completed: true, output: { pages: 2 } }]);
+		expect(outcomes).toEqual([
+			{ completed: false, task_key: "middleware.returning" },
+			{ completed: true, task_key: "middleware.returning", output: { pages: 2 } },
+		]);
 		expect(finished).toBe(1);
 		const [execution] = await conductor.listExecutions({ task: { name: "middleware.returning" } });
 		expect(execution).toMatchObject({ id, result: { pages: 2 } });

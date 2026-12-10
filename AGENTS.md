@@ -248,7 +248,7 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 
 **Middleware**
 - `Conductor.create({ middleware })` wraps every attempt of non-batch, non-internal tasks in `worker.ts`
-- `next(added)` merges `added` into the attempt's `TaskContext` and resolves with a `MiddlewareOutcome`: `{ completed: true, output }` when the handler returned, `{ completed: false }` when it suspended, was cancelled or timed out. The innermost link builds it and the worker settles with the outermost middleware's `output`; the worker's outer race against the abort promise keeps a suspension from becoming a result or failure
+- `next(added)` merges `added` into the attempt's `TaskContext` and resolves with a `MiddlewareOutcome`: `{ completed: true, task_key, output }` when the handler returned (typed per catalog task: `task_key` narrows `output` to its `returns`), `{ completed: false, task_key }` when it suspended, was cancelled or timed out. The innermost link builds it and the worker settles with the outermost middleware's `output`. A middleware's own return type is untyped by task, so one written for any conductor fits a typed one; the worker's outer race against the abort promise keeps a suspension from becoming a result or failure
 
 **Cancel With Parent**
 - `cancel_with_parent` on a child row links it to `parent_execution_id` without a waiting edge
