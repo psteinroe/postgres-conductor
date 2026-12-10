@@ -5,7 +5,8 @@
 		// tests/integration/testing.test.ts imports the package like a consumer
 		"paths": {
 			"pgconductor-js": ["./src/index.ts"],
-			"pgconductor-js/testing": ["./src/testing.ts"]
+			"pgconductor-js/testing": ["./src/testing.ts"],
+			"pgconductor-js/workflows": ["./src/workflows.ts"]
 		}
 	}
 }

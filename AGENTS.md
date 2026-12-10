@@ -36,6 +36,7 @@ pgconductor/
         │   ├── database-client.ts    # Postgres client wrapper
         │   ├── query-builder.ts      # SQL for claiming, settlement, registration
         │   ├── testing.ts            # pgconductor-js/testing: createTestClock (fake time)
+        │   ├── workflows.ts          # pgconductor-js/workflows: Cloudflare-style WorkflowEntrypoint, workflow(), workflowBinding()
         │   ├── lib/                  # Utilities (deferred, async-queue, etc.)
         │   └── generated/
         │       └── sql.ts            # Auto-generated from migrations
@@ -216,6 +217,13 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 - Claiming (`buildGetExecutions`) and settlement (`buildReturnExecutions`) are single statements in `query-builder.ts`
 - Settlement settles executions of one queue (`returnExecutions` takes the worker's `queueName`) and narrows every reference to the executions table to its partition. The queue is inlined as a literal, because a cached generic plan prunes partitions only by constants: each queue gets its own prepared statement, planned once per connection, whatever the number of queues. Reads of executions in other queues (waiting parents) run in functions called only when a settled execution has a parent: `_private_complete_children()` wakes the parents of completed children and returns the children no parent waits on, `_private_fail_waiting_parents()` fails waiting ancestors. Their statements reach every partition, so they force generic plans, made once per connection, and look rows up by arrays of ids to stay on indexes. They read with fresh snapshots, so they come first in `writes`. A new reference to executions in settlement must be narrowed to the queue or go into such a function
 - SQL functions in the migration: `invoke()`, `invoke_batch()`, `cancel_execution()`, `_private_signal_settled()`, `signal_execution()`, `signal_execution_by_key()`, `signal_with_start()`, `emit_event()`, `drop_queue()`, `_private_register_worker()`, `_private_current_time()`, `_private_portable_uuidv7()`, ...
+
+**Workflows** (`workflows.ts`, `pgconductor-js/workflows`)
+- An adapter only: a workflow is a task whose handler is `workflow(Class, env)`, and `workflowBinding(conductor, task)` creates and controls its executions as instances. It uses the public API, so it holds no SQL
+- `step.do` is `ctx.step()` with `retries` and `timeout` (Cloudflare's defaults); a `NonRetryableError` (a `PermanentError`) thrown in the callback is saved as the step's result under `pgconductor.non-retryable` and rethrown, so a replay throws it too. `step.waitForEvent` is `ctx.waitForAny()` with one consuming signal branch; `sendEvent` signals the execution with an id `workflow-event:<ms>:<uuid>`, from which the winner's timestamp is read
+- Any error `run()` throws becomes a `PermanentError` (instances fail without task retries, as in Cloudflare), unless the attempt is already aborted
+- Instance ids are dedupe keys (`ctx.dedupeKey`); `create()` reads by dedupe key first and throws for an existing one, because an invoke with the key of a running execution supersedes it
+- `workflow()` reads params, output and env from a type-only symbol property of `WorkflowEntrypoint`, not from where the handler is passed: a method parameter is checked bivariantly, so contextual inference would accept a class whose `run()` takes other params
 
 ### Key Design Patterns
 

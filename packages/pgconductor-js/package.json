@@ -15,6 +15,10 @@
 			"types": "./dist/src/testing.d.ts",
 			"import": "./dist/src/testing.js"
 		},
+		"./workflows": {
+			"types": "./dist/src/workflows.d.ts",
+			"import": "./dist/src/workflows.js"
+		},
 		"./package.json": "./package.json"
 	},
 	"bin": {

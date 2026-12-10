@@ -808,6 +808,10 @@ ctx.executionId: string
 ctx.logger.info(`Execution ID: ${ctx.executionId}`);
 ```
 
+## ctx.dedupeKey
+
+The `dedupe_key` the execution was invoked with, or `null`. A [workflow](../crafting-tasks/workflows.md) instance's id.
+
 ## ctx.queue
 
 Queue of the current execution:

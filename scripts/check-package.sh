@@ -72,6 +72,7 @@ LATEST_MIGRATION="$latest_migration" node versions.mjs
 cat > exports.mjs <<'EOF'
 import * as pgconductor from "pgconductor-js";
 import * as testing from "pgconductor-js/testing";
+import * as workflows from "pgconductor-js/workflows";
 
 const expected = {
 	"pgconductor-js": [
@@ -96,6 +97,18 @@ const expected = {
 		],
 	],
 	"pgconductor-js/testing": [testing, ["createTestClock"]],
+	"pgconductor-js/workflows": [
+		workflows,
+		[
+			"DEFAULT_EVENT_TIMEOUT",
+			"DEFAULT_STEP_CONFIG",
+			"NonRetryableError",
+			"WorkflowEntrypoint",
+			"parseWorkflowDuration",
+			"workflow",
+			"workflowBinding",
+		],
+	],
 };
 
 for (const [entry, [module, names]] of Object.entries(expected)) {

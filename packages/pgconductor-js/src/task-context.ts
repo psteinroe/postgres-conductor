@@ -510,6 +510,11 @@ export class TaskContext<
 		return this.#opts.execution.id;
 	}
 
+	/** The `dedupe_key` the execution was invoked with, or null */
+	get dedupeKey(): string | null {
+		return this.#opts.execution.dedupe_key || null;
+	}
+
 	/** Queue of this execution. */
 	get queue(): string {
 		return this.#opts.execution.queue;

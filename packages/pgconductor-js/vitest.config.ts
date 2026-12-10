@@ -10,6 +10,10 @@ export default defineConfig({
 				replacement: fileURLToPath(new URL("src/testing.ts", import.meta.url)),
 			},
 			{
+				find: "pgconductor-js/workflows",
+				replacement: fileURLToPath(new URL("src/workflows.ts", import.meta.url)),
+			},
+			{
 				find: "pgconductor-js",
 				replacement: fileURLToPath(new URL("src/index.ts", import.meta.url)),
 			},
