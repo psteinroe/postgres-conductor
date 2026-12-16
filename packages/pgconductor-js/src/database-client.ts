@@ -203,6 +203,12 @@ export interface Execution {
 	listens: string[];
 	/** When the execution was created, as an ISO timestamp */
 	created_at: string;
+	/**
+	 * Whether it had saved steps when it was claimed. Without any, `ctx.step()` skips reading a
+	 * key it has not saved in this attempt; a key another writer stored meanwhile still wins, since
+	 * saving returns the stored result. Unset means unknown.
+	 */
+	has_steps?: boolean;
 }
 
 // todo: move all of this to query-builder too or create new types.ts file

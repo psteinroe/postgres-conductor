@@ -13,6 +13,7 @@ async function main() {
 	try {
 		const benchmarks = createBenchmarks(ctx);
 		const results = [];
+		let failed = false;
 
 		for (const [name, scenario] of Object.entries(benchmarks)) {
 			// Filter scenarios if pattern provided
@@ -24,7 +25,14 @@ async function main() {
 				console.log(`Running ${name}...`);
 			}
 
-			const result = await runScenario(name, scenario, ctx);
+			let result;
+			try {
+				result = await runScenario(name, scenario, ctx);
+			} catch (error) {
+				failed = true;
+				console.error(`  ✗ ${error instanceof Error ? error.message : String(error)}\n`);
+				continue;
+			}
 			results.push(result);
 
 			if (!jsonOutput) {
@@ -37,6 +45,7 @@ async function main() {
 		} else {
 			Reporter.console(results);
 		}
+		if (failed) process.exitCode = 1;
 	} finally {
 		await BenchmarkDatabase.cleanup(ctx);
 	}

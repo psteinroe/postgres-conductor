@@ -77,3 +77,11 @@ export function createBenchmarks(ctx: BenchmarkContext) {
 - name: Run benchmarks
   run: pnpm perf --json > results.json
 ```
+
+Each scenario runs once to warm up (connections, prepared statements), then `PERF_ITERATIONS` times (default 5), and reports the median. A scenario fails when its drain returns before every execution completed. The conductor uses a pool of `PERF_POOL_SIZE` connections (default 10).
+
+## Other tools
+
+- `npx tsx perf/profile.ts <scenario>`: counts and times the worker's database calls (claims, settlements, step reads and saves) during a scenario
+- `npx tsx perf/latency.ts`: invoke-to-completed latency of single invocations against a running orchestrator
+- `perf/durable-execution-benchmark/app.ts`: the workloads of the [durable execution benchmark](https://github.com/restatedev/durable-execution-benchmark) behind the HTTP contract of its DBOS app, so its load generator drives Postgres Conductor with `--system dbos --dbos-url http://localhost:3000`. Configured with `DATABASE_URL`, `PORT`, `POOL_SIZE`, `CONCURRENCY`, `POLL_MS`, `RESULT_POLL_MS` and `ROLES` (`default`, `branch` or both)

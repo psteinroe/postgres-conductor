@@ -377,6 +377,8 @@ export class TaskContext<
 	// ES private fields are no properties, so context and middleware keys cannot collide with them
 	readonly #opts: TaskContextOptions;
 	readonly #windowChecker?: WindowChecker;
+	// Step keys this attempt saved or is saving; only these can be stored when the claim found no steps
+	readonly #stepKeys = new Set<string>();
 	/** The last state write of this attempt: writes run one after another */
 	#stateWrites: Promise<unknown> = Promise.resolve();
 	#listensWrite: Promise<unknown> = Promise.resolve();
@@ -454,15 +456,20 @@ export class TaskContext<
 	 * need an idempotency key.
 	 */
 	async step<T extends JsonValue | void>(name: string, fn: () => Promise<T> | T): Promise<T> {
-		// Check if step already completed
-		const cached = await this.#opts.db.loadStep(
-			{
-				executionId: this.#opts.execution.id,
-				queue: this.#opts.execution.queue,
-				key: name,
-			},
-			{ signal: this.signal },
-		);
+		// An execution claimed without saved steps has nothing to read unless this attempt saved the
+		// key. A key another writer stored meanwhile still wins: saving returns the stored result.
+		const unsaved = this.#opts.execution.has_steps === false && !this.#stepKeys.has(name);
+		this.#stepKeys.add(name);
+		const cached = unsaved
+			? undefined
+			: await this.#opts.db.loadStep(
+					{
+						executionId: this.#opts.execution.id,
+						queue: this.#opts.execution.queue,
+						key: name,
+					},
+					{ signal: this.signal },
+				);
 
 		if (cached !== undefined) {
 			return (cached as { result: T }).result;
