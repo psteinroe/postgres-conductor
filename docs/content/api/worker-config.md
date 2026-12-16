@@ -13,8 +13,7 @@ const orchestrator = Orchestrator.create({
   defaultWorker: {
     concurrency: 10,          // Process 10 tasks simultaneously
     pollIntervalMs: 100,      // Check for work every 100ms
-    flushIntervalMs: 2000,    // Flush results every 2 seconds
-    fetchBatchSize: 20,       // Fetch up to 20 tasks per poll
+    flushIntervalMs: 2000,    // Flush results at least every 2 seconds
   },
 });
 ```
@@ -83,11 +82,11 @@ How often to check for new work (milliseconds):
 
 ### flushIntervalMs
 
-How often to flush results to database:
+The longest a finished execution's result waits before it is written (default 2000). While polls find a backlog (as much work as they asked for), a worker writes its results in batches: when `flushBatchSize` of them wait, or this interval after the first. Once a poll finds less work than it asked for, nothing more is ready to run, so the worker writes results as they arrive (those that arrive during a write go into the next one), which unblocks what waits on them, such as a [concurrency](../task-execution/concurrency.md) limit or a waiting parent. Batches form when the database is busiest:
 
 ```typescript
 {
-  flushIntervalMs: 2000  // Flush every 2 seconds
+  flushIntervalMs: 2000  // Write results at least every 2 seconds
 }
 ```
 
@@ -96,9 +95,19 @@ How often to flush results to database:
 - **Lower:** More database writes, faster result visibility
 - **Higher:** Fewer database writes, batched updates
 
+### flushBatchSize
+
+Results written per statement while polls find a backlog (default: `concurrency`, at least 10):
+
+```typescript
+{
+  flushBatchSize: 50
+}
+```
+
 ### fetchBatchSize
 
-Maximum executions fetched per poll. A worker never claims more executions than its free slots can run (a slot runs one execution, or one batch of a batched task), so the rest stays available to other workers. A poll takes a whole batch per free slot only when every task of the queue is batched; a queue that also has other tasks claims one execution per free slot, and its batches fill over several polls:
+Maximum executions fetched per poll (default: `concurrency`). A worker never claims more executions than its free slots can run (a slot runs one execution, or one batch of a batched task), so the rest stays available to other workers. A poll takes a whole batch per free slot only when every task of the queue is batched; a queue that also has other tasks claims one execution per free slot, and its batches fill over several polls:
 
 ```typescript
 {

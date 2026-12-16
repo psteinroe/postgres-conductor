@@ -83,12 +83,24 @@ export function createBenchmarks(ctx: BenchmarkContext): Record<string, Benchmar
 	const tasks = createTasks(ctx);
 
 	return {
+		// === Overhead ===
+		// Starting and stopping a drain with nothing to do: schema check, registration, heartbeat connection
+		"overhead/empty-drain": {
+			orchestrator: Orchestrator.create({
+				conductor: ctx.conductor,
+				tasks: [tasks.simple],
+			}),
+			tasks: 0,
+			invoke: async () => {},
+		},
+
 		// === Throughput ===
 		"throughput/simple-100": {
 			orchestrator: Orchestrator.create({
 				conductor: ctx.conductor,
 				tasks: [tasks.simple],
 			}),
+			tasks: 100,
 			invoke: async () => {
 				await Promise.all(
 					Array.from({ length: 100 }, () => ctx.conductor.invoke({ name: "simple" }, {})),
@@ -101,6 +113,7 @@ export function createBenchmarks(ctx: BenchmarkContext): Record<string, Benchmar
 				conductor: ctx.conductor,
 				tasks: [tasks.withSteps],
 			}),
+			tasks: 100,
 			invoke: async () => {
 				await Promise.all(
 					Array.from({ length: 100 }, () => ctx.conductor.invoke({ name: "with-steps" }, {})),
@@ -115,6 +128,7 @@ export function createBenchmarks(ctx: BenchmarkContext): Record<string, Benchmar
 				tasks: [tasks.work],
 				defaultWorker: { concurrency: 10 },
 			}),
+			tasks: 1000,
 			invoke: async () => {
 				await Promise.all(
 					Array.from({ length: 1000 }, () => ctx.conductor.invoke({ name: "work" }, {})),
@@ -148,6 +162,7 @@ export function createBenchmarks(ctx: BenchmarkContext): Record<string, Benchmar
 					}),
 				],
 			}),
+			tasks: 1000,
 			invoke: async () => {
 				await Promise.all([
 					...Array.from({ length: 250 }, () =>
@@ -173,6 +188,7 @@ export function createBenchmarks(ctx: BenchmarkContext): Record<string, Benchmar
 				tasks: [tasks.unlimited],
 				defaultWorker: { concurrency: 50 },
 			}),
+			tasks: 100,
 			invoke: async () => {
 				await Promise.all(
 					Array.from({ length: 100 }, () => ctx.conductor.invoke({ name: "unlimited" }, {})),
@@ -186,6 +202,7 @@ export function createBenchmarks(ctx: BenchmarkContext): Record<string, Benchmar
 				tasks: [tasks.limited],
 				defaultWorker: { concurrency: 50 },
 			}),
+			tasks: 100,
 			invoke: async () => {
 				await Promise.all(
 					Array.from({ length: 100 }, () => ctx.conductor.invoke({ name: "limited" }, {})),

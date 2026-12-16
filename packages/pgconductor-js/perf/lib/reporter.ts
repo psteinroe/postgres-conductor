@@ -8,7 +8,9 @@ export class Reporter {
 
 		for (const result of results) {
 			console.log(`${result.name}`);
-			console.log(`  Duration: ${result.durationMs.toFixed(2)}ms`);
+			console.log(
+				`  Duration: ${result.durationMs.toFixed(2)}ms (median of ${result.samplesMs.map((ms) => ms.toFixed(0)).join(", ")})`,
+			);
 			if (result.tasksProcessed) {
 				const opsPerSec = (result.tasksProcessed / result.durationMs) * 1000;
 				console.log(`  Tasks: ${result.tasksProcessed}`);
@@ -28,6 +30,7 @@ export class Reporter {
 					name: r.name,
 					durationMs: r.durationMs,
 					tasksProcessed: r.tasksProcessed,
+					samplesMs: r.samplesMs,
 				})),
 			},
 			null,

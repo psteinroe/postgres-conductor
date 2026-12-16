@@ -284,6 +284,48 @@ describe("Step Support", () => {
 		expect(step3Fn).toHaveBeenCalledWith(12);
 	}, 30000);
 
+	test("step() reads its key only once the execution has saved steps", async () => {
+		const db = await pool.child();
+		databases.push(db);
+
+		const conductor = Conductor.create({
+			sql: db.sql,
+			tasks: TaskSchemas.fromSchema([defineTask({ name: "read-steps" })]),
+			context: {},
+		});
+		const reads: string[] = [];
+		const loadStep = conductor.db.loadStep.bind(conductor.db);
+		conductor.db.loadStep = async (args, opts) => {
+			reads.push(args.key);
+			return loadStep(args, opts);
+		};
+		const first = vi.fn(() => 1);
+		const completed = new Deferred<void>();
+		const task = conductor.createTask(
+			{ name: "read-steps" },
+			{ invocable: true },
+			async (_event, ctx) => {
+				await ctx.step("first", first);
+				await ctx.sleep("pause", 50);
+				await ctx.step("second", () => 2);
+				completed.resolve();
+			},
+		);
+		const orchestrator = Orchestrator.create({
+			conductor,
+			tasks: [task],
+			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
+		});
+		await orchestrator.start();
+		await conductor.invoke({ name: "read-steps" }, {});
+		await completed.promise;
+		await orchestrator.stop();
+
+		// The first claim found no steps, so only the sleep read its key; the resumed attempt replays
+		expect(first).toHaveBeenCalledTimes(1);
+		expect(reads).toEqual(["pause", "first", "pause", "second"]);
+	}, 30000);
+
 	test("step() results are properly unwrapped after hangup", async () => {
 		const db = await pool.child();
 		databases.push(db);

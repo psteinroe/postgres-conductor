@@ -822,6 +822,10 @@ export class QueryBuilder {
 								and (s.deliver_at is null or s.deliver_at <= (select now_ts from claim_clock))
 						), '[]'::jsonb) else '[]'::jsonb end)
 						|| jsonb_build_object('listens', to_jsonb(${this.listensOf(this.sql`c.id`)}))
+						-- Without saved steps, ctx.step() runs its function without reading its key first
+						|| jsonb_build_object('has_steps', exists(
+							select 1 from pgconductor._private_steps st where st.execution_id = c.id
+						))
 						order by c.priority asc, c.run_at asc, c.created_at asc, c.id asc
 					)
 					from claimed c

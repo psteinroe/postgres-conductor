@@ -175,6 +175,14 @@ test("an attempt that hangs up waits for its running signal handler before the n
 });
 
 // Holds the response of the loadStep for `key` until `release` resolves
+// A claim without saved steps lets ctx.step() skip its read; an unrelated saved step makes it read
+async function seedStep(db: TestDatabase, id: string): Promise<void> {
+	await db.sql`
+		insert into pgconductor._private_steps (execution_id, queue, key, result)
+		values (${id}, 'default', 'seed', '{}'::jsonb)
+	`;
+}
+
 function delayLoadStep(sql: Sql, key: string, release: Promise<void>, delivered: Deferred<void>) {
 	return new Proxy(sql, {
 		apply(target, thisArg, args) {
@@ -219,8 +227,10 @@ test("a step whose loadStep returns after the attempt timed out does not run its
 		defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
 	});
 	try {
-		await orchestrator.start();
 		const id = await conductor.invoke({ name: "session" }, {});
+		if (!id) throw new Error("not invoked");
+		await seedStep(db, id);
+		await orchestrator.start();
 
 		// The worker settled the timed-out attempt while loadStep is held
 		await waitForCondition(async () => (await row(db, id))?.failed === true);
@@ -505,7 +515,14 @@ describe("a step callback still running when a sibling ends the attempt", () => 
 			sql = (s: Sql) => s,
 			timeoutMs,
 			running = new Deferred<void>(),
-		}: { sql?: (s: Sql) => Sql; timeoutMs?: number; running?: Deferred<void> } = {},
+			seeded = false,
+		}: {
+			sql?: (s: Sql) => Sql;
+			timeoutMs?: number;
+			running?: Deferred<void>;
+			/** Claimed with a saved step, so ctx.step() reads its key */
+			seeded?: boolean;
+		} = {},
 	) {
 		const db = await child();
 		const conductor = Conductor.create({
@@ -536,11 +553,15 @@ describe("a step callback still running when a sibling ends the attempt", () => 
 			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
 		});
 		const id = await conductor.invoke({ name: "session" }, {});
+		if (!id) throw new Error("not invoked");
+		if (seeded) await seedStep(db, id);
 		await orchestrator.start();
 		await running.promise;
 		const steps = async () =>
 			(
-				await db.sql<{ key: string }[]>`select key from pgconductor._private_steps order by key`
+				await db.sql<{ key: string }[]>`
+					select key from pgconductor._private_steps where key <> 'seed' order by key
+				`
 			).map((r) => r.key);
 		return { db, id, orchestrator, gate, aborted, steps };
 	}
@@ -550,7 +571,7 @@ describe("a step callback still running when a sibling ends the attempt", () => 
 		const delivered = new Deferred<void>();
 		const { db, id, orchestrator, gate, aborted, steps } = await setup(
 			(ctx, blocked) => Promise.allSettled([ctx.step("sibling", () => "done"), blocked()]),
-			{ sql: (sql) => delayLoadStep(sql, "sibling", release.promise, delivered) },
+			{ sql: (sql) => delayLoadStep(sql, "sibling", release.promise, delivered), seeded: true },
 		);
 		try {
 			const stopped = orchestrator.stop();
