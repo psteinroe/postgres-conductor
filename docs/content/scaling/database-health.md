@@ -57,7 +57,7 @@ await ctx.step("save", () => sql.begin((tx) => saveAll(tx, data)));
 
 Each queue has its own partition, so autovacuum vacuums a busy queue on its own, without scanning the history of other queues. With the default settings, autovacuum kept up with 1,000 executions a second in the measurement above: the default threshold is reached within seconds, and the partition was vacuumed about once a minute, the server's `autovacuum_naptime`. Lowering the partition's `autovacuum_vacuum_scale_factor` and `autovacuum_vacuum_threshold` and removing its cost delay did not make it vacuum more often, and no setting lets vacuum remove what the horizon still protects. To vacuum a busy queue more often, lower `autovacuum_naptime` for the server.
 
-Per-table settings help a queue that keeps a long history (`removeOnComplete: { days: 30 }`) at a lower throughput: by default, autovacuum waits until dead tuples reach 20% of the table, so a partition with 10 million retained executions waits for 2 million dead tuples. Find the queue's partition in `pgconductor.table_stats` and lower the scale factor:
+Per-table settings help a queue that keeps a long history (`removeOnComplete: { days: 30 }`) at a lower throughput: by default, autovacuum waits until dead tuples reach 20% of the table, so a partition with 10 million retained executions waits for 2 million dead tuples. Find the queue's partition with the second query under [Monitoring](#monitoring) and lower the scale factor:
 
 ```sql
 alter table pgconductor.executions_default_c21f969b
@@ -68,43 +68,64 @@ The settings stay on the partition until the queue is dropped.
 
 ## Monitoring
 
-`pgconductor.vacuum_horizon` lists what holds the database's horizon back, oldest first:
+Two queries show whether vacuum keeps up. Run them as a role with `pg_read_all_stats` (included in `pg_monitor`): without it, sessions of other roles show without their transactions.
+
+**What holds the horizon back**, oldest first: transactions of this database's sessions, standbys with `hot_standby_feedback`, replication slots and prepared transactions:
 
 ```sql
-select * from pgconductor.vacuum_horizon;
+select *
+from (
+  select
+    case when a.backend_type = 'walsender' then 'standby' else 'transaction' end as kind,
+    a.pid,
+    coalesce(nullif(a.application_name, ''), a.backend_type) as holder,
+    a.state,
+    clock_timestamp() - a.xact_start as duration,
+    age(coalesce(a.backend_xmin, a.backend_xid)) as xid_age,
+    left(a.query, 200) as query
+  from pg_stat_activity a
+  where a.pid <> pg_backend_pid()
+    and (a.datname = current_database() or a.backend_type = 'walsender')
+    and coalesce(a.backend_xmin, a.backend_xid) is not null
+  union all
+  select 'replication slot', s.active_pid, s.slot_name::text,
+    case when s.active then 'active' else 'inactive' end, null, age(s.xmin), null
+  from pg_replication_slots s
+  where s.xmin is not null
+  union all
+  select 'prepared transaction', null, p.gid, 'prepared',
+    clock_timestamp() - p.prepared, age(p.transaction), null
+  from pg_prepared_xacts p
+  where p.database = current_database()
+) holders
+order by xid_age desc;
 ```
 
-| Column | Description |
-| --- | --- |
-| `kind` | `transaction`, `standby` (a standby's `hot_standby_feedback`), `replication slot` or `prepared transaction` |
-| `pid` | Backend process, null for prepared transactions and inactive slots |
-| `holder` | Application name of the session, or the name of the slot or prepared transaction |
-| `state` | Session state, such as `active` or `idle in transaction` |
-| `duration` | How long the transaction has been open, null for slots |
-| `xid_age` | Transactions committed since the oldest snapshot it holds: how far behind it holds the horizon |
-| `query` | The session's current or last query, cut at 200 characters |
+`duration` is how long the transaction has been open, and `xid_age` how many transactions ago the oldest snapshot it holds was taken: how far it holds the horizon back. A few short transactions are normal; one that stays for minutes is what slows the queue down.
 
-Sessions of other roles show only to roles with `pg_read_all_stats` (included in `pg_monitor`). The querying session is left out.
-
-`pgconductor.table_stats` shows the dead tuples and vacuum runs of the tables every execution writes: one row per queue partition, and the steps, signals and subscriptions tables:
+**Dead tuples and vacuum runs** of the tables every execution writes: one row per queue partition, with its queue, and the steps, signals and subscriptions tables:
 
 ```sql
-select "table", queue, live_tuples, dead_tuples, last_autovacuum, pg_size_pretty(total_bytes)
-from pgconductor.table_stats;
+select
+  s.relname as "table",
+  replace(substring(pg_get_expr(c.relpartbound, c.oid) from $$IN \('(.*)'\)$$), $$''$$, $$'$$) as queue,
+  s.n_live_tup as live_tuples,
+  s.n_dead_tup as dead_tuples,
+  s.last_autovacuum,
+  s.autovacuum_count,
+  pg_size_pretty(pg_total_relation_size(s.relid)) as size
+from pg_stat_user_tables s
+join pg_class c on c.oid = s.relid
+where s.schemaname = 'pgconductor'
+  and (c.relispartition or s.relname in (
+    '_private_steps', '_private_execution_signals', '_private_custom_event_subscriptions'
+  ))
+order by s.n_dead_tup desc;
 ```
-
-| Column | Description |
-| --- | --- |
-| `table` | Table name in the `pgconductor` schema |
-| `queue` | Queue of an executions partition, null for the other tables |
-| `live_tuples`, `dead_tuples` | Estimated live and dead tuples |
-| `last_autovacuum`, `last_vacuum` | When autovacuum or a manual `vacuum` last finished |
-| `autovacuum_count` | Autovacuum runs since the statistics were reset |
-| `total_bytes` | Size with indexes and TOAST |
 
 Worth alerting on:
 
-- a row in `vacuum_horizon` with a `duration` of more than a few minutes
+- a transaction or slot in the first query with a `duration` or `xid_age` that keeps growing for more than a few minutes
 - `dead_tuples` of a partition growing while `last_autovacuum` does not move
 - `oldest_ready_age` in [`queue_stats`](monitoring.md) growing although workers have free capacity
 

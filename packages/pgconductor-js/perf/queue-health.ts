@@ -71,7 +71,10 @@ async function main() {
 		await ctx.conductor.ensureInstalled();
 		const { partition } = one(
 			await monitor<{ partition: string }[]>`
-				select "table" as partition from pgconductor.table_stats where queue = 'default'
+				select c.relname as partition
+				from pg_class c
+				where c.relispartition and c.relnamespace = 'pgconductor'::regnamespace
+					and pg_get_expr(c.relpartbound, c.oid) = 'FOR VALUES IN (''default'')'
 			`,
 		);
 		if (AUTOVACUUM === "off") {
