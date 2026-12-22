@@ -37,10 +37,6 @@ pnpm perf --json
 - `concurrency/no-limit-100` - 100 tasks with no task-level concurrency limit
 - `concurrency/limit-10-100` - 100 tasks with concurrency limit of 10
 
-## Queue Health
-
-`pnpm perf:health` runs a steady load (500 invocations a second by default) for a baseline phase, a phase while another connection holds a snapshot open, and a recovery phase, and prints claim and settle latency, the backlog, dead tuples, HOT updates and autovacuum runs of the queue's partition every 5 seconds. `RATE`, `PHASE_S`, `PIN=0`, `REMOVE=1` and `AUTOVACUUM` (`off`, or storage parameters to set on the partition) are described in `queue-health.ts`. See [Database Health](../../../docs/content/scaling/database-health.md).
-
 ## Adding New Benchmarks
 
 Edit `perf/benchmarks.ts`:
