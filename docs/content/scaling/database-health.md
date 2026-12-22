@@ -8,18 +8,7 @@ Two things remove them. Index scans mark entries of dead tuples so later scans s
 
 Claiming reads the queue's ready executions in priority order through a partial index. When dead entries pile up in that index, every claim steps over them, and so does settlement. Nothing fails: claims get slower until workers no longer keep up, the backlog grows, and the growing backlog makes claims slower still.
 
-Measured with `pnpm perf:health` (Postgres 15 in a container on a busy laptop, 1,000 executions a second with `removeOnComplete: true`, 50 concurrent handlers), with another connection holding a snapshot open for 60 seconds, like a long report. One run, latencies over 5-second samples:
-
-| | Claim p50 | Claim p95 | Settle p95 | Ready backlog |
-| --- | --- | --- | --- | --- |
-| Before | 6 ms | 21 ms | 27 ms | ~100 |
-| After 30 s of the snapshot | 12 ms | 30 ms | 53 ms | ~100 |
-| After 60 s of the snapshot | 24 ms | 150 ms | 194 ms | 3,550 and growing |
-| 5 s after it ended | 8 ms | 71 ms | 90 ms | ~100 |
-
-Across four runs, claim p50 rose about threefold while the snapshot was held, and in two of them workers fell behind (backlogs of 2,000 and 3,550) within the minute. The queue recovers once the snapshot ends: scans clean the index again, and autovacuum removes the dead tuples at its next run. A snapshot that never ends, because overlapping queries keep one open at all times, keeps the queue degraded.
-
-By comparison, turning autovacuum off for the partition while nothing held the horizon doubled claim latency over three minutes (p50 from 7 ms to 15 ms) and grew the partition from 27 MB to 79 MB, without a backlog. The horizon matters more than vacuum.
+The queue recovers once the horizon moves again: scans clean the index, and autovacuum removes the dead tuples at its next run. Overlapping queries that keep a snapshot open at all times keep the queue degraded.
 
 ## What Holds the Horizon Back
 
@@ -55,7 +44,7 @@ await ctx.step("save", () => sql.begin((tx) => saveAll(tx, data)));
 
 ## Autovacuum
 
-Each queue has its own partition, so autovacuum vacuums a busy queue on its own, without scanning the history of other queues. With the default settings, autovacuum kept up with 1,000 executions a second in the measurement above: the default threshold is reached within seconds, and the partition was vacuumed about once a minute, the server's `autovacuum_naptime`. Lowering the partition's `autovacuum_vacuum_scale_factor` and `autovacuum_vacuum_threshold` and removing its cost delay did not make it vacuum more often, and no setting lets vacuum remove what the horizon still protects. To vacuum a busy queue more often, lower `autovacuum_naptime` for the server.
+Each queue has its own partition, so autovacuum vacuums a busy queue on its own, without scanning the history of other queues. On a busy queue the default threshold is reached quickly, so how often the partition is vacuumed depends on the server's `autovacuum_naptime` (one minute by default), not on per-table settings. No setting lets vacuum remove what the horizon still protects.
 
 Per-table settings help a queue that keeps a long history (`removeOnComplete: { days: 30 }`) at a lower throughput: by default, autovacuum waits until dead tuples reach 20% of the table, so a partition with 10 million retained executions waits for 2 million dead tuples. Find the queue's partition with the second query under [Monitoring](#monitoring) and lower the scale factor:
 
@@ -128,10 +117,6 @@ Worth alerting on:
 - a transaction or slot in the first query with a `duration` or `xid_age` that keeps growing for more than a few minutes
 - `dead_tuples` of a partition growing while `last_autovacuum` does not move
 - `oldest_ready_age` in [`queue_stats`](monitoring.md) growing although workers have free capacity
-
-## Measuring
-
-`pnpm perf:health` in `packages/pgconductor-js` runs the measurement above against a Postgres container (or `DATABASE_URL`): a baseline, a phase with a snapshot held open, and the recovery. It prints claim and settle latency, the backlog, dead tuples, HOT updates and autovacuum runs every 5 seconds. Its environment variables set the rate, the phase length, `removeOnComplete` and storage parameters of the partition to compare; see the top of `perf/queue-health.ts`.
 
 ## What's Next?
 
