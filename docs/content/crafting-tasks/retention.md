@@ -40,7 +40,7 @@ Old executions are automatically removed by the maintenance task.
 }
 ```
 
-**Remove completed at the next maintenance run:**
+**Remove completed executions as soon as they complete:**
 
 ```typescript
 {
@@ -104,6 +104,8 @@ Postgres Conductor runs daily maintenance automatically on each queue:
 
 - Removes old completed executions based on `removeOnComplete`
 - Removes old failed executions based on `removeOnFail`
+
+`removeOnComplete: true` and `removeOnFail: true` do not wait for maintenance: the worker deletes the execution when it settles. Each removal leaves dead rows that vacuum must reclaim (see [Database Health](../scaling/database-health.md)).
 - Deletes the steps and other stored state of removed executions with them
 - Fails pending executions of tasks the queue's workers no longer run (see [Maintenance](../scaling/maintenance.md#executions-of-removed-tasks))
 

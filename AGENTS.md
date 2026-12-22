@@ -289,6 +289,9 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 - `pgconductor.queue_stats` counts per queue from the partial indexes (`is_available`, active concurrency, `failed_at`), so its cost grows with unfinished executions, not history. It reads the time once in a materialized CTE and compares `failed_at` against a scalar subquery: a volatile `_private_current_time()` in a filter runs per row, and a joined time is no index condition
 - Available executions not yet due are `idle` when they are idle actors (`waiting_step_key = 'pgconductor.idle'`, often at `run_at = 'infinity'`) and `suspended` otherwise; a due idle actor counts as `ready`. A new kind of parked execution must be split out the same way, or it inflates `suspended`
 
+**Vacuum**
+- Every claim and settlement is a non-HOT update (both change indexed columns or the `is_available` predicate), so each execution leaves at least two dead tuples; a held MVCC horizon slows claims far more than autovacuum settings do. `docs/content/scaling/database-health.md` has the monitoring queries (no views: they are plain catalog queries)
+
 **Infinity Pattern**
 - Postgres `'infinity'::timestamptz` for indefinite waiting
 - Used when `ctx.invokeAndWait()` is called without timeout

@@ -86,6 +86,7 @@ nav = [
     { "Live Migrations" = "scaling/live-migrations.md" },
     { "Maintenance Task" = "scaling/maintenance.md" },
     { "Monitoring" = "scaling/monitoring.md" },
+    { "Database Health" = "scaling/database-health.md" },
   ]},
   { "API Reference" = [
     { "Conductor" = "api/conductor.md" },
