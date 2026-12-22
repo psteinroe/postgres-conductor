@@ -24,7 +24,11 @@ An idle actor often has no alarm and waits for a signal indefinitely, so `idle` 
 
 Each count reads a partial index, so the view stays cheap however many completed and failed executions are kept: its cost grows with the executions that have not finished yet and with the failures of the last hour. With a million executions, of which 50,000 are not finished, it reads those 50,000 rows and the last hour's failures, about 25 ms on a laptop.
 
+Claims that get slower while the backlog grows, without errors, often mean that vacuum cannot keep up: see [Database Health](database-health.md) for `pgconductor.vacuum_horizon` and `pgconductor.table_stats`.
+
 ## What's Next?
+
+- [Database Health](database-health.md) - Dead tuples, vacuum and the horizon
 
 - [Horizontal Scaling](horizontal.md) - Add more workers
 - [Maintenance Task](maintenance.md) - Database housekeeping

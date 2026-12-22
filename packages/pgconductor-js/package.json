@@ -56,7 +56,8 @@
 		"test:unit": "vitest run --project unit",
 		"test:integration": "vitest run --project integration",
 		"typecheck": "tsc --noEmit",
-		"perf": "tsx perf/run.ts"
+		"perf": "tsx perf/run.ts",
+		"perf:health": "tsx perf/queue-health.ts"
 	},
 	"devDependencies": {
 		"@opentelemetry/api": "catalog:",
