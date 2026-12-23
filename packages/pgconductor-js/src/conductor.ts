@@ -117,8 +117,19 @@ type InferMetadata<T> = T extends StandardSchemaV1<any, infer O extends object> 
 export type InvokeOptions<Metadata extends object = Payload> = {
 	/** Run no earlier than this time */
 	run_at?: Date | null;
-	/** Returns the execution that holds this key instead of starting a new one */
+	/**
+	 * One stored execution per key. A repeat updates the execution that holds it and returns its id,
+	 * unless that one is running: then it is superseded by a new one, so the task can run twice.
+	 * `onDuplicate: "keep"` never does either.
+	 */
 	dedupe_key?: string | null;
+	/**
+	 * What a repeated `dedupe_key` does to the execution that holds it. `"keep"` changes nothing,
+	 * whatever its state, and returns its id, as `ctx.invoke()` does: for work that must start once,
+	 * e.g. a redelivered webhook. Needs a `dedupe_key`; not with `throttle` or `debounce`, nor in a
+	 * batch. By default it is updated, or superseded while it runs.
+	 */
+	onDuplicate?: "keep";
 	/** At most one execution per time slot (per `dedupe_key`); later invokes in the slot return null */
 	throttle?: { seconds: number } | null;
 	/** One execution at the start of the next time slot; later invokes replace its payload */
@@ -492,11 +503,14 @@ export class Conductor<
 		task: TTask,
 		items: ({ payload: InvokePayload<Tasks, TTask> } & InvokeOptions<Metadata> & {
 				throttle?: undefined;
+				onDuplicate?: undefined;
 			})[],
 	): Promise<string[]>;
 	async invoke<const TTask extends { readonly name: string; readonly queue?: string }>(
 		task: TTask,
-		items: ({ payload: InvokePayload<Tasks, TTask> } & InvokeOptions<Metadata>)[],
+		items: ({ payload: InvokePayload<Tasks, TTask> } & InvokeOptions<Metadata> & {
+				onDuplicate?: undefined;
+			})[],
 	): Promise<(string | null)[]>;
 	async invoke<const TTask extends { readonly name: string; readonly queue?: string }>(
 		task: TTask,
@@ -526,6 +540,7 @@ export class Conductor<
 							payload: item.payload,
 							run_at: item.run_at,
 							dedupe_key: item.dedupe_key,
+							on_duplicate: item.onDuplicate,
 							throttle: item.throttle,
 							debounce: item.debounce,
 							priority: item.priority,
@@ -552,6 +567,7 @@ export class Conductor<
 					payload: payloadOrItems,
 					run_at: opts?.run_at,
 					dedupe_key: opts?.dedupe_key,
+					on_duplicate: opts?.onDuplicate,
 					throttle: opts?.throttle,
 					debounce: opts?.debounce,
 					priority: opts?.priority,

@@ -140,6 +140,7 @@ await conductor.invoke(
   { to: "user@example.com", subject: "Hello" },
   {
     dedupe_key?: string,
+    onDuplicate?: "keep", // A repeated dedupe_key leaves its execution as it is, also while it runs
     priority?: number,
     run_at?: Date,
     throttle?: { seconds: number },

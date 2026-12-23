@@ -1466,12 +1466,47 @@ export class QueryBuilder {
 		`;
 	}
 
+	/** Starts an execution unless one holds its dedupe key, which is returned as it is. */
+	private buildInvokeOnce(spec: ExecutionSpec): PendingQuery<[{ id: string | null }]> {
+		if (!spec.dedupe_key) throw new Error('onDuplicate: "keep" requires a dedupe_key');
+
+		// The conflict sets the key to itself: only an update waits for a concurrent insert of the
+		// key and returns its row
+		return this.sql<[{ id: string | null }]>`
+			insert into pgconductor._private_executions as e (
+				id, task_key, queue, payload, trace_context, metadata, run_at, dedupe_key, priority,
+				"group", on_settled
+			)
+			select
+				pgconductor._private_portable_uuidv7(),
+				${spec.task_key}::text,
+				${spec.queue}::text,
+				${spec.payload ? this.sql.json(spec.payload) : null}::jsonb,
+				${spec.trace_context ? this.sql.json(spec.trace_context) : null}::jsonb,
+				${spec.metadata ? this.sql.json(spec.metadata) : null}::jsonb,
+				coalesce(${spec.run_at ? spec.run_at.toISOString() : null}::timestamptz, pgconductor._private_current_time()),
+				${spec.dedupe_key}::text,
+				${spec.priority || 0}::integer,
+				${spec.group || null}::text,
+				${spec.on_settled ? this.sql.json(spec.on_settled) : null}::jsonb
+			from pgconductor._private_check_metadata(${spec.metadata ? this.sql.json(spec.metadata) : null}::jsonb)
+			on conflict (task_key, dedupe_key, queue) where singleton_on is null
+			do update set dedupe_key = excluded.dedupe_key
+			returning e.id
+		`;
+	}
+
 	buildInvoke(spec: ExecutionSpec): PendingQuery<[{ id: string | null }]> {
 		if (spec.throttle && spec.debounce) {
 			throw new Error("Cannot use both throttle and debounce - choose one");
 		}
 
 		const dedupe = spec.throttle || spec.debounce;
+
+		if (spec.on_duplicate === "keep") {
+			if (dedupe) throw new Error('onDuplicate: "keep" cannot be used with throttle or debounce');
+			return this.buildInvokeOnce(spec);
+		}
 
 		return this.sql<[{ id: string | null }]>`
 			select id from pgconductor.invoke(
@@ -1561,6 +1596,10 @@ export class QueryBuilder {
 
 			if (spec.debounce) {
 				throw new Error("Batch invoke only supports throttle, not debounce");
+			}
+
+			if (spec.on_duplicate) {
+				throw new Error('Batch invoke does not support onDuplicate: "keep"');
 			}
 
 			return {

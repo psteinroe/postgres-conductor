@@ -64,6 +64,8 @@ export interface ExecutionSpec {
 	payload?: Payload | null;
 	run_at?: Date | null;
 	dedupe_key?: string | null;
+	/** `invoke()` only: leave the execution holding the key as it is */
+	on_duplicate?: "keep";
 	throttle?: { seconds: number } | null;
 	debounce?: { seconds: number } | null;
 	cron_expression?: string | null;
