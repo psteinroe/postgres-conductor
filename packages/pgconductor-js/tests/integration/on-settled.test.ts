@@ -146,7 +146,7 @@ describe("onSettled", () => {
 			defaultWorker: { pollIntervalMs: 20, flushIntervalMs: 20, concurrency: 4 },
 		});
 		cleanups.push(() => orchestrator.stop());
-		// a superseded run keeps blocking its handler, which stopping waits for
+		// stopping waits for a run that still blocks
 		cleanups.push(async () => gate.resolve());
 		await conductor.ensureInstalled();
 		await orchestrator.start();
@@ -385,48 +385,31 @@ describe("onSettled", () => {
 		expect(await settledSignals(running)).toHaveLength(1);
 	});
 
-	test("a superseded execution signals failed; a dedupe key keeps the first target", async () => {
-		const { db, conductor, settled, started, openSession, row } = await setup();
-		await openSession();
-
-		const first = await conductor.invoke(
-			{ name: "run" },
-			{ mode: "block" },
-			{ onSettled: session(), dedupe_key: "same" },
-		);
-		await started.promise;
-		const second = await conductor.invoke(
-			{ name: "run" },
-			{ mode: "complete" },
-			{ onSettled: session(), dedupe_key: "same" },
-		);
-		expect(second).not.toBe(first);
-		await waitForCondition(() => settled.length === 2);
-		expect(settled.find((s) => s.executionId === first)).toMatchObject({
-			status: "failed",
-			error: "superseded by reinvoke",
-		});
-		expect(settled.find((s) => s.executionId === second)).toMatchObject({ status: "completed" });
-
-		// a pending execution holding the key keeps its target
+	test("a repeated dedupe key keeps the first target, also while the execution runs", async () => {
+		const { conductor, started, row } = await setup();
 		const later = new Date(Date.now() + 3_600_000);
-		const pending = await conductor.invoke(
-			{ name: "run" },
-			{ mode: "complete" },
-			{ onSettled: session("s1"), dedupe_key: "pending", run_at: later },
-		);
-		const again = await conductor.invoke(
-			{ name: "run" },
-			{ mode: "complete" },
-			{ onSettled: session("other"), dedupe_key: "pending", run_at: later },
-		);
-		expect(again).toBe(pending);
-		expect((await row(pending))?.on_settled).toEqual({
-			signal: { task_key: "session", queue: "default", key: "s1" },
-		});
-		const [{ count }] = await db.sql<[{ count: number }]>`
-			select count(*)::int as count from pgconductor._private_executions where on_settled is not null`;
-		expect(count).toBe(3);
+
+		for (const [mode, options] of [
+			["block", { dedupe_key: "running" }],
+			["complete", { dedupe_key: "pending", run_at: later }],
+		] as const) {
+			const first = await conductor.invoke(
+				{ name: "run" },
+				{ mode },
+				{ ...options, onSettled: session("s1") },
+			);
+			if (mode === "block") await started.promise;
+			const again = await conductor.invoke(
+				{ name: "run" },
+				{ mode },
+				{ ...options, onSettled: session("other") },
+			);
+
+			expect(again).toBe(first);
+			expect((await row(first))?.on_settled).toEqual({
+				signal: { task_key: "session", queue: "default", key: "s1" },
+			});
+		}
 	});
 
 	test("without an open execution for the key, nothing is stored and nothing starts", async () => {

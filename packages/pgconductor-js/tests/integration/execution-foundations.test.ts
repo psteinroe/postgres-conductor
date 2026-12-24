@@ -554,7 +554,7 @@ describe("execution foundations", () => {
 			failed_at: null,
 		});
 		// its result is discarded and it ends as failed, so its cancelWithParent children are
-		// cancelled with it, like those of a superseded execution
+		// cancelled with it
 		const [linked] = await db.sql<
 			[{ failed_at: Date | null; cancelled: boolean; last_error: string | null }]
 		>`

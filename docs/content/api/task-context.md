@@ -376,14 +376,14 @@ const result = await conductor.waitForResult({ name: "support-flow" }, handoffId
   the execution
 - With `onSettled: { signal: { task, key } }`, the open execution of `task` holding `key` gets a
   `pgconductor.settled` signal (`SettledSignal`: `executionId`, `taskKey`, `status`, `result`,
-  `error`) once the execution completes, fails permanently, is cancelled or is superseded, so an
+  `error`) once the execution completes, fails permanently or is cancelled, so an
   [actor](../task-execution/actors.md) learns of it without waiting; it receives the signal with
   [`ctx.onSettled()`](#ctxonsettled). See
   [Telling an Actor When It Settles](../crafting-tasks/child-invocation.md#telling-an-actor-when-it-settles).
   Set only when this call starts the execution
 - `dedupe_key` defaults to a key derived from this execution and the step name. Pass your own to
   reconnect to an execution: if one of the task already holds the key, its ID is returned with
-  `started: false`, and nothing is started, superseded or updated
+  `started: false`, and nothing is started or updated
 - The execution inherits `ctx.metadata` unless `metadata` overrides it
 - Wait for it with [`ctx.waitForResult()`](#ctxwaitforresult) or an `{ execution: id }` branch of
   `ctx.waitForAny()`, or read it by ID with `conductor.getExecution()`
@@ -424,8 +424,7 @@ if (outcome.status === "completed") {
 - Works for any execution ID, typically one started with `ctx.invoke()` or `conductor.invoke()`.
 - The task suspends until the execution settles. Whatever ends the execution wakes it in the
   same transaction: a completion, a failure after the last retry, a cancellation while pending
-  or running, being superseded by a reinvoke with the same `dedupe_key`, and the removal of a
-  pending schedule execution (`cancelled` with reason `Schedule removed`). Dropping the queue
+  or running, and the removal of a pending schedule execution (`cancelled` with reason `Schedule removed`). Dropping the queue
   of the execution does not wake it.
 - A failed or cancelled execution never fails the waiting task; the outcome is the value.
   `failed` carries the last error and `cancelled` the cancellation reason.

@@ -132,11 +132,11 @@ const intake = conductor.createTask(
 
 Both inherit the caller's [metadata](execution-metadata.md) unless `metadata` overrides it.
 
-Retrying the invoking attempt never starts a second execution, even if it crashed right after the start: the execution is deduplicated by a key derived from the caller and the step name. Pass `dedupe_key` to use your own key instead, for example to reconnect to a workflow for a conversation. If an execution of the task already holds the key, `ctx.invoke()` returns its ID with `started: false`, without starting, superseding or updating anything.
+Retrying the invoking attempt never starts a second execution, even if it crashed right after the start: the execution is deduplicated by a key derived from the caller and the step name. Pass `dedupe_key` to use your own key instead, for example to reconnect to a workflow for a conversation. If an execution of the task already holds the key, `ctx.invoke()` returns its ID with `started: false`, without starting or updating anything.
 
 ### Cancelling with the Parent
 
-Pass `cancelWithParent: true` to cancel the execution together with the caller: when the caller is cancelled, fails permanently or is [superseded](../task-execution/deduplication.md#duplicate-keys), the execution is cancelled with the same reason, whatever state it is in (pending, running or suspended in a sleep, wait or child). This applies transitively to executions it started with `cancelWithParent` and to the children it waits on:
+Pass `cancelWithParent: true` to cancel the execution together with the caller: when the caller is cancelled or fails permanently, the execution is cancelled with the same reason, whatever state it is in (pending, running or suspended in a sleep, wait or child). This applies transitively to executions it started with `cancelWithParent` and to the children it waits on:
 
 ```typescript
 const session = conductor.createTask(
@@ -187,7 +187,7 @@ The signal's payload is a `SettledSignal`:
 | `result` | Its return value when it completed, otherwise `null` |
 | `error` | Its error or cancellation reason, otherwise `null` |
 
-The execution settles when it completes, fails permanently (also as an [unregistered task](../scaling/maintenance.md)), is cancelled (pending or running, including through `cancelWithParent` or a timed-out `ctx.invokeAndWait()`), or is [superseded](../task-execution/deduplication.md#duplicate-keys) (`failed`, `superseded by reinvoke`). A retry, a sleep, a wait or an actor activation going idle does not settle it, so an invoked actor sends the signal only when it calls `ctx.complete()`.
+The execution settles when it completes, fails permanently (also as an [unregistered task](../scaling/maintenance.md)) or is cancelled (pending or running, including through `cancelWithParent` or a timed-out `ctx.invokeAndWait()`). A retry, a sleep, a wait or an actor activation going idle does not settle it, so an invoked actor sends the signal only when it calls `ctx.complete()`.
 
 The signal id is `pgconductor.settled:<execution id>`, so an execution sends it at most once, whichever paths race to end it. It goes to the open execution holding the key, like `conductor.signal({ task, key })`: when no open execution holds the key, nothing is sent and none is started. The target is set only when the call starts the execution: an execution returned for an existing `dedupe_key` keeps its own.
 

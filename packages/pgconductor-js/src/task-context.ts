@@ -239,7 +239,7 @@ export type KeyedExecution<TName extends string = string, TQueue extends string 
 
 /**
  * What Postgres Conductor does when an invoked execution settles for good: completes, fails
- * permanently, is cancelled or superseded. Activations of an actor that go idle, retries, sleeps
+ * permanently or is cancelled. Activations of an actor that go idle, retries, sleeps
  * and suspensions do not settle it. `signal` sends the open execution of `task` holding `key` a
  * `pgconductor.settled` signal (`SettledSignal`) with id `pgconductor.settled:<execution id>`; when
  * no open execution holds the key, nothing is sent and none is started.

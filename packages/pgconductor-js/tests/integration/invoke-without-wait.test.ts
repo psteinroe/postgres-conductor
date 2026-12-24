@@ -333,7 +333,7 @@ describe("ctx.invoke without waiting (Postgres integration)", () => {
 		});
 	});
 
-	test("a dedupe_key returns the execution holding it without superseding it", async () => {
+	test("a dedupe_key returns the running execution holding it", async () => {
 		const db = await child();
 		const conductor = Conductor.create({
 			sql: db.sql,

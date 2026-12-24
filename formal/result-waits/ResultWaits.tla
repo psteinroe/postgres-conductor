@@ -10,8 +10,8 @@
 (* One waiter W races its branches over the awaited executions in Awaited *)
 (* (with a deadline when HasTimeout). The awaited executions are claimed,  *)
 (* settled (completed, failed with retries, cancelled when flagged), and   *)
-(* ended by cancel_execution() (CancelSet) and invoke() superseding them   *)
-(* (SupersedeSet) concurrently with W's registration and its replays.      *)
+(* ended by cancel_execution() (CancelSet) concurrently with W's           *)
+(* registration and its replays.                                           *)
 (* Workers crash (CrashBudget): the transaction in flight rolls back and   *)
 (* stale recovery releases the execution.                                  *)
 (*                                                                         *)
@@ -21,16 +21,15 @@
 (* result_waiters, all at once (_private_lock_notifying in settlement,     *)
 (* cancel_execution's lock set), never holding part while it waits. Only   *)
 (* when settlement's snapshot showed no waiters (the race registered after *)
-(* it), and for invoke() superseding, does it lock the row and then the    *)
-(* waiter in _private_resolve_result_waits. These are separate steps; a    *)
-(* step that holds every lock it needs is atomic.                          *)
+(* it) does it lock the row and then the waiter in                         *)
+(* _private_resolve_result_waits. These are separate steps; a step that    *)
+(* holds every lock it needs is atomic.                                    *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
   Awaited,           \* the executions W races, numbered in branch order, e.g. {1, 2}
   CancelSet,         \* awaited executions cancel_execution() is called on (once each)
-  SupersedeSet,      \* awaited executions an invoke() with their dedupe key supersedes
   MaxAttempts,       \* max_attempts of the awaited task
   CrashBudget,       \* worker crashes in a behaviour
   HasTimeout,        \* the race has a timeout
@@ -45,7 +44,7 @@ Outcomes == {"completed", "failed", "cancelled"}
 \* values of winner: none yet, the timeout, or an awaited execution (branch)
 NoWinner == 0
 TimedOut == 100
-Holders == {"none", "settle", "cancel", "supersede", "race"}
+Holders == {"none", "settle", "cancel", "race"}
 
 VARIABLES
   aStatus,     \* awaited row: "pending" | "running" | an outcome (completed_at / failed_at, cancelled)
@@ -58,9 +57,6 @@ VARIABLES
   setSnap,     \* settlement snapshot: result_waiters
   setRead,     \* result_waiters settlement passes to _private_resolve_result_waits
   cancelPh,    \* cancel_execution(): "idle" | "locked" | "done"
-  supPh,       \* invoke() superseding: "idle" | "snap" | "locked" | "done"
-  supSnap,     \* superseding statement's snapshot: result_waiters
-  supRead,     \* result_waiters it passes to _private_resolve_result_waits
   lockA,       \* row lock holder of each awaited row
   lockW,       \* row lock holder of W's row: "none" | "race" | "settle" | "cancel"
   lockWFor,    \* the awaited execution whose settlement or cancel holds W's row, 0 for none
@@ -77,8 +73,8 @@ VARIABLES
   crashes
 
 vars == <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap, setRead,
-          cancelPh, supPh, supSnap, supRead, lockA, lockW, lockWFor, sub, step, rank, wStatus, race,
-          deadlineSet, expired, winner, returned, raised, crashes>>
+          cancelPh, lockA, lockW, lockWFor, sub, step, rank, wStatus, race, deadlineSet, expired,
+          winner, returned, raised, crashes>>
 
 Ended(a) == aStatus[a] \in Outcomes
 Open(a) == aStatus[a] \in {"pending", "running"}
@@ -95,8 +91,6 @@ TypeOK ==
   /\ settle \in [Awaited -> {"idle", "snap", "locked"}]
   /\ setSnap \in [Awaited -> BOOLEAN] /\ setRead \in [Awaited -> BOOLEAN]
   /\ cancelPh \in [Awaited -> {"idle", "locked", "done"}]
-  /\ supPh \in [Awaited -> {"idle", "snap", "locked", "done"}]
-  /\ supSnap \in [Awaited -> BOOLEAN] /\ supRead \in [Awaited -> BOOLEAN]
   /\ lockA \in [Awaited -> Holders]
   /\ lockW \in {"none", "race", "settle", "cancel"}
   /\ lockWFor \in Awaited \cup {0}
@@ -121,8 +115,6 @@ Init ==
   /\ settle = [a \in Awaited |-> "idle"]
   /\ setSnap = [a \in Awaited |-> FALSE] /\ setRead = [a \in Awaited |-> FALSE]
   /\ cancelPh = [a \in Awaited |-> IF a \in CancelSet THEN "idle" ELSE "done"]
-  /\ supPh = [a \in Awaited |-> IF a \in SupersedeSet THEN "idle" ELSE "done"]
-  /\ supSnap = [a \in Awaited |-> FALSE] /\ supRead = [a \in Awaited |-> FALSE]
   /\ lockA = [a \in Awaited |-> "none"]
   /\ lockW = "none" /\ lockWFor = 0
   /\ sub = [a \in Awaited |-> FALSE]
@@ -166,23 +158,23 @@ ClaimAwaited(a) ==
   /\ aStatus' = [aStatus EXCEPT ![a] = "running"]
   /\ attempts' = [attempts EXCEPT ![a] = @ + 1]
   /\ UNCHANGED <<exhausted, cancelFlag, waiting, settledAt, settle, setSnap, setRead, cancelPh,
-                 supPh, supSnap, supRead, lockA, lockW, lockWFor, sub, step, rank, wStatus, race,
-                 deadlineSet, expired, winner, returned, raised, crashes>>
+                 lockA, lockW, lockWFor, sub, step, rank, wStatus, race, deadlineSet, expired,
+                 winner, returned, raised, crashes>>
 
 \* buildReturnExecutions starts: the statement's snapshot of result_waiters.
 SettleSnapshot(a) ==
   /\ aStatus[a] = "running" /\ settle[a] = "idle"
   /\ settle' = [settle EXCEPT ![a] = "snap"]
   /\ setSnap' = [setSnap EXCEPT ![a] = waiting[a]]
-  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, setRead, cancelPh, supPh,
-                 supSnap, supRead, lockA, lockW, lockWFor, sub, step, rank, wStatus, race, deadlineSet,
-                 expired, winner, returned, raised, crashes>>
+  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, setRead, cancelPh,
+                 lockA, lockW, lockWFor, sub, step, rank, wStatus, race, deadlineSet, expired,
+                 winner, returned, raised, crashes>>
 
 \* notifying: a row whose snapshot shows result waiters goes to _private_lock_notifying, which
 \* locks it with the waiters it reads now (_private_notified_executions), all at once; then
 \* valid_results: for update of e, which re-reads the newest row (a row the snapshot showed
-\* without waiters is locked here alone). A row no longer claimed by this worker (superseded)
-\* drops out and nothing happens.
+\* without waiters is locked here alone). A row no longer claimed by this worker drops out and
+\* nothing happens.
 HoldsW(kind, a) == lockW = kind /\ lockWFor = a
 SettleTakesW(a) == LockNotifying /\ setSnap[a] /\ waiting[a]
 SettleLock(a) ==
@@ -196,9 +188,9 @@ SettleLock(a) ==
           /\ lockWFor' = IF SettleTakesW(a) THEN a ELSE lockWFor
      ELSE /\ settle' = [settle EXCEPT ![a] = "idle"]
           /\ UNCHANGED <<lockA, setRead, lockW, lockWFor>>
-  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, setSnap, cancelPh, supPh,
-                 supSnap, supRead, sub, step, rank, wStatus, race, deadlineSet, expired,
-                 winner, returned, raised, crashes>>
+  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, setSnap, cancelPh,
+                 sub, step, rank, wStatus, race, deadlineSet, expired, winner, returned, raised,
+                 crashes>>
 
 \* The rest of the statement: completed_results / permanently_failed_children (cancelled when
 \* flagged) or retried (attempts < max_attempts), and resolved_result_waits with the
@@ -224,13 +216,13 @@ SettleCommit(a, result) ==
   /\ settle' = [settle EXCEPT ![a] = "idle"]
   /\ lockA' = [lockA EXCEPT ![a] = "none"]
   /\ ReleaseW("settle", a)
-  /\ UNCHANGED <<attempts, exhausted, cancelFlag, waiting, setSnap, setRead, cancelPh, supPh, supSnap, supRead,
-                 race, deadlineSet, expired, winner, returned, raised, crashes>>
+  /\ UNCHANGED <<attempts, exhausted, cancelFlag, waiting, setSnap, setRead, cancelPh, race,
+                 deadlineSet, expired, winner, returned, raised, crashes>>
 
 \* The worker crashes: its settlement rolls back, and stale recovery
 \* (_private_remove_orchestrators) releases the row; the attempt counts, so with none left the
 \* row is marked attempts_exhausted. Its update waits for a lock another statement holds (a
-\* race, cancel or supersede), so the release follows that statement's commit.
+\* race or cancel), so the release follows that statement's commit.
 CrashAwaited(a) ==
   /\ crashes < CrashBudget
   /\ aStatus[a] = "running"
@@ -241,9 +233,8 @@ CrashAwaited(a) ==
   /\ lockA' = [lockA EXCEPT ![a] = IF @ = "settle" THEN "none" ELSE @]
   /\ ReleaseW("settle", a)
   /\ crashes' = crashes + 1
-  /\ UNCHANGED <<attempts, cancelFlag, waiting, settledAt, setSnap, setRead, cancelPh, supPh,
-                 supSnap, supRead, sub, step, rank, wStatus, race, deadlineSet, expired,
-                 winner, returned, raised>>
+  /\ UNCHANGED <<attempts, cancelFlag, waiting, settledAt, setSnap, setRead, cancelPh, sub, step,
+                 rank, wStatus, race, deadlineSet, expired, winner, returned, raised>>
 
 \* cancel_execution(): _private_lock_executions locks the row (with its graph) and the executions
 \* it notifies (_private_notified_executions: W when it is in result_waiters) all at once; the
@@ -257,9 +248,9 @@ CancelLock(a) ==
   /\ lockA' = [lockA EXCEPT ![a] = "cancel"]
   /\ lockW' = IF CancelTakesW(a) THEN "cancel" ELSE lockW
   /\ lockWFor' = IF CancelTakesW(a) THEN a ELSE lockWFor
-  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap, setRead,
-                 supPh, supSnap, supRead, sub, step, rank, wStatus, race, deadlineSet,
-                 expired, winner, returned, raised, crashes>>
+  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap,
+                 setRead, sub, step, rank, wStatus, race, deadlineSet, expired, winner, returned,
+                 raised, crashes>>
 
 \* A running execution only gets the flag; its settlement ends it. A pending one fails as
 \* cancelled (pending CTE), and _private_resolve_result_waits gets its result_waiters.
@@ -280,43 +271,8 @@ CancelBody(a) ==
   /\ cancelPh' = [cancelPh EXCEPT ![a] = "done"]
   /\ lockA' = [lockA EXCEPT ![a] = "none"]
   /\ ReleaseW("cancel", a)
-  /\ UNCHANGED <<attempts, exhausted, waiting, settle, setSnap, setRead, supPh, supSnap, supRead,
-                 race, deadlineSet, expired, winner, returned, raised, crashes>>
-
-\* invoke() with the awaited's dedupe key: the superseded CTE (locked_at is not null, for
-\* update) takes its snapshot, then locks the running row and re-reads it.
-SupersedeSnapshot(a) ==
-  /\ supPh[a] = "idle" /\ aStatus[a] = "running"
-  /\ supPh' = [supPh EXCEPT ![a] = "snap"]
-  /\ supSnap' = [supSnap EXCEPT ![a] = waiting[a]]
-  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap, setRead,
-                 cancelPh, supRead, lockA, lockW, lockWFor, sub, step, rank, wStatus, race, deadlineSet,
-                 expired, winner, returned, raised, crashes>>
-
-SupersedeLock(a) ==
-  /\ supPh[a] = "snap" /\ lockA[a] = "none"
-  /\ IF aStatus[a] = "running"
-     THEN /\ supPh' = [supPh EXCEPT ![a] = "locked"]
-          /\ lockA' = [lockA EXCEPT ![a] = "supersede"]
-          /\ supRead' = [supRead EXCEPT ![a] = IF UseLockedRow THEN waiting[a] ELSE supSnap[a]]
-     ELSE /\ supPh' = [supPh EXCEPT ![a] = "done"]
-          /\ UNCHANGED <<lockA, supRead>>
-  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap, setRead,
-                 cancelPh, supSnap, lockW, lockWFor, sub, step, rank, wStatus, race, deadlineSet, expired,
+  /\ UNCHANGED <<attempts, exhausted, waiting, settle, setSnap, setRead, race, deadlineSet, expired,
                  winner, returned, raised, crashes>>
-
-\* failed ('superseded by reinvoke') and resolved; the old worker's settlement then finds the
-\* row no longer claimed.
-SupersedeCommit(a) ==
-  /\ supPh[a] = "locked"
-  /\ supRead[a] => lockW = "none"
-  /\ aStatus' = [aStatus EXCEPT ![a] = "failed"]
-  /\ EndAt(a)
-  /\ IF supRead[a] THEN ResolveVars(a, "failed") ELSE UNCHANGED <<step, rank, sub, wStatus>>
-  /\ supPh' = [supPh EXCEPT ![a] = "done"]
-  /\ lockA' = [lockA EXCEPT ![a] = "none"]
-  /\ UNCHANGED <<attempts, exhausted, cancelFlag, waiting, settle, setSnap, setRead, cancelPh, supSnap,
-                 supRead, lockW, lockWFor, race, deadlineSet, expired, winner, returned, raised, crashes>>
 
 -----------------------------------------------------------------------------
 (* The waiter *)
@@ -326,18 +282,18 @@ ClaimWaiter ==
   /\ wStatus = "ready" \/ (wStatus = "suspended" /\ expired)
   /\ lockW = "none"
   /\ wStatus' = "running"
-  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap, setRead,
-                 cancelPh, supPh, supSnap, supRead, lockA, lockW, lockWFor, sub, step, rank, race,
-                 deadlineSet, expired, winner, returned, raised, crashes>>
+  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap,
+                 setRead, cancelPh, lockA, lockW, lockWFor, sub, step, rank, race, deadlineSet,
+                 expired, winner, returned, raised, crashes>>
 
 \* waitForAny: loadStep finds the memoized winner and returns it (a replay).
 LoadStep ==
   /\ wStatus = "running" /\ race = "idle" /\ winner /= NoWinner
   /\ wStatus' = "done"
   /\ returned' = returned \cup {winner}
-  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap, setRead,
-                 cancelPh, supPh, supSnap, supRead, lockA, lockW, lockWFor, sub, step, rank, race,
-                 deadlineSet, expired, winner, raised, crashes>>
+  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap,
+                 setRead, cancelPh, lockA, lockW, lockWFor, sub, step, rank, race, deadlineSet,
+                 expired, winner, raised, crashes>>
 
 AllAwaitedFree == \A a \in Awaited : lockA[a] = "none"
 
@@ -349,9 +305,9 @@ RaceLockAwaited ==
   /\ AllAwaitedFree
   /\ race' = "awaited"
   /\ lockA' = [a \in Awaited |-> "race"]
-  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap, setRead,
-                 cancelPh, supPh, supSnap, supRead, lockW, lockWFor, sub, step, rank, wStatus,
-                 deadlineSet, expired, winner, returned, raised, crashes>>
+  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap,
+                 setRead, cancelPh, lockW, lockWFor, sub, step, rank, wStatus, deadlineSet, expired,
+                 winner, returned, raised, crashes>>
 
 \* mutation: lock the waiter's row first
 RaceLockWaiter ==
@@ -360,9 +316,9 @@ RaceLockWaiter ==
   /\ lockW = "none"
   /\ race' = "waiter"
   /\ lockW' = "race"
-  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap, setRead,
-                 cancelPh, supPh, supSnap, supRead, lockA, lockWFor, sub, step, rank, wStatus,
-                 deadlineSet, expired, winner, returned, raised, crashes>>
+  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap,
+                 setRead, cancelPh, lockA, lockWFor, sub, step, rank, wStatus, deadlineSet, expired,
+                 winner, returned, raised, crashes>>
 
 \* The rest of _private_register_event_race, under both locks, then commit.
 \* New branches (no step, no subscription) store the outcome of an ended execution at once
@@ -411,8 +367,8 @@ RaceBody ==
   /\ race' = "idle"
   /\ lockA' = [a \in Awaited |-> IF lockA[a] = "race" THEN "none" ELSE lockA[a]]
   /\ lockW' = "none"
-  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, settledAt, settle, setSnap, setRead, cancelPh,
-                 supPh, supSnap, supRead, lockWFor, expired, crashes>>
+  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, settledAt, settle, setSnap, setRead,
+                 cancelPh, lockWFor, expired, crashes>>
 
 \* W's worker crashes (or its statement fails): the race rolls back and stale recovery
 \* releases W, which replays from the start.
@@ -424,16 +380,16 @@ CrashWaiter ==
   /\ lockA' = [a \in Awaited |-> IF lockA[a] = "race" THEN "none" ELSE lockA[a]]
   /\ lockW' = IF lockW = "race" THEN "none" ELSE lockW
   /\ crashes' = crashes + 1
-  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap, setRead,
-                 cancelPh, supPh, supSnap, supRead, lockWFor, sub, step, rank, deadlineSet, expired,
-                 winner, returned, raised>>
+  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap,
+                 setRead, cancelPh, lockWFor, sub, step, rank, deadlineSet, expired, winner,
+                 returned, raised>>
 
 \* Time passes W's deadline.
 Tick ==
   /\ HasTimeout /\ deadlineSet /\ ~expired
   /\ expired' = TRUE
-  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap, setRead,
-                 cancelPh, supPh, supSnap, supRead, lockA, lockW, lockWFor, sub, step, rank, wStatus, race,
+  /\ UNCHANGED <<aStatus, attempts, exhausted, cancelFlag, waiting, settledAt, settle, setSnap,
+                 setRead, cancelPh, lockA, lockW, lockWFor, sub, step, rank, wStatus, race,
                  deadlineSet, winner, returned, raised, crashes>>
 
 -----------------------------------------------------------------------------
@@ -443,18 +399,17 @@ Next ==
        \/ \E r \in {"completed", "failed"} : SettleCommit(a, r)
        \/ CrashAwaited(a)
        \/ CancelLock(a) \/ CancelBody(a)
-       \/ SupersedeSnapshot(a) \/ SupersedeLock(a) \/ SupersedeCommit(a)
   \/ ClaimWaiter \/ LoadStep \/ RaceLockAwaited \/ RaceLockWaiter \/ RaceBody
   \/ CrashWaiter \/ Tick
 
 \* Workers keep polling and settling, and time passes. Weak fairness suffices for the lock
 \* waits: every lock holder finishes in a bounded number of its own steps, so a lock is
-\* eventually free for good. Starting a cancel or a supersede, and crashing, are optional.
+\* eventually free for good. Starting a cancel and crashing are optional.
 Fairness ==
   /\ \A a \in Awaited :
        /\ WF_vars(ClaimAwaited(a)) /\ WF_vars(SettleSnapshot(a)) /\ WF_vars(SettleLock(a))
        /\ WF_vars(\E r \in {"completed", "failed"} : SettleCommit(a, r))
-       /\ WF_vars(CancelBody(a)) /\ WF_vars(SupersedeLock(a)) /\ WF_vars(SupersedeCommit(a))
+       /\ WF_vars(CancelBody(a))
   /\ WF_vars(ClaimWaiter) /\ WF_vars(LoadStep) /\ WF_vars(RaceLockAwaited)
   /\ WF_vars(RaceLockWaiter) /\ WF_vars(RaceBody) /\ WF_vars(Tick)
 
@@ -491,7 +446,6 @@ NeverRaises == ~raised
 NeedsWaiter(a) ==
   \/ lockA[a] = "settle" /\ settle[a] = "locked" /\ SettleNeedsW(a)
   \/ lockA[a] = "cancel" /\ CancelNeedsW(a)
-  \/ lockA[a] = "supersede" /\ supRead[a]
 NoDeadlock == ~(race = "waiter" /\ \E a \in Awaited : NeedsWaiter(a))
 
 \* Liveness: the wait settles and W is woken and returns, for good.

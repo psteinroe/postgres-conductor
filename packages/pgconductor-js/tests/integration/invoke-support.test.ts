@@ -9,7 +9,6 @@ import type { TestDatabase } from "../fixtures/test-database";
 import { TaskSchemas } from "../../src/schemas";
 import { Deferred } from "../../src/lib/deferred";
 import { DatabaseClient } from "../../src/database-client";
-import { QueryBuilder } from "../../src/query-builder";
 import { DefaultLogger } from "../../src/lib/logger";
 import { waitForCondition } from "../test-utils";
 
@@ -746,259 +745,63 @@ describe("Invoke Support", () => {
 		}
 	}, 30000);
 
-	test("dedupe_key creates new execution when existing one is locked", async () => {
-		const db = await pool.child();
-		databases.push(db);
-
-		let runCount = 0;
-
-		const taskDef = defineTask({
-			name: "locked-dedupe-task",
-			payload: z.object({ value: z.number() }),
-		});
-
-		const conductor = Conductor.create({
-			sql: db.sql,
-			tasks: TaskSchemas.fromSchema([taskDef]),
-			context: {},
-		});
-
-		const task = conductor.createTask(
-			{ name: "locked-dedupe-task" },
-			{ invocable: true },
-			async (event, _ctx) => {
-				if (event.name === "pgconductor.invoke") {
-					runCount++;
-					// Simulate slow task
-					await new Promise((r) => setTimeout(r, 500));
-				}
-			},
-		);
-
-		const orchestrator = Orchestrator.create({
-			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
-			conductor,
-			tasks: [task],
-		});
-
-		await orchestrator.start();
-
-		// First invocation
-		const id1 = await conductor.invoke(
-			{ name: "locked-dedupe-task" },
-			{ value: 1 },
-			{ dedupe_key: "locked-key" },
-		);
-
-		await waitForCondition(async () => {
-			const [execution] = await db.sql<{ locked: boolean }[]>`
-				select locked_by is not null as locked
-				from pgconductor._private_executions
-				where id = ${id1}
-			`;
-			return execution?.locked === true;
-		});
-
-		// Second invocation while first is locked - should create NEW execution
-		const id2 = await conductor.invoke(
-			{ name: "locked-dedupe-task" },
-			{ value: 2 },
-			{ dedupe_key: "locked-key" },
-		);
-
-		// Should be different IDs
-		expect(id2).not.toBe(id1);
-
-		await waitForCondition(async () => {
-			const [execution] = await db.sql<{ completed: boolean }[]>`
-				select completed_at is not null as completed
-				from pgconductor._private_executions
-				where id = ${id2}
-			`;
-			return execution?.completed === true;
-		});
-		await orchestrator.stop();
-
-		// First execution should be marked as failed (superseded)
-		const exec1 = await db.sql<
-			{
-				id: string;
-				failed_at: Date | null;
-				last_error: string | null;
-				dedupe_key: string | null;
-			}[]
-		>`
-			select id, failed_at, last_error, dedupe_key
-			from pgconductor._private_executions
-			where id = ${id1}
-		`;
-
-		expect(exec1.length).toBe(1);
-		expect(exec1[0]?.failed_at).not.toBeNull();
-		expect(exec1[0]?.last_error).toBe("superseded by reinvoke");
-		expect(exec1[0]?.dedupe_key).toBeNull();
-
-		// Second execution should have completed successfully
-		const exec2 = await db.sql<
-			{
-				id: string;
-				completed_at: Date | null;
-				payload: { value: number };
-			}[]
-		>`
-			select id, completed_at, payload
-			from pgconductor._private_executions
-			where id = ${id2}
-		`;
-
-		expect(exec2.length).toBe(1);
-		expect(exec2[0]?.completed_at).not.toBeNull();
-		expect(exec2[0]?.payload.value).toBe(2);
-
-		// Should have run twice (first was interrupted, second completed)
-		expect(runCount).toBe(2);
-	}, 10000);
-
-	test('onDuplicate: "keep" returns the execution holding the key as it is, in every state', async () => {
+	test("dedupe_key returns the running execution as it is", async () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
 			sql: db.sql,
 			tasks: TaskSchemas.fromSchema([
-				defineTask({ name: "once", payload: z.object({ state: z.string(), value: z.number() }) }),
+				defineTask({ name: "once", payload: z.object({ value: z.number() }) }),
 			]),
 			context: {},
 		});
+		const started = new Deferred<void>();
 		const gate = new Deferred<void>();
-		const ran: string[] = [];
+		const ran: number[] = [];
 		const task = conductor.createTask(
-			{ name: "once", maxAttempts: 1 },
+			{ name: "once" },
 			{ invocable: true },
-			async ({ payload: { state } }, ctx) => {
-				ran.push(state);
-				if (state === "running") await gate.promise;
-				if (state === "waiting") await ctx.waitForAny("go", { go: { signal: "go" } });
-				if (state === "sleeping") await ctx.sleep("nap", "1h");
-				if (state === "failed") throw new Error("boom");
+			async ({ payload: { value } }) => {
+				ran.push(value);
+				started.resolve();
+				await gate.promise;
 			},
 		);
 		const orchestrator = Orchestrator.create({
-			defaultWorker: { pollIntervalMs: 20, flushIntervalMs: 20, concurrency: 5 },
+			defaultWorker: { pollIntervalMs: 20, flushIntervalMs: 20, concurrency: 2 },
 			conductor,
 			tasks: [task],
 		});
-		const row = async (id: string) => {
-			const [found] = await db.sql<
-				{ status: string; payload: { value: number }; run_at: Date; priority: number }[]
-			>`
-				select payload, run_at, priority,
-					case
-						when completed_at is not null then 'completed'
-						when cancelled then 'cancelled'
-						when failed_at is not null then 'failed'
-						when locked_at is not null then 'running'
-						else 'open'
-					end as status
-				from pgconductor._private_executions where id = ${id}
-			`;
-			return found;
-		};
-		const later = new Date(Date.now() + 3_600_000);
+		const rows = () => db.sql`
+			select * from pgconductor._private_executions where task_key = 'once'
+		`;
 
 		await orchestrator.start();
 		try {
-			for (const [state, status] of [
-				["pending", "open"],
-				["running", "running"],
-				["waiting", "open"],
-				["sleeping", "open"],
-				["completed", "completed"],
-				["failed", "failed"],
-				["cancelled", "cancelled"],
-			] as const) {
-				const options = { dedupe_key: state, onDuplicate: "keep" } as const;
-				const delayed = state === "pending" || state === "cancelled";
-				const first = await conductor.invoke(
-					{ name: "once" },
-					{ state, value: 1 },
-					{ ...options, ...(delayed && { run_at: later }) },
-				);
-				if (state === "cancelled") await conductor.cancel(first);
-				if (!delayed) await waitForCondition(() => ran.includes(state));
-				await waitForCondition(async () => (await row(first))?.status === status);
-				const before = await row(first);
+			const options = { dedupe_key: "same" };
+			const first = await conductor.invoke({ name: "once" }, { value: 1 }, options);
+			await started.promise;
+			const before = await rows();
 
-				const second = await conductor.invoke(
-					{ name: "once" },
-					{ state, value: 2 },
-					{ ...options, priority: 5 },
-				);
+			const second = await conductor.invoke(
+				{ name: "once" },
+				{ value: 2 },
+				{ ...options, priority: 5 },
+			);
+			const batch = await conductor.invoke({ name: "once" }, [
+				{ payload: { value: 3 }, ...options },
+			]);
 
-				expect(second, state).toBe(first);
-				expect(await row(first), state).toEqual(before);
-			}
+			expect([second, ...batch]).toEqual([first, first]);
+			expect(await rows()).toEqual(before);
 			gate.resolve();
-			const running = await conductor.getExecution({
-				task: { name: "once" },
-				dedupeKey: "running",
-			});
-			await waitForCondition(async () => (await row(running?.id ?? ""))?.status === "completed");
-			expect(ran.toSorted()).toEqual(["completed", "failed", "running", "sleeping", "waiting"]);
+			await conductor.waitForResult(first, { pollIntervalMs: 10 });
+			expect(ran).toEqual([1]);
 		} finally {
 			gate.resolve();
 			await orchestrator.stop();
 		}
-	}, 30000);
-
-	test('concurrent invokes with onDuplicate: "keep" start one execution', async () => {
-		const db = await pool.child();
-		databases.push(db);
-		const conductor = Conductor.create({ sql: db.sql, context: {} });
-		await conductor.ensureInstalled();
-
-		// The first one's insert is not committed yet when the second one meets it
-		const spec = {
-			task_key: "once",
-			queue: "default",
-			dedupe_key: "same",
-			on_duplicate: "keep",
-		} as const;
-		const starter = postgres(db.url, { max: 1 });
-		const repeater = postgres(db.url, { max: 1 });
-		const client = new DatabaseClient({ sql: repeater, logger: new DefaultLogger() });
-		try {
-			await starter`begin`;
-			const [first] = await new QueryBuilder(starter).buildInvoke(spec);
-			const repeat = client.invoke(spec);
-			await waitForCondition(async () => {
-				const [blocked] = await db.sql<[{ count: number }]>`
-					select count(*)::int as count from pg_stat_activity
-					where datname = current_database() and wait_event_type = 'Lock'
-				`;
-				return blocked.count === 1;
-			});
-			await starter`commit`;
-
-			expect(await repeat).toBe(first.id);
-		} finally {
-			await Promise.all([starter.end(), repeater.end()]);
-		}
 	}, 10000);
-
-	test('onDuplicate: "keep" needs a dedupe_key of its own, one invoke at a time', async () => {
-		const db = await pool.child();
-		databases.push(db);
-		const conductor = Conductor.create({ sql: db.sql, context: {} });
-		const spec = { task_key: "once", queue: "default", on_duplicate: "keep" } as const;
-
-		await expect(conductor.db.invoke(spec)).rejects.toThrow("requires a dedupe_key");
-		await expect(
-			conductor.db.invoke({ ...spec, dedupe_key: "a", throttle: { seconds: 60 } }),
-		).rejects.toThrow("cannot be used with throttle or debounce");
-		await expect(conductor.db.invokeBatch([{ ...spec, dedupe_key: "a" }])).rejects.toThrow(
-			"Batch invoke does not support",
-		);
-	});
 
 	test("dedupe_key debounce pattern - multiple rapid invocations", async () => {
 		const db = await pool.child();
@@ -1084,7 +887,7 @@ describe("Invoke Support", () => {
 	}, 10000);
 
 	test.each(["invoke", "invokeBatch"] as const)(
-		"%s supersedes an execution claimed while it waits",
+		"%s returns an execution claimed while it waits as it is",
 		async (method) => {
 			const db = await pool.child();
 			databases.push(db);
@@ -1113,7 +916,7 @@ describe("Invoke Support", () => {
 					set locked_by = ${orchestrator.id}::uuid, locked_at = now()
 					where id = ${first}::uuid
 				`;
-				const reinvoke =
+				const repeat =
 					method === "invoke"
 						? client.invoke({ ...spec, payload: { value: 2 } })
 						: client.invokeBatch([{ ...spec, payload: { value: 2 } }]).then(([id]) => id);
@@ -1125,24 +928,18 @@ describe("Invoke Support", () => {
 					return blocked.count === 1;
 				});
 				await worker`commit`;
-				second = await reinvoke;
+				second = await repeat;
 			} finally {
 				await Promise.all([worker.end(), invoker.end()]);
 			}
 
-			expect(second).not.toBe(first);
+			expect(second).toBe(first);
 			const rows = await db.sql`
 				select id, payload, dedupe_key, last_error from pgconductor._private_executions
 				order by created_at, id
 			`;
 			expect([...rows]).toEqual([
-				{
-					id: first,
-					payload: { value: 1 },
-					dedupe_key: null,
-					last_error: "superseded by reinvoke",
-				},
-				{ id: second, payload: { value: 2 }, dedupe_key: "race-key", last_error: null },
+				{ id: first, payload: { value: 1 }, dedupe_key: "race-key", last_error: null },
 			]);
 		},
 		15000,

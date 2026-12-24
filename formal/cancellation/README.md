@@ -51,9 +51,8 @@ locking, not delivery.
 
 **Orphans:** a child that completed after its parent stopped waiting fails in `orphaned_children`
 with "Parent timed out before child completed". It now cascades to its linked children like
-`terminal_failures`. Its result is discarded and it ends as failed, as a superseded execution does,
-and superseding cancels the linked children too. The model counts orphans as terminal for the
-cascade.
+`terminal_failures`. Its result is discarded and it ends as failed. The model counts orphans as
+terminal for the cascade.
 
 ## Model
 
@@ -158,8 +157,7 @@ locked rows itself with `for update nowait` in a savepoint.
 
 ## Left out
 
-- `drop_queue()`, `signal_with_start()`, `invoke()` superseding, schedule removal, event dispatch
-  and listens. These take locks on other paths, and the last three also notify.
+- `drop_queue()`, `signal_with_start()`, schedule removal, event dispatch and listens. These take locks on other paths, and the last three also notify.
 - Result waiters of failed ancestors (only `onSettled` is modelled for `g`). They are locked by the
   same function.
 - Postgres's deadlock detector and `DatabaseClient` retries. The model reports the cycle instead of

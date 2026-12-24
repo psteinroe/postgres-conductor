@@ -2,8 +2,8 @@
 // orchestrator and calls ctx.waitForAny() over two awaited executions (branches b1 and b2, the
 // model's 1 and 2). The awaited executions are driven like a worker would, through the real
 // DatabaseClient: claims (getExecutions) and settlements (returnExecutions) under an orchestrator
-// registered for each, cancel_execution(), invoke() superseding with their dedupe key, and stale
-// recovery (_private_remove_orchestrators) for a crash.
+// registered for each, cancel_execution(), and stale recovery (_private_remove_orchestrators) for a
+// crash.
 //
 // One driver per action forces that step (tests/formal/control.ts): W's claims pass a valve, its
 // handler waits on a gate before it calls waitForAny(), and RaceLockAwaited holds W's row lock,
@@ -11,9 +11,9 @@
 // releases it. A settlement whose snapshot the model takes before such a race (SettleSnapshot
 // before RaceLockAwaited) runs in a transaction of the test's own while the race holds the
 // awaited row, so its snapshot predates the race's commit and its lock follows it; it commits at
-// SettleCommit. Other statements run at the step that commits them (SettleCommit, CancelBody,
-// SupersedeCommit): their snapshot and lock steps change nothing the model observes, and the model
-// lets nothing else take the row in between. Tick moves W's deadline (expires_at, and run_at of
+// SettleCommit. Other statements run at the step that commits them (SettleCommit, CancelBody):
+// their snapshot and lock steps change nothing the model observes, and the model lets nothing else
+// take the row in between. Tick moves W's deadline (expires_at, and run_at of
 // the suspended W) into the past instead of moving the clock. After each step the test reads the
 // observed variables on a connection of its own, in one snapshot, so observations are in commit
 // order.
@@ -210,7 +210,7 @@ function at(value: TlaValue | undefined, a: A): unknown {
 
 // The settlement of `a` whose snapshot the model takes before the race at `index` locks the
 // awaited rows, and whose lock follows the race's commit: the SettleCommit it ends with, or null
-// when it never locks the row (superseded or crashed first).
+// when it never locks the row (it crashed first).
 function earlySettlement(
 	steps: Step[],
 	index: number,
@@ -468,17 +468,6 @@ describe("ResultWaits", () => {
 			CancelLock: async () => {},
 			CancelBody: async ({ params: [p] }) => {
 				await client.cancelExecution(ids[awaitedParam(p)]);
-			},
-			SupersedeSnapshot: async () => {},
-			SupersedeLock: async () => {},
-			SupersedeCommit: async ({ params: [p] }) => {
-				const a = awaitedParam(p);
-				await client.invoke({
-					task_key: "awaited",
-					queue: queueOf(a),
-					payload: {},
-					dedupe_key: `a${a}`,
-				});
 			},
 			ClaimWaiter: claimWaiter,
 			// the race locks the awaited rows and waits for W's row, which the test holds. A
@@ -761,7 +750,7 @@ describe("ResultWaits", () => {
 			const behaviors = [...replayable.slice(0, 4), ...early.slice(0, 2)];
 			const labels = behaviors.map((steps) => steps.map(stepLabel).join(" ")).join("\n");
 			expect(behaviors).toHaveLength(6);
-			for (const action of ["CrashAwaited", "SupersedeCommit", "CancelBody", "Tick"]) {
+			for (const action of ["CrashAwaited", "CancelBody", "Tick"]) {
 				expect(labels).toContain(action);
 			}
 
@@ -814,11 +803,7 @@ function earlyStarts(steps: Step[]): A[] | null {
 				(step.action === "SettleLock" && a === open.a) ||
 				step.action === "SettleSnapshot" ||
 				step.action === "ClaimAwaited" ||
-				((step.action === "CancelLock" ||
-					step.action === "SupersedeSnapshot" ||
-					step.action === "SupersedeLock" ||
-					step.action === "CrashAwaited") &&
-					a !== open.a);
+				((step.action === "CancelLock" || step.action === "CrashAwaited") && a !== open.a);
 			if (!allowed) return null;
 		}
 		if (open && i === open.commit) now.open = null;
