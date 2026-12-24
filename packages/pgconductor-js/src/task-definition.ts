@@ -234,7 +234,7 @@ export const SETTLED_SIGNAL = "pgconductor.settled";
 export type SettledSignal<TResult = JsonValue> = {
 	executionId: string;
 	taskKey: string;
-	/** `failed` covers permanent failures and superseded executions */
+	/** `failed` is a permanent failure */
 	status: "completed" | "failed" | "cancelled";
 	/** Return value of a completed execution, null otherwise */
 	result: TResult | null;

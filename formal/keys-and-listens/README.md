@@ -140,6 +140,6 @@ The code took no step the models forbid.
 Signal delivery and settlement after a signal is stored (see `formal/signals`); listens that
 change between the statements (replaced or removed by `ctx.unlisten()`); several events and their
 order; filters (every listen matches the event); non-exclusive listens; `onSettled` targets, which
-take no key lock; `invoke()` superseding; the `queue` and `task` dimensions (one of each).
+take no key lock; the `queue` and `task` dimensions (one of each).
 
 Last checked against the code at f3d202d.

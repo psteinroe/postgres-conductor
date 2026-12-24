@@ -152,7 +152,7 @@ await conductor.invoke(
 
 Returns the execution ID, or `null` when `throttle` finds its time slot taken (see [Deduplication](../task-execution/deduplication.md)); only an invoke with `throttle` is typed `string | null`.
 
-`onSettled: { signal }` sends the open execution of the task holding `key` a `pgconductor.settled` signal (`SettledSignal`) once the execution completes, fails permanently, is cancelled or is superseded; see [Telling an Actor When It Settles](../crafting-tasks/child-invocation.md#telling-an-actor-when-it-settles). It applies only when the call starts the execution. Batch items take it too.
+`onSettled: { signal }` sends the open execution of the task holding `key` a `pgconductor.settled` signal (`SettledSignal`) once the execution completes, fails permanently or is cancelled; see [Telling an Actor When It Settles](../crafting-tasks/child-invocation.md#telling-an-actor-when-it-settles). It applies only when the call starts the execution. Batch items take it too.
 
 **Batch invocation:**
 

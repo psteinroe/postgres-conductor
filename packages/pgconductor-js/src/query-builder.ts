@@ -1304,7 +1304,7 @@ export class QueryBuilder {
 					)))
 					from (
 						select execution_id, failure_error as reason from terminal_failures
-						-- an orphan's result is discarded and it fails, like a superseded execution
+						-- an orphan's result is discarded and it fails
 						union all
 						select id, 'Parent timed out before child completed' from orphaned_children
 					) t

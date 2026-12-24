@@ -29,8 +29,10 @@ What a repeated invoke does depends on the execution that holds the key:
 | Existing execution | Result |
 |--------------------|--------|
 | Waiting to run | Its payload, `run_at`, `priority` and `group` are replaced. The same ID is returned. A sleeping execution resumes right away with the new payload. One waiting on a child or an event keeps waiting, and continues with the new payload. |
-| Running | It is superseded: marked failed with `superseded by reinvoke`, and a new execution is created with the new payload. The running handler is not stopped, but its result is discarded. Executions it started with `cancelWithParent` are cancelled. |
+| Running | Nothing changes. The same ID is returned, and the new payload is dropped. |
 | Completed or failed | Nothing runs. Its stored payload is replaced and the same ID is returned. |
+
+To act on newer data that arrives during a run, use [`debounce`](#throttle-and-debounce) or signal an [actor](actors.md).
 
 A key stays taken as long as its execution is stored. Once [retention](../crafting-tasks/retention.md) removes a completed or failed execution, the next invoke with that key creates a new execution.
 
@@ -74,7 +76,7 @@ await conductor.invoke(
 );
 ```
 
-A redelivery after the webhook was processed is ignored. A redelivery that arrives while it is still running starts a new execution, so the handler can still run twice. Steps do not help here, because each execution has its own steps. Make the side effects idempotent, for example with an idempotency key derived from `event.id`.
+A redelivery never starts a second execution, whether the webhook is still waiting, running or already processed. A failed attempt is still [retried](retries.md), so put side effects in steps.
 
 ## Throttle and Debounce
 
@@ -87,10 +89,10 @@ await conductor.invoke({ name: "sync-customer" }, { customerId }, {
 });
 ```
 
-- `throttle`: the first invoke in a slot creates an execution. Later invokes in that slot return `null` while it is pending or running (a batch returns `null` in that item's place); it is never superseded.
+- `throttle`: the first invoke in a slot creates an execution. Later invokes in that slot return `null` while it is pending or running (a batch returns `null` in that item's place).
 - `debounce`: the execution runs at the start of the next slot. Later invokes before then replace its payload and return the same ID.
 
-A slot is free again once its execution completed, failed or was cancelled. Keys of throttled and debounced invokes are separate from the same key used without them: an ordinary invoke never updates or supersedes a throttled or debounced execution, and a throttled or debounced execution that is still stored does not block its key in a later slot.
+A slot is free again once its execution completed, failed or was cancelled. Keys of throttled and debounced invokes are separate from the same key used without them: an ordinary invoke never updates a throttled or debounced execution, and a throttled or debounced execution that is still stored does not block its key in a later slot.
 
 ## Events
 

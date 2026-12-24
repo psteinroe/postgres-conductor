@@ -648,7 +648,7 @@ describe("Cron Scheduling", () => {
 		await db.destroy();
 	}, 30000);
 
-	test("a retried next-occurrence scheduling does not supersede the running occurrence", async () => {
+	test("a retried next-occurrence scheduling leaves the running occurrence as it is", async () => {
 		const db = await pool.child();
 		const started: string[] = [];
 		const nextStarted = new Deferred<void>();

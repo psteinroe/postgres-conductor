@@ -1079,32 +1079,6 @@ describe("Cancellation Support", () => {
 		expect(count).toBe(0);
 	}, 15000);
 
-	test("superseding a running execution honors remove_on_fail_days = 0", async () => {
-		const db = await pool.child();
-		databases.push(db);
-		await installSchema(db);
-		await db.sql`
-			insert into pgconductor._private_tasks (key, queue, remove_on_fail_days)
-			values ('workflow-task', 'default', 0)
-		`;
-		const [orchestrator] = await db.sql<[{ id: string }]>`
-			insert into pgconductor._private_orchestrators default values returning id
-		`;
-		const spec = { task_key: "workflow-task", queue: "default", payload: {}, dedupe_key: "key" };
-
-		const first = await db.client.invoke(spec);
-		await db.sql`update pgconductor._private_executions set locked_by = ${orchestrator.id}::uuid, locked_at = now()`;
-		const [second] = await db.client.invokeBatch([spec]);
-		await db.sql`update pgconductor._private_executions set locked_by = ${orchestrator.id}::uuid, locked_at = now()`;
-		const third = await db.client.invoke(spec);
-
-		expect(new Set([first, second, third]).size).toBe(3);
-		const remaining = await db.sql<{ is_third: boolean }[]>`
-			select id = ${third}::uuid as is_third from pgconductor._private_executions
-		`;
-		expect(remaining.map((r) => r.is_third)).toEqual([true]);
-	}, 15000);
-
 	test("a cancelled execution cannot suspend or invoke a child", async () => {
 		const db = await pool.child();
 		databases.push(db);

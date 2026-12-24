@@ -182,45 +182,6 @@ describe("cancellation cascades (Postgres integration)", () => {
 		expect(await ending(db.sql, G)).toEqual({ failed: true, cancelled: true });
 	});
 
-	// Reinvoking a deduped parent supersedes its running attempt, which releases the claim, so
-	// neither that attempt's settlement nor a later cancel can cascade to the children
-	for (const removeOnFailDays of [null, 0]) {
-		for (const childState of ["pending", "suspended"] as const) {
-			test(`superseding a parent cancels its ${childState} linked child (removeOnFail ${removeOnFailDays})`, async () => {
-				const db = await database(removeOnFailDays);
-				const P = await insertExecution(db.sql, {
-					task_key: "parent",
-					dedupe_key: "k",
-					locked_by: ORCH_A,
-					claim_token: crypto.randomUUID(),
-				});
-				const C = await insertExecution(db.sql, {
-					task_key: "linked",
-					parent_execution_id: P,
-					cancel_with_parent: true,
-					...(childState === "suspended" ? { waiting_step_key: "forever", suspended: true } : {}),
-				});
-
-				const [reinvoked] = await db.sql<[{ id: string }]>`
-					select id from pgconductor.invoke(p_task_key := 'parent', p_dedupe_key := 'k')
-				`;
-				expect(reinvoked.id).not.toBe(P);
-				expect((await getExecution(db.sql, P))?.last_error || "removed").toMatch(
-					removeOnFailDays === 0 ? "removed" : "superseded by reinvoke",
-				);
-
-				const child = await getExecution(db.sql, C);
-				expect(
-					child ? { cancelled: child.cancelled, last_error: child.last_error } : "removed",
-				).toEqual(
-					removeOnFailDays === 0
-						? "removed"
-						: { cancelled: true, last_error: "superseded by reinvoke" },
-				);
-			});
-		}
-	}
-
 	test("an invokeAndWait timeout cancels the awaited child with its children", async () => {
 		const db = await database();
 		const tokenP = crypto.randomUUID();

@@ -706,30 +706,6 @@ describe("ctx.waitForResult and execution branches (Postgres integration)", () =
 		expect(outcomes).toEqual([{ status: "completed", result: { doubled: 4 } }]);
 	});
 
-	test("an execution superseded by a reinvoke resolves the wait as failed", async () => {
-		const database = await db();
-		const conductor = await setup(database, { waiter: async () => {} });
-		await stopOrchestrators();
-		const workId = await conductor.invoke({ name: "work" }, { value: 1 }, { dedupe_key: "same" });
-		await database.client.getExecutions({
-			orchestratorId: await database.registerOrchestrator(),
-			queueName: "default",
-			batchSize: 10,
-			taskKeys: ["work"],
-		});
-		const waiterId = await suspendWaiter(database, conductor, workId);
-
-		await conductor.invoke({ name: "work" }, { value: 2 }, { dedupe_key: "same" });
-
-		expect(await woken(database, waiterId)).toEqual({
-			result: {
-				status: "resolved",
-				outcome: { status: "failed", error: "superseded by reinvoke" },
-			},
-			due: true,
-		});
-	});
-
 	test("a pending child cancelled when its parent's wait times out resolves the wait", async () => {
 		const database = await db();
 		const conductor = await setup(database, { waiter: async () => {} });

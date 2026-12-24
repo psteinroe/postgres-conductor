@@ -117,7 +117,10 @@ type InferMetadata<T> = T extends StandardSchemaV1<any, infer O extends object> 
 export type InvokeOptions<Metadata extends object = Payload> = {
 	/** Run no earlier than this time */
 	run_at?: Date | null;
-	/** Returns the execution that holds this key instead of starting a new one */
+	/**
+	 * Returns the execution that holds this key instead of starting a new one. One that waits to run
+	 * gets the new payload and options; a running one is left as it is
+	 */
 	dedupe_key?: string | null;
 	/** At most one execution per time slot (per `dedupe_key`); later invokes in the slot return null */
 	throttle?: { seconds: number } | null;
