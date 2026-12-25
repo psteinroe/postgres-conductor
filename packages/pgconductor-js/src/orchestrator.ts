@@ -361,11 +361,12 @@ export class Orchestrator {
 		signal: AbortSignal,
 		registrationSentAt: number,
 	): Promise<void> {
-		const maxCycleMs = this.staleAfterMs / 3;
+		// Whole milliseconds, as AbortSignal.timeout() takes no others
+		const maxCycleMs = Math.floor(this.staleAfterMs / 3);
 		// Registration heartbeated. Null after a failed heartbeat
 		let liveSince: number | null = Date.now();
 		let previousSentAt = registrationSentAt;
-		let lastSucceededAt = registrationSentAt;
+		let lastSucceededAt = Date.now();
 		while (true) {
 			await waitFor(this.heartbeatIntervalMs, { signal });
 			if (signal.aborted) return;
@@ -392,7 +393,7 @@ export class Orchestrator {
 					this.logger.info(`Received shutdown signal: ${heartbeat.shutdown_reason}`);
 					this.signalShutdown(heartbeat.shutdown_reason);
 				}
-				lastSucceededAt = sentAt;
+				lastSucceededAt = Date.now();
 			} catch (err) {
 				if (signal.aborted) return;
 				liveSince = null;

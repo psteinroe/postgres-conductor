@@ -610,6 +610,8 @@ export class DatabaseClient {
 	): Promise<{ shutdown_reason: ShutdownReason | null } | undefined> {
 		const [row] = await this.query(() => this.builder.buildOrchestratorHeartbeat(args), {
 			label: "orchestratorHeartbeat",
+			// The orchestrator logs it, at the level its last success calls for
+			expectError: true,
 			...opts,
 		});
 		return row;

@@ -12,6 +12,7 @@ import postgres from "postgres";
 
 let pool: TestDatabasePool;
 const databases: TestDatabase[] = [];
+const orchestrators: Orchestrator[] = [];
 
 beforeAll(async () => {
 	pool = await TestDatabasePool.create();
@@ -20,6 +21,8 @@ beforeAll(async () => {
 afterEach(async () => {
 	vi.useRealTimers();
 	vi.restoreAllMocks();
+	await Promise.all(orchestrators.map((orch) => orch.stop()));
+	orchestrators.length = 0;
 	await Promise.all(databases.map((db) => db.destroy()));
 	databases.length = 0;
 });
@@ -822,26 +825,25 @@ async function startLogged() {
 	});
 	await conductor.ensureInstalled();
 	const orch = Orchestrator.create({ conductor, heartbeatIntervalMs: 50, staleAfterMs: 1000 });
+	orchestrators.push(orch);
 	await orch.start();
 	const levels = (message: string) => logs.filter((l) => l.message === message).map((l) => l.level);
-	return { orch, logs, levels };
+	return { logs, levels };
 }
 
 test("a heartbeat that fails once is a warning", async () => {
 	const heartbeat = vi.spyOn(DatabaseClient.prototype, "orchestratorHeartbeat");
-	const { orch, levels } = await startLogged();
+	const { levels } = await startLogged();
 
 	heartbeat.mockRejectedValueOnce(new Error("the database is shutting down"));
 	await vi.waitFor(() => expect(levels("Heartbeat error:")).toHaveLength(1), 5000);
 	// Beyond the stale age, with heartbeats that succeed
 	await new Promise((resolve) => setTimeout(resolve, 1200));
 	expect(levels("Heartbeat error:")).toEqual(["warn"]);
-
-	await orch.stop();
 });
 
 test("heartbeats that keep failing are errors from the stale age on", async () => {
-	const { orch, logs } = await startLogged();
+	const { logs } = await startLogged();
 
 	const failingSince = performance.now();
 	vi.spyOn(DatabaseClient.prototype, "orchestratorHeartbeat").mockRejectedValue(
@@ -856,18 +858,15 @@ test("heartbeats that keep failing are errors from the stale age on", async () =
 	expect(logs.slice(firstError).every((l) => l.level === "error")).toBe(true);
 	// The last heartbeat that succeeded was sent up to an interval before
 	expect((logs[firstError]?.at || 0) - failingSince).toBeGreaterThan(800);
-
-	await orch.stop();
 });
 
 test("a failed stale recovery is an error, though heartbeats succeed", async () => {
-	vi.spyOn(DatabaseClient.prototype, "recoverStaleOrchestrators").mockRejectedValue(
-		new Error("permission denied"),
-	);
-	const { orch, levels } = await startLogged();
+	const recover = vi
+		.spyOn(DatabaseClient.prototype, "recoverStaleOrchestrators")
+		.mockRejectedValue(new Error("permission denied"));
+	const { levels } = await startLogged();
 
 	await vi.waitFor(() => expect(levels("Stale recovery error:")).toEqual(["error"]), 5000);
+	expect(recover).toHaveBeenCalledTimes(1);
 	expect(levels("Heartbeat error:")).toEqual([]);
-
-	await orch.stop();
 });
