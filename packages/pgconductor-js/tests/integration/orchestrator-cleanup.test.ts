@@ -629,6 +629,7 @@ test("an orchestrator recovered as stale aborts its running handlers and stops",
 	}
 	expect(handlerAborted.isSettled).toBe(true);
 	expect(orch.isStopped).toBe(true);
+	expect(orch.info.stopReason).toBe("recovered_as_stale");
 });
 
 test.each(["stop()", "a shutdown signal"])(
@@ -673,6 +674,8 @@ test.each(["stop()", "a shutdown signal"])(
 		}
 		await advance(db, 10_000);
 		expect(orch.isShuttingDown).toBe(true);
+		// The first reason is kept
+		if (trigger !== "stop()") orch.stop();
 
 		const lastHeartbeat = async () => {
 			const [row] = await db.sql<{ last_heartbeat_at: Date }[]>`
@@ -705,6 +708,9 @@ test.each(["stop()", "a shutdown signal"])(
 		const stopDeadline = performance.now() + 10_000;
 		while (!orch.isStopped && performance.now() < stopDeadline) await advance(db, 1000);
 		await orch.stopped;
+		expect(orch.info.stopReason).toBe(
+			trigger === "stop()" ? "stop_requested" : "breaking_migration",
+		);
 
 		const rows = await db.sql`
 			select id from pgconductor._private_orchestrators where id = ${orch.info.id}::uuid
@@ -781,4 +787,87 @@ test("heartbeats keep running while handlers hold every pool connection", async 
 	finishHandler.resolve();
 	await orch.stop();
 	expect(after).toBeGreaterThan(before);
+});
+
+test("an orchestrator stopped by a newer migration says so", async () => {
+	const db = await pool.child();
+	databases.push(db);
+
+	const conductor = Conductor.create({ sql: db.sql, context: {} });
+	await conductor.ensureInstalled();
+	const orch = Orchestrator.create({ conductor, heartbeatIntervalMs: 50, staleAfterMs: 1000 });
+	await orch.start();
+	expect(orch.info.stopReason).toBeUndefined();
+
+	await db.sql`
+		insert into pgconductor.schema_migrations (version, name)
+		values (${orch.info.migrationNumber + 1}, 'newer')
+	`;
+	await orch.stopped;
+	expect(orch.info.stopReason).toBe("newer_migration_detected");
+});
+
+/** An orchestrator that heartbeats every 50 ms, is stale after a second, and what it logs. */
+async function startLogged() {
+	const db = await pool.child();
+	databases.push(db);
+	const logs: { level: "warn" | "error"; message: unknown; at: number }[] = [];
+	const record = (level: "warn" | "error") => (message: unknown) => {
+		logs.push({ level, message, at: performance.now() });
+	};
+	const conductor = Conductor.create({
+		sql: db.sql,
+		context: {},
+		logger: { debug() {}, info() {}, warn: record("warn"), error: record("error") },
+	});
+	await conductor.ensureInstalled();
+	const orch = Orchestrator.create({ conductor, heartbeatIntervalMs: 50, staleAfterMs: 1000 });
+	await orch.start();
+	const levels = (message: string) => logs.filter((l) => l.message === message).map((l) => l.level);
+	return { orch, logs, levels };
+}
+
+test("a heartbeat that fails once is a warning", async () => {
+	const heartbeat = vi.spyOn(DatabaseClient.prototype, "orchestratorHeartbeat");
+	const { orch, levels } = await startLogged();
+
+	heartbeat.mockRejectedValueOnce(new Error("the database is shutting down"));
+	await vi.waitFor(() => expect(levels("Heartbeat error:")).toHaveLength(1), 5000);
+	// Beyond the stale age, with heartbeats that succeed
+	await new Promise((resolve) => setTimeout(resolve, 1200));
+	expect(levels("Heartbeat error:")).toEqual(["warn"]);
+
+	await orch.stop();
+});
+
+test("heartbeats that keep failing are errors from the stale age on", async () => {
+	const { orch, logs } = await startLogged();
+
+	const failingSince = performance.now();
+	vi.spyOn(DatabaseClient.prototype, "orchestratorHeartbeat").mockRejectedValue(
+		new Error("the database is shutting down"),
+	);
+	await vi.waitFor(() => {
+		expect(logs.filter((l) => l.level === "error").length).toBeGreaterThan(2);
+	}, 5000);
+	const firstError = logs.findIndex((l) => l.level === "error");
+	expect(firstError).toBeGreaterThan(0);
+	expect(logs.slice(0, firstError).every((l) => l.level === "warn")).toBe(true);
+	expect(logs.slice(firstError).every((l) => l.level === "error")).toBe(true);
+	// The last heartbeat that succeeded was sent up to an interval before
+	expect((logs[firstError]?.at || 0) - failingSince).toBeGreaterThan(800);
+
+	await orch.stop();
+});
+
+test("a failed stale recovery is an error, though heartbeats succeed", async () => {
+	vi.spyOn(DatabaseClient.prototype, "recoverStaleOrchestrators").mockRejectedValue(
+		new Error("permission denied"),
+	);
+	const { orch, levels } = await startLogged();
+
+	await vi.waitFor(() => expect(levels("Stale recovery error:")).toEqual(["error"]), 5000);
+	expect(levels("Heartbeat error:")).toEqual([]);
+
+	await orch.stop();
 });

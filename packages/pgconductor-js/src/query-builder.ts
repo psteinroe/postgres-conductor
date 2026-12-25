@@ -353,6 +353,9 @@ export type RegisterEventRaceArgs = {
 	deliveringSignalId: string | null;
 };
 
+/** Why the database tells an orchestrator to stop */
+export type ShutdownReason = "breaking_migration" | "newer_migration_detected";
+
 export class QueryBuilder {
 	// A transaction's sql builds the same queries, e.g. to claim and settle in one transaction
 	constructor(private readonly sql: Sql | TransactionSql) {}
@@ -361,8 +364,8 @@ export class QueryBuilder {
 		orchestratorId,
 		version,
 		migrationNumber,
-	}: RegisterOrchestratorArgs): PendingQuery<[{ shutdown_reason: string | null }]> {
-		return this.sql<[{ shutdown_reason: string | null }]>`
+	}: RegisterOrchestratorArgs): PendingQuery<[{ shutdown_reason: ShutdownReason | null }]> {
+		return this.sql<[{ shutdown_reason: ShutdownReason | null }]>`
 			insert into pgconductor._private_orchestrators as o (
 				id,
 				version,
@@ -389,8 +392,8 @@ export class QueryBuilder {
 	/** Update only: no row is returned once the orchestrator was recovered as stale */
 	buildOrchestratorHeartbeat({
 		orchestratorId,
-	}: OrchestratorHeartbeatArgs): PendingQuery<{ shutdown_reason: string | null }[]> {
-		return this.sql<{ shutdown_reason: string | null }[]>`
+	}: OrchestratorHeartbeatArgs): PendingQuery<{ shutdown_reason: ShutdownReason | null }[]> {
+		return this.sql<{ shutdown_reason: ShutdownReason | null }[]>`
 			update pgconductor._private_orchestrators o
 			set last_heartbeat_at = clock_timestamp()
 			where o.id = ${orchestratorId}::uuid

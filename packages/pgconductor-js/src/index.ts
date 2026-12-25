@@ -9,7 +9,7 @@ export type {
 	WaitForResultOptions,
 } from "./conductor.js";
 export { Orchestrator } from "./orchestrator.js";
-export type { OrchestratorOptions } from "./orchestrator.js";
+export type { OrchestratorOptions, StopReason } from "./orchestrator.js";
 export type { WorkerConfig } from "./worker.js";
 export { Task } from "./task.js";
 export type {
