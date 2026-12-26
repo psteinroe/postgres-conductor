@@ -115,6 +115,15 @@ await orchestrator.stopped;
 await conductor.close();
 ```
 
+An orchestrator also stops by itself. `orchestrator.info.stopReason` says why, so an application can tell a stop it expects, such as a deploy with a new migration, from one it does not:
+
+- `"stop_requested"`: `stop()` or a process signal
+- `"breaking_migration"`: a newer version waits for this orchestrator to stop before it applies a breaking migration
+- `"newer_migration_detected"`: a newer version applied a migration
+- `"recovered_as_stale"`: another orchestrator found its heartbeats missing for `staleAfterMs` and released its executions
+
+The first reason is kept, also after the orchestrator stopped, until it is started again. It is `undefined` before a shutdown starts and when `drain()` finished by itself. When the orchestrator fails, `stopped` rejects.
+
 ## orchestrator.info
 
 Access orchestrator state:
@@ -123,6 +132,7 @@ Access orchestrator state:
 orchestrator.info.id              // Orchestrator ID (UUID)
 orchestrator.info.isRunning       // boolean
 orchestrator.info.shutdownSignal  // boolean, true once shutdown started
+orchestrator.info.stopReason      // why it shut down, see orchestrator.stopped
 orchestrator.isShuttingDown       // boolean
 orchestrator.isStopped            // boolean
 ```

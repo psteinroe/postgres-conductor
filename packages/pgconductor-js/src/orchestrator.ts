@@ -12,6 +12,7 @@ import * as assert from "./lib/assert.js";
 import { SIGNALS, type Signal } from "./lib/signals.js";
 import { noop } from "./lib/noop.js";
 import { coerceError } from "./lib/coerce-error.js";
+import type { ShutdownReason } from "./query-builder.js";
 import { waitFor } from "./lib/wait-for.js";
 
 export type OrchestratorOptions<TTasks extends readonly AnyTask[] = readonly AnyTask[]> = {
@@ -34,6 +35,12 @@ export type OrchestratorOptions<TTasks extends readonly AnyTask[] = readonly Any
 	 */
 	handleSignals?: boolean;
 };
+
+/**
+ * Why an orchestrator stopped: `stop()` or a process signal, a migration newer than its code
+ * (`breaking_migration` waits for it to stop), or another orchestrator that recovered it as stale.
+ */
+export type StopReason = "stop_requested" | "recovered_as_stale" | ShutdownReason;
 
 type InternalOrchestratorOptions = {
 	conductor: Conductor<any, any, any, any, any, any, any>;
@@ -74,6 +81,7 @@ export class Orchestrator {
 	private _stopDeferred: Deferred<void> | null = null;
 	private _startDeferred: Deferred<void> | null = null;
 	private _abortController: AbortController | null = null;
+	private stopReason: StopReason | undefined;
 
 	private releaseSignalHandlers: (() => void) | null = null;
 
@@ -204,6 +212,7 @@ export class Orchestrator {
 		this._stopDeferred.promise.catch(noop);
 		this._startDeferred = new Deferred<void>();
 		this._abortController = new AbortController();
+		this.stopReason = undefined;
 		if (this.handleSignals) this.registerSignalHandlers();
 		// Heartbeats run on a connection of their own, so handlers holding every pool connection cannot
 		// make the orchestrator look stale
@@ -322,8 +331,7 @@ export class Orchestrator {
 			return; // Not running
 		}
 
-		// Signal shutdown
-		this.abortController.abort();
+		this.signalShutdown("stop_requested");
 
 		// Wait for orchestrator to complete
 		try {
@@ -353,10 +361,12 @@ export class Orchestrator {
 		signal: AbortSignal,
 		registrationSentAt: number,
 	): Promise<void> {
-		const maxCycleMs = this.staleAfterMs / 3;
+		// Whole milliseconds, as AbortSignal.timeout() takes no others
+		const maxCycleMs = Math.floor(this.staleAfterMs / 3);
 		// Registration heartbeated. Null after a failed heartbeat
 		let liveSince: number | null = Date.now();
 		let previousSentAt = registrationSentAt;
+		let lastSucceededAt = Date.now();
 		while (true) {
 			await waitFor(this.heartbeatIntervalMs, { signal });
 			if (signal.aborted) return;
@@ -375,15 +385,25 @@ export class Orchestrator {
 				// Our row is gone, so another orchestrator recovered our executions
 				if (!heartbeat) {
 					this.logger.warn("Orchestrator was recovered as stale, shutting down");
-					this.abortController.abort();
+					this.signalShutdown("recovered_as_stale");
 					return;
 				}
 
 				if (heartbeat.shutdown_reason && !this.isShuttingDown) {
 					this.logger.info(`Received shutdown signal: ${heartbeat.shutdown_reason}`);
-					this.abortController.abort();
+					this.signalShutdown(heartbeat.shutdown_reason);
 				}
+				lastSucceededAt = Date.now();
+			} catch (err) {
+				if (signal.aborted) return;
+				liveSince = null;
+				// A short outage passes by itself; after the stale age others may recover this orchestrator
+				const level = Date.now() - lastSucceededAt >= this.staleAfterMs ? "error" : "warn";
+				this.logger[level]("Heartbeat error:", err);
+				continue;
+			}
 
+			try {
 				// The database may have been unreachable for the others as well, so after a failed heartbeat
 				// or a slow cycle they get the stale age to heartbeat again
 				const now = Date.now();
@@ -403,9 +423,16 @@ export class Orchestrator {
 			} catch (err) {
 				if (signal.aborted) return;
 				liveSince = null;
-				this.logger.error("Heartbeat error:", err);
+				// Not retried for the stale age, so heartbeats that succeed meanwhile do not mean it recovered
+				this.logger.error("Stale recovery error:", err);
 			}
 		}
+	}
+
+	/** Start the shutdown; the first reason is kept */
+	private signalShutdown(reason: StopReason): void {
+		this.stopReason ??= reason;
+		this.abortController.abort();
 	}
 
 	/**
@@ -534,6 +561,8 @@ export class Orchestrator {
 			workerCount: this.workers.length,
 			isRunning: this._stopDeferred !== null,
 			shutdownSignal: this._abortController?.signal.aborted || false,
+			/** Set once shutdown started, and kept after it; undefined when a drain finished by itself */
+			stopReason: this.stopReason,
 		};
 	}
 

@@ -6,6 +6,7 @@ import {
 	QueryBuilder,
 	type OrchestratorHeartbeatArgs,
 	type RegisterOrchestratorArgs,
+	type ShutdownReason,
 	type RecoverStaleOrchestratorsArgs,
 	type SweepOrchestratorsArgs,
 	type OrchestratorShutdownArgs,
@@ -594,7 +595,7 @@ export class DatabaseClient {
 	async registerOrchestrator(
 		args: RegisterOrchestratorArgs,
 		opts?: QueryMethodOptions,
-	): Promise<{ shutdown_reason: string | null }> {
+	): Promise<{ shutdown_reason: ShutdownReason | null }> {
 		const [row] = await this.query(() => this.builder.buildRegisterOrchestrator(args), {
 			label: "registerOrchestrator",
 			...opts,
@@ -606,9 +607,11 @@ export class DatabaseClient {
 	async orchestratorHeartbeat(
 		args: OrchestratorHeartbeatArgs,
 		opts?: QueryMethodOptions,
-	): Promise<{ shutdown_reason: string | null } | undefined> {
+	): Promise<{ shutdown_reason: ShutdownReason | null } | undefined> {
 		const [row] = await this.query(() => this.builder.buildOrchestratorHeartbeat(args), {
 			label: "orchestratorHeartbeat",
+			// The orchestrator logs it, at the level its last success calls for
+			expectError: true,
 			...opts,
 		});
 		return row;

@@ -84,6 +84,8 @@ Every orchestrator heartbeats every 5 seconds. An orchestrator without a heartbe
 
 Heartbeats run on a connection of the orchestrator's own, so handlers that hold every connection of the pool, such as long transactions, do not delay them. Each orchestrator keeps this one extra connection open; like the connection postgres.js uses for `listen`, it is not closed for being idle or old.
 
+A failed heartbeat is logged as a warning, and as an error once none has succeeded for the stale age.
+
 Both durations are options of the orchestrator. Use the same values on every orchestrator of a database:
 
 ```typescript
