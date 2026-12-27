@@ -1,3 +1,4 @@
+import postgres from "postgres";
 import { test, expect, describe, beforeAll, afterAll, afterEach, vi } from "vitest";
 import { TestDatabasePool } from "../fixtures/test-database";
 import type { TestDatabase } from "../fixtures/test-database";
@@ -5,6 +6,7 @@ import { DatabaseClient } from "../../src/database-client";
 import { SchemaManager } from "../../src/schema-manager";
 import { MigrationStore } from "../../src/migration-store";
 import { DefaultLogger } from "../../src/lib/logger";
+import { Deferred } from "../../src/lib/deferred";
 import { waitFor } from "../../src/lib/wait-for";
 import { waitForCondition } from "../test-utils";
 
@@ -168,6 +170,110 @@ describe("SchemaManager", () => {
 			spy.mockRestore();
 		}
 	}, 30000);
+
+	describe("the index on ended executions", () => {
+		const migration = 4;
+		const indexes = (db: TestDatabase) => db.sql<{ table: string; valid: boolean; oid: number }[]>`
+			select t.relname as table, i.indisvalid as valid, i.indexrelid::int as oid
+			from pg_index i
+			join pg_class t on t.oid = i.indrelid
+			where pg_get_indexdef(i.indexrelid) ~ '\\(task_key, created_at\\) WHERE'
+				and t.relname ~ '^(_private_executions|executions_(default|later))'
+			order by t.relname
+		`;
+		const installedBefore = async () => {
+			const db = await pool.child();
+			databases.push(db);
+			const client = new DatabaseClient({ sql: db.sql, logger: new DefaultLogger() });
+			const store = new MigrationStore();
+			for (let version = 0; version < migration; version++) {
+				const earlier = store.getMigration(version);
+				if (earlier) await client.applyMigration(earlier);
+			}
+			const adding = store.getMigration(migration);
+			if (!adding) throw new Error("no migration");
+			return { db, client, adding };
+		};
+
+		test("gives up on the lock while a transaction writes, and is tried again", async () => {
+			const { db, client, adding } = await installedBefore();
+			const other = postgres(db.url, { max: 1 });
+			const release = new Deferred<void>();
+			const locked = new Deferred<void>();
+			const writing = other.begin(async (tx) => {
+				await tx`insert into pgconductor._private_executions (task_key, queue) values ('t', 'default')`;
+				locked.resolve();
+				await release.promise;
+			});
+			await locked.promise;
+
+			expect(await client.applyMigration(adding)).toBe("busy");
+			expect(await client.getInstalledMigrationNumber()).toBe(migration - 1);
+			expect(await indexes(db)).toHaveLength(0);
+
+			release.resolve();
+			await writing;
+			expect(await client.applyMigration(adding)).toBe("applied");
+			const [setting] = await db.sql`show lock_timeout`;
+			expect(setting).toEqual({ lock_timeout: "0" });
+
+			// a queue created later gets the index too
+			await db.sql`insert into pgconductor._private_queues (name) values ('later')`;
+			const after = await indexes(db);
+			expect(after.map((index) => index.table.replace(/_[0-9a-f]{8}$/, ""))).toEqual([
+				"_private_executions",
+				"executions_default",
+				"executions_later",
+			]);
+			expect(after.every((index) => index.valid)).toBe(true);
+			await other.end();
+		}, 30000);
+
+		test("does not wait for a transaction that only read", async () => {
+			const { db, client, adding } = await installedBefore();
+			const other = postgres(db.url, { max: 1 });
+			await other.begin(async (tx) => {
+				await tx`select 1 from pgconductor._private_executions`;
+				expect(await client.applyMigration(adding)).toBe("applied");
+			});
+			await other.end();
+		}, 30000);
+
+		test.each([true, false])(
+			"built beforehand (valid: %s)",
+			async (valid) => {
+				const { db, client, adding } = await installedBefore();
+				// as documented in docs/content/scaling/live-migrations
+				const [row] = await db.sql<{ statement: string }[]>`
+				select format(
+					'create index concurrently if not exists %I on pgconductor.%I (task_key, created_at) where completed_at is not null or failed_at is not null',
+					'idx_' || c.relname || '_task_ended',
+					c.relname
+				) as statement
+				from pg_inherits i
+				join pg_class c on c.oid = i.inhrelid
+				where i.inhparent = 'pgconductor._private_executions'::regclass
+					and c.relname like 'executions_default_%'
+			`;
+				if (!row) throw new Error("no partition");
+				await db.sql.unsafe(row.statement);
+				if (!valid) {
+					await db.sql`
+					update pg_index set indisvalid = false
+					where indexrelid = (select oid from pg_class where relname like 'idx_executions_default_%_task_ended')
+				`;
+				}
+				const [built] = await indexes(db);
+				expect(built?.valid).toBe(valid);
+
+				expect(await client.applyMigration(adding)).toBe("applied");
+				const after = await indexes(db);
+				expect(after.map((index) => index.valid)).toEqual([true, true]);
+				expect(after[1]?.oid === built?.oid).toBe(valid);
+			},
+			30000,
+		);
+	});
 
 	test("a database installed up to any earlier migration upgrades to the latest, with its executions", async () => {
 		const store = new MigrationStore();

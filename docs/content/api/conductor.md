@@ -388,7 +388,7 @@ const open = await conductor.listExecutions({
 });
 ```
 
-Each entry has the fields of [`conductor.getExecution()`](#conductorgetexecution), with `payload`, `state` and `result` typed by the task's definition and `metadata` (also the filter) by the conductor's metadata schema. `listens` is read only for the entries returned. Executions removed by their [retention policy](../crafting-tasks/retention.md) are not listed. Listing open executions uses an index that covers only those; a task's settled ones are read through the `task_key` index and filtered.
+Each entry has the fields of [`conductor.getExecution()`](#conductorgetexecution), with `payload`, `state` and `result` typed by the task's definition and `metadata` (also the filter) by the conductor's metadata schema. `listens` is read only for the entries returned. Executions removed by their [retention policy](../crafting-tasks/retention.md) are not listed. Open executions, and pages without `where` and `metadata`, are read in order through indexes; a page's cost then grows with `offset` and `limit`, not with the task's history. With a filter and without `open`, all of the task's executions are read.
 
 ## conductor.listListeners()
 

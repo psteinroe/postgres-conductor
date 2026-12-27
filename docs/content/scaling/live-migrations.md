@@ -21,6 +21,26 @@ A breaking migration is applied only while no older orchestrator is registered. 
 
 This happens automatically on every orchestrator startup.
 
+## Building Indexes Beforehand
+
+Migration 4 adds an index to the executions table. Reads continue, but writes (invoking, claiming, settling) wait while it is built: seconds per million executions, longer when the table is not in memory. It waits at most 2 seconds per table for running transactions, then lets other statements run and tries again a few seconds later. A transaction that stays open after writing to the executions table holds it up, and the new orchestrator starts once it has been applied.
+
+On a large installation, build the index before you deploy. The migration takes it over and then needs its lock only for a moment. Run this in `psql`, outside a transaction, while the old version runs:
+
+```sql
+select format(
+  'create index concurrently if not exists %I on pgconductor.%I (task_key, created_at) where completed_at is not null or failed_at is not null',
+  'idx_' || c.relname || '_task_ended',
+  c.relname
+)
+from pg_inherits i
+join pg_class c on c.oid = i.inhrelid
+where i.inhparent = 'pgconductor._private_executions'::regclass
+\gexec
+```
+
+If a build fails, the migration replaces the invalid index it leaves behind.
+
 ## What's Next?
 
 - [Horizontal Scaling](horizontal.md) - Add more workers for capacity

@@ -1703,6 +1703,23 @@ export class QueryBuilder {
 		offset,
 	}: ListExecutionsArgs): PendingQuery<ExecutionInfo[]> {
 		const direction = order === "desc" ? this.sql`desc` : this.sql`asc`;
+		// Open and ended executions each have an index in this order, so a page without a filter merges
+		// the first rows of both. Not with a filter: a generic plan cannot know that it matches rarely,
+		// and would visit every execution in this order, wherever the table stores it.
+		const firstOf = (state: PendingQuery<Row[]>) => this.sql`(
+			select * from pgconductor._private_executions
+			where task_key = ${task.key}::text and queue = ${task.queue}::text and ${state}
+			order by created_at ${direction}, id ${direction}
+			limit ${limit}::int + ${offset}::int
+		)`;
+		const source =
+			open || where || metadata
+				? this.sql`pgconductor._private_executions`
+				: this.sql`(
+					${firstOf(this.sql`completed_at is null and failed_at is null`)}
+					union all
+					${firstOf(this.sql`(completed_at is not null or failed_at is not null)`)}
+				) execution`;
 		// Listens are read for the page only, not for the rows the offset skips. Materialized, so the
 		// page is planned on its own, as a statement with a limit, and keeps its index scan.
 		return this.sql<ExecutionInfo[]>`
@@ -1712,7 +1729,7 @@ export class QueryBuilder {
 					${this.waitingStepKey()},
 					key, payload, state, metadata, result, last_error as error, attempts,
 					created_at as "createdAt", completed_at as "completedAt", failed_at as "failedAt"
-				from pgconductor._private_executions
+				from ${source}
 				where task_key = ${task.key}::text and queue = ${task.queue}::text
 					${open ? this.sql`and completed_at is null and failed_at is null` : this.sql``}
 					${where ? this.sql`and payload @> ${this.sql.json(where as JsonValue)}::jsonb` : this.sql``}

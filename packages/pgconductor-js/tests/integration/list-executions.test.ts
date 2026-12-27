@@ -199,4 +199,100 @@ describe("listing executions", () => {
 		// pruned to the default partition
 		expect(text.match(/ on executions_/g)).toHaveLength(1);
 	});
+
+	async function seeded() {
+		const db = await pool.child();
+		databases.push(db);
+		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+		await db.sql`insert into pgconductor._private_queues (name) values ('default'), ('other') on conflict do nothing`;
+		// Of ten rows three are open, one of them running, six completed and one failed. Rows are
+		// stored out of time order, and three share each time, so the id decides between them.
+		await db.sql`
+			insert into pgconductor._private_executions
+				(id, task_key, queue, created_at, completed_at, failed_at, locked_at, locked_by, payload, metadata)
+			select md5(i::text)::uuid, case when i % 4 = 0 then 'it''s \\ other' else 'request' end, queue, at,
+				case when i % 10 > 3 then at end, case when i % 10 = 3 then at end,
+				case when i % 10 = 0 then at end, case when i % 10 = 0 then gen_random_uuid() end,
+				jsonb_build_object('group', i % 7), jsonb_build_object('tenant', i % 3)
+			from (values ('default'), ('other')) queues(queue),
+				generate_series(1, 3000) i,
+				lateral (select timestamptz '2024-01-01' + (i * 7919 % 3000) / 3 * interval '1 second' as at) t
+		`;
+		await db.sql`analyze pgconductor._private_executions`;
+		return db;
+	}
+
+	// The reference is the query as it was before open and ended executions were read separately
+	test("random pages equal those of one sort over all executions of the task", async () => {
+		const db = await seeded();
+		let state = 42;
+		const random = (below: number) => {
+			state = (state * 1103515245 + 12345) % 2 ** 31;
+			return Math.floor((state / 2 ** 31) * below);
+		};
+		let listed = 0;
+		for (let i = 0; i < 300; i++) {
+			const task = {
+				key: ["request", "it's \\ other", "absent"][random(10) % 3] || "request",
+				queue: random(4) ? "default" : "other",
+			};
+			const where = random(3) ? undefined : { group: random(8) };
+			const metadata = random(3) ? undefined : { tenant: random(4) };
+			const open = random(3) === 0;
+			const order = random(2) ? "asc" : "desc";
+			const limit = random(60);
+			const offset = random(2) ? random(50) : random(2600);
+			const direction = order === "desc" ? db.sql`desc` : db.sql`asc`;
+			const expected = await db.sql<{ id: string }[]>`
+				select id from pgconductor._private_executions
+				where task_key = ${task.key} and queue = ${task.queue}
+					${open ? db.sql`and completed_at is null and failed_at is null` : db.sql``}
+					${where ? db.sql`and payload @> ${db.sql.json(where)}` : db.sql``}
+					${metadata ? db.sql`and metadata @> ${db.sql.json(metadata)}` : db.sql``}
+				order by created_at ${direction}, id ${direction}
+				limit ${limit} offset ${offset}
+			`;
+			const args = { task, where, metadata, open, order, limit, offset } as const;
+			const page = await db.client.listExecutions(args);
+			expect(
+				page.map((row) => row.id),
+				JSON.stringify(args),
+			).toEqual(expected.map((row) => row.id));
+			listed += page.length;
+		}
+		expect(listed).toBeGreaterThan(2_000);
+	}, 30_000);
+
+	// Table blocks are counted in the statement's transaction, so no other statement adds to them
+	test.each(["force_custom_plan", "force_generic_plan"])(
+		"a page does not read the task's other executions (%s)",
+		async (mode) => {
+			const db = await seeded();
+			const [before] = await db.sql<{ pages: number }[]>`
+				select sum(relpages)::int as pages from pg_class where relname like 'executions\\_default%'
+			`;
+			expect(before?.pages).toBeGreaterThan(50);
+			await db.sql.unsafe(`set plan_cache_mode = ${mode}`);
+			const blocks = await db.sql.begin(async (tx) => {
+				const fetched = async () => {
+					const [row] = await tx<{ blocks: number }[]>`
+						select sum(pg_stat_get_xact_blocks_fetched(oid))::int as blocks
+						from pg_class where relname like 'executions\\_default%'
+					`;
+					if (!row) throw new Error("expected the partition of the default queue");
+					return row.blocks;
+				};
+				const start = await fetched();
+				const page = await new QueryBuilder(tx).buildListExecutions({
+					task: { key: "request", queue: "default" },
+					order: "desc",
+					limit: 5,
+					offset: 0,
+				});
+				expect(page).toHaveLength(5);
+				return (await fetched()) - start;
+			});
+			expect(blocks).toBeLessThan(30);
+		},
+	);
 });
