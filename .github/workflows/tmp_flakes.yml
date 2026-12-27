@@ -79,12 +79,13 @@ jobs:
       - name: Full suite
         working-directory: packages/pgconductor-js
         run: |
+          export NO_COLOR=1
           for _ in 1 2 3 4; do (while :; do :; done) & done
           fail=0
           for i in $(seq 1 10); do
-            pnpm vitest run --project integration tests/integration/orchestrator-cleanup.test.ts tests/integration/cron-scheduling.test.ts tests/integration/worker-lifecycle.test.ts tests/integration/shutdown-deadlines.test.ts > /tmp/o.log 2>&1 || { fail=1; grep -E "FAIL|Error:|❯ tests" /tmp/o.log | tail -12; }
-            grep -E "Tests  " /tmp/o.log
+            pnpm vitest run --project integration tests/integration/orchestrator-cleanup.test.ts tests/integration/cron-scheduling.test.ts tests/integration/worker-lifecycle.test.ts tests/integration/shutdown-deadlines.test.ts > /tmp/o.log 2>&1 || { fail=1; grep -E "FAIL|Error:|❯ tests" /tmp/o.log | tail -12 || tail -40 /tmp/o.log; }
+            grep -E "Tests  " /tmp/o.log || true
           done
-          kill $(jobs -p); exit $fail
+          kill $(jobs -p) || true; exit $fail
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
