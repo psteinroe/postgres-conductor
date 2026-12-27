@@ -32,7 +32,7 @@ const conductor = Conductor.create({
 - `middleware`: (optional) Functions that run around every attempt of a non-batch task and can add to `ctx` (see [Middleware](../crafting-tasks/custom-context.md#middleware))
 - `logger`: (optional) Custom logger implementation
 - `events`: (optional) Array of event definitions from `defineEvent()` for typed custom events
-- `eventRetention`: (optional) How long emitted events are kept after dispatch, as a [retention policy](../crafting-tasks/retention.md); default `{ days: 1 }`. It bounds what [`conductor.listEvents()`](#conductorlistevents) reads and how long `dedupe_key`s are remembered
+- `eventRetention`: (optional) How long emitted events are kept after dispatch, as a [retention policy](../crafting-tasks/retention.md); default `{ days: 1 }`. It bounds what [`conductor.listEvents()`](#conductorlistevents) reads and how long `dedupe_key`s are remembered. `true` removes an event when its dispatch completes, and the next daily maintenance permanently removes the ones dispatched before
 - `metadata`: (optional) Standard Schema that types and validates execution metadata (see [Execution Metadata](../crafting-tasks/execution-metadata.md))
 - `clock`: (optional) Object with `now(): Date` that workers use instead of the system clock for cron schedules and time windows, still corrected to database time. Tests pass `createTestClock(sql)` (see [Testing](../crafting-tasks/testing.md))
 - `telemetry`: (optional) `false` disables OpenTelemetry spans and trace context propagation. Enabled by default, using the globally registered provider
@@ -79,8 +79,8 @@ const task = conductor.createTask(
   timeoutMs?: number;                     // Fail an attempt that runs longer (default: none)
   concurrency?: number;                   // Max concurrent executions (default: unlimited)
   window?: [string, string];              // Time window (e.g., ["09:00", "17:00"])
-  removeOnComplete?: boolean | { days: number };  // Remove completed executions (default: false, kept forever; true: as soon as they complete)
-  removeOnFail?: boolean | { days: number };      // Remove failed executions (default: false, kept forever; true: as soon as they fail)
+  removeOnComplete?: boolean | { days: number };  // Remove completed executions (default: false, kept forever; true: when they complete, older ones by maintenance)
+  removeOnFail?: boolean | { days: number };      // Remove failed executions (default: false, kept forever; true: when they fail, older ones and orphaned children by maintenance)
   batch?: { size: number; timeoutMs: number };  // Batch processing config
   deadLetter?: { queue: string; task?: Task };    // Final-failure destination
 }

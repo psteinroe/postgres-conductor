@@ -1359,6 +1359,8 @@ export class QueryBuilder {
 		queueName,
 		batchSize,
 	}: RemoveExecutionsArgs): PendingQuery<{ deleted_count: number }[]> {
+		// 0 days counts too: settlement deletes those executions itself, except ones that ended
+		// before the setting was turned on and orphaned children
 		return this.sql<{ deleted_count: number }[]>`
 			with cleanup_clock as materialized (
 				select pgconductor._private_current_time() as now_ts
@@ -1370,7 +1372,7 @@ export class QueryBuilder {
 				cross join cleanup_clock c
 				where e.queue = ${queueName}
 					and e.completed_at is not null
-					and t.remove_on_complete_days > 0
+					and t.remove_on_complete_days >= 0
 					and e.completed_at < c.now_ts - t.remove_on_complete_days * interval '1 day'
 				order by e.completed_at, e.id
 				limit ${batchSize}
@@ -1383,7 +1385,7 @@ export class QueryBuilder {
 				cross join cleanup_clock c
 				where e.queue = ${queueName}
 					and e.failed_at is not null
-					and t.remove_on_fail_days > 0
+					and t.remove_on_fail_days >= 0
 					and e.failed_at < c.now_ts - t.remove_on_fail_days * interval '1 day'
 				order by e.failed_at, e.id
 				limit ${batchSize}
