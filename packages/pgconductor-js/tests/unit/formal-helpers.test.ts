@@ -259,6 +259,6 @@ describe("steps from a model", () => {
 		const result = conform({ ...signals, trace });
 		expect(result.status).toBe(20);
 		expect(result.json?.status).toBe("mismatch");
-		expect(result.output).toContain("cannot be matched");
+		expect(result.report()).toContain("cannot be matched");
 	});
 });

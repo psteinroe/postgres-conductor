@@ -189,7 +189,7 @@ export function behaviorOf(
 	const result = conform({ ...options, trace: observations, behavior: true });
 	const behavior = result.json?.behavior;
 	if (result.status !== 0 || !behavior) {
-		throw new Error(`${options.spec} cannot take these steps:\n${result.output}`);
+		throw new Error(`${options.spec} cannot take these steps:\n${result.report()}`);
 	}
 	return behavior.map((entry, i) => ({
 		action: entry.action,
