@@ -457,9 +457,9 @@ describe("Cron Scheduling", () => {
 			return (active[0]?.count ?? 0) === 0;
 		});
 
-		const runsBeforeUnschedule = targetExecutions.mock.calls.length;
 		await conductor.invoke({ name: "dynamic-unscheduler" }, {});
 		await waitForCondition(() => unscheduled);
+		const runsAtUnschedule = targetExecutions.mock.calls.length;
 
 		const futureSchedules = await db.sql<Array<{ id: string }>>`
 			SELECT id
@@ -472,7 +472,7 @@ describe("Cron Scheduling", () => {
 		expect(futureSchedules.length).toBe(0);
 
 		await waitFor(1500);
-		expect(targetExecutions.mock.calls.length).toBe(runsBeforeUnschedule);
+		expect(targetExecutions.mock.calls.length).toBe(runsAtUnschedule);
 
 		await orchestrator.stop();
 		await db.destroy();

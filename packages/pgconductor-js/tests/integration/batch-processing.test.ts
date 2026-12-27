@@ -451,7 +451,7 @@ describe("Batch Processing", () => {
 		const batchTask = conductor.createTask(
 			{
 				name: "batch-single",
-				batch: { size: 10, timeoutMs: 200 }, // Large batch size and timeout
+				batch: { size: 10, timeoutMs: 200 }, // A size one item never reaches
 			},
 			{ invocable: true },
 			async (events, ctx) => {
