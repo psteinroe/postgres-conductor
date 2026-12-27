@@ -1395,7 +1395,7 @@ export class TaskContext<
 		} & QueueRef<Tasks, TName, TQueue>,
 	): Promise<StartedExecution> {
 		await this.checkpoint();
-		const metadata = await this.childMetadata(options.metadata);
+		const metadata = await this.childMetadata(options.metadata, false);
 		const queue = options.queue || "default";
 		const state =
 			options.state &&
@@ -1454,7 +1454,7 @@ export class TaskContext<
 		},
 	): Promise<string> {
 		payload = await validateEventPayload(this.#opts.eventDefinitions, event, payload);
-		const metadata = await this.childMetadata(opts?.metadata);
+		const metadata = await this.childMetadata(opts?.metadata, false);
 		return this.#opts.db.emitEvent(
 			{
 				eventKey: event,
@@ -1467,8 +1467,11 @@ export class TaskContext<
 		);
 	}
 
+	// checkSize is false only for emit_event() and signal_with_start(), which check the size
+	// themselves before they write
 	private async childMetadata(
 		metadata: Metadata | ((metadata: Readonly<Metadata> | undefined) => Metadata) | undefined,
+		checkSize = true,
 	): Promise<Payload | null> {
 		if (!metadata) return this.#opts.execution.metadata || null;
 		const childMetadata = (await validateSchema(
@@ -1476,7 +1479,9 @@ export class TaskContext<
 			typeof metadata === "function" ? metadata(this.metadata) : metadata,
 			"metadata",
 		)) as Payload;
-		await this.#opts.db.checkMetadata(childMetadata, { signal: this.signal });
+		if (checkSize) {
+			await this.#opts.db.checkMetadata(childMetadata, { signal: this.signal });
+		}
 		return childMetadata;
 	}
 
