@@ -74,6 +74,8 @@ pnpm vitest run tests/integration/<file>       # One file
 
 `tests/integration/testing.test.ts` imports `pgconductor-js` and `pgconductor-js/testing` like a consumer (aliased to `src/` in `vitest.config.ts` and `tsconfig.json`) and reads `DATABASE_URL`, which the global setup also sets. `scripts/check-package.sh` runs it against the packed tarball, so it may only use the public API.
 
+CI splits the integration tests of each Postgres version into 3 shards (`--shard`); the `Integration Test (Postgres …)` jobs, which the ruleset of main requires, pass when every shard did.
+
 **Unit Tests** (`tests/unit/`)
 - Test utilities and type-level APIs in isolation (no database required)
 - Examples: `lib/deferred.test.ts`, `lib/map-concurrent.test.ts`, `clock.test.ts`, `task-event-types.test.ts`
