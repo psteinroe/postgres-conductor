@@ -129,7 +129,7 @@ Results written per statement while polls find a backlog (default: like `fetchBa
 
 ### fetchBatchSize
 
-Maximum executions fetched per poll. The default is `concurrency`, or, when every task of the worker is [batched](../task-execution/batching.md), `concurrency` times the smallest `batch.size`, up to 200. A worker never claims more executions than its free slots can run (a slot runs one execution, or one batch of a batched task), so the rest stays available to other workers. A poll takes a whole batch per free slot only when every task of the queue is batched; a queue that also has other tasks claims one execution per free slot, and its batches fill over several polls:
+Maximum executions fetched per poll. The default is `concurrency`, or, when every task of the worker is [batched](../task-execution/batching.md), `concurrency` times the smallest `batch.size`, up to 100. A worker never claims more executions than its free slots can run (a slot runs one execution, or one batch of a batched task), so the rest stays available to other workers. A poll takes a whole batch per free slot only when every task of the queue is batched; a queue that also has other tasks claims one execution per free slot, and its batches fill over several polls:
 
 ```typescript
 {

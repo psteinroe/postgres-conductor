@@ -105,8 +105,8 @@ describe("claim size", () => {
 		["a batch per slot", [50], { concurrency: 2 }, 100],
 		["the smallest batch per slot", [50, 5], { concurrency: 2 }, 10],
 		["one execution per slot of a mixed queue", [50, null], { concurrency: 2 }, 2],
-		["at most 200 by default", [600], { concurrency: 2 }, 200],
-		["one execution per slot above 200 slots", [1], { concurrency: 250 }, 250],
+		["at most 100 by default", [600], { concurrency: 2 }, 100],
+		["one execution per slot above 100 slots", [50], { concurrency: 150 }, 150],
 		["an explicit fetchBatchSize", [50], { concurrency: 2, fetchBatchSize: 7 }, 7],
 	])("claims %s", async (_name, batchSizes, config, expected) => {
 		const { orchestrator, seed, completed, claims } = await setup(batchSizes, config);

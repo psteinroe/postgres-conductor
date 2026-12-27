@@ -72,7 +72,7 @@ const FINAL_FLUSH_TIMEOUT_MS = 10_000;
 const IDLE_AFTER_MS = 30_000;
 
 // Bounds the default size of a claim or settlement when every task is batched
-const MAX_BATCHED_STATEMENT_SIZE = 200;
+const MAX_BATCHED_STATEMENT_SIZE = 100;
 
 // program_limit_exceeded: the claimed payloads and signals do not fit in one jsonb value (256 MB)
 const PROGRAM_LIMIT_EXCEEDED = "54000";
