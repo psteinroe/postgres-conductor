@@ -186,10 +186,10 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_DB: postgres
         options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
+          --health-cmd "pg_isready -h 127.0.0.1"
+          --health-interval 1s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 60
         ports:
           - 5432:5432
 
@@ -239,14 +239,18 @@ jobs:
         run: pnpm run test:unit
 
   integration-test:
-    name: Integration Test (Postgres ${{ matrix.pg }})
+    name: Integration Test (Postgres ${{ matrix.pg }}, ${{ matrix.shard }}/3)
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
         pg: [15, 16, 17]
+        # Every file runs in exactly one shard; keep in step with the 3 in the name and the command
+        shard: [1, 2, 3]
 
     services:
+      # The health check goes over TCP: the image's init phase runs a temporary server that only
+      # listens on the Unix socket
       postgres:
         image: postgres:${{ matrix.pg }}
         env:
@@ -254,10 +258,10 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_DB: postgres
         options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
+          --health-cmd "pg_isready -h 127.0.0.1"
+          --health-interval 1s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 60
         ports:
           - 5432:5432
 
@@ -279,7 +283,7 @@ jobs:
 
       - name: Integration Tests
         working-directory: packages/pgconductor-js
-        run: pnpm run test:integration
+        run: pnpm run test:integration --shard=${{ matrix.shard }}/3
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
 
