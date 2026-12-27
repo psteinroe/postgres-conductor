@@ -19,6 +19,7 @@ import {
 	type ScheduleCronExecutionArgs,
 	type UnscheduleCronExecutionArgs,
 	type ScheduleNextCronExecutionArgs,
+	type ExecutionResultInfo,
 	type GetExecutionArgs,
 	type EventFilterArgs,
 	type ListEventsArgs,
@@ -205,9 +206,9 @@ export interface Execution {
 	/** When the execution was created, as an ISO timestamp */
 	created_at: string;
 	/**
-	 * Whether it had saved steps when it was claimed. Without any, `ctx.step()` skips reading a
-	 * key it has not saved in this attempt; a key another writer stored meanwhile still wins, since
-	 * saving returns the stored result. Unset means unknown.
+	 * Whether it had saved steps in the snapshot of the claim. Without any, `ctx.step()` and
+	 * `ctx.invoke()` skip reading a key they have not saved in this attempt; a key another writer
+	 * stored meanwhile still wins, since saving returns the stored result. Unset means unknown.
 	 */
 	has_steps?: boolean;
 }
@@ -845,6 +846,19 @@ export class DatabaseClient {
 	): Promise<ExecutionInfo | null> {
 		const rows = await this.query(() => this.builder.buildGetExecution(args), {
 			label: "getExecution",
+			deadline: opts?.signal,
+			...opts,
+		});
+		return rows[0] || null;
+	}
+
+	/** Like `getExecution()`, but only the status, result and error; the signal cancels it too */
+	async getExecutionResult(
+		args: GetExecutionArgs,
+		opts?: QueryMethodOptions,
+	): Promise<ExecutionResultInfo | null> {
+		const rows = await this.query(() => this.builder.buildGetExecutionResult(args), {
+			label: "getExecutionResult",
 			deadline: opts?.signal,
 			...opts,
 		});

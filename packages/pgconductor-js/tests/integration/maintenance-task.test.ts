@@ -9,7 +9,7 @@ import { TaskSchemas } from "../../src/schemas";
 import { createMaintenanceTask } from "../../src/maintenance-task";
 import { nextCronOccurrence } from "../../src/lib/cron";
 import { defineEvent } from "../../src/event-definition";
-import { waitForCondition, waitForSettled } from "../test-utils";
+import { incompressible, waitForCondition, waitForSettled } from "../test-utils";
 
 describe("Maintenance Task", () => {
 	let pool: TestDatabasePool;
@@ -456,8 +456,8 @@ describe("Maintenance Task", () => {
 	describe("executions of unregistered tasks", () => {
 		const note = defineEvent({ name: "note", payload: z.object({}) });
 		const definitions = [
-			defineTask({ name: "removed", payload: z.object({}) }),
-			defineTask({ name: "kept", payload: z.object({}) }),
+			defineTask({ name: "removed", payload: z.object({ note: z.string().optional() }) }),
+			defineTask({ name: "kept", payload: z.object({ note: z.string().optional() }) }),
 			defineTask({ name: "added", payload: z.object({}) }),
 			defineTask({ name: "actor", payload: z.object({}) }),
 			defineTask({ name: "parent", payload: z.object({}) }),
@@ -532,7 +532,8 @@ describe("Maintenance Task", () => {
 		test("fails them a day after a registration left their task out", async () => {
 			const { db, conductor, outcomes, drain, maintain, state } = await setup();
 			await drain(["removed", "kept", "parent", "waiter"]);
-			const removedId = await conductor.invoke({ name: "removed" }, {}, later);
+			const payload = { note: incompressible(10_000) };
+			const removedId = await conductor.invoke({ name: "removed" }, payload, later);
 			const parentId = await conductor.invoke({ name: "parent" }, {});
 			const waiterId = await conductor.invoke({ name: "waiter" }, { id: removedId });
 			await drain(["kept", "parent", "waiter"]);
@@ -558,14 +559,16 @@ describe("Maintenance Task", () => {
 			});
 			expect(outcomes).toEqual([{ status: "failed", error }]);
 			expect(await state(waiterId)).toMatchObject({ failed: false });
-			const deadLetters = await db.sql<{ source: string; error: string }[]>`
-				select dead_letter->>'sourceExecutionId' as source, dead_letter->>'error' as error
+			const deadLetters = await db.sql<{ source: string; error: string; payload: unknown }[]>`
+				select dead_letter->>'sourceExecutionId' as source, dead_letter->>'error' as error, payload
 				from pgconductor._private_executions
 				where task_key = 'kept' and dead_letter is not null
 				order by source
 			`;
 			expect(deadLetters).toEqual(
-				[removedId, child.id].sort().map((source) => ({ source, error })),
+				[removedId, child.id]
+					.sort()
+					.map((source) => ({ source, error, payload: source === removedId ? payload : {} })),
 			);
 		}, 30000);
 
