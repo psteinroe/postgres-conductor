@@ -18,6 +18,11 @@ import { waitFor } from "./lib/wait-for.js";
 export type OrchestratorOptions<TTasks extends readonly AnyTask[] = readonly AnyTask[]> = {
 	conductor: Conductor<any, any, any, any, any, any, any>;
 	tasks?: ValidateTasksQueue<"default", TTasks>;
+	/**
+	 * Configures the worker that runs `tasks`. Its `concurrency` defaults to 10, or to fewer (at least
+	 * 1) so that the slots of all workers leave 2 connections of the pool free: 8 on postgres.js's
+	 * default pool of 10
+	 */
 	defaultWorker?: Partial<WorkerConfig>;
 	workers?: Worker[];
 	/** How often the orchestrator heartbeats (default 5000) */
@@ -57,6 +62,17 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;
 const DEFAULT_STALE_AFTER_MS = 30_000;
 // How long shutdown retries removing the orchestrator; stale recovery releases what it leaves behind
 const CLEANUP_TIMEOUT_MS = 10_000;
+
+const DEFAULT_CONCURRENCY = 10;
+// Connections the default leaves to steps, claims and settlement while every handler holds one
+const SPARE_CONNECTIONS = 2;
+
+// Handlers that call ctx.step() inside a transaction on the shared pool hang for good once they hold
+// every connection, so the default counts the slots of the orchestrator's other workers too
+function defaultConcurrency(poolSize: number, workers: readonly Worker[] = []): number {
+	const taken = workers.reduce((slots, worker) => slots + worker.concurrency, SPARE_CONNECTIONS);
+	return Math.max(1, Math.min(DEFAULT_CONCURRENCY, poolSize - taken));
+}
 
 /**
  * Orchestrator manages the worker pool and handles:
@@ -106,8 +122,14 @@ export class Orchestrator {
 		}
 
 		if (options.tasks?.length) {
+			const config = {
+				...options.defaultWorker,
+				concurrency:
+					options.defaultWorker?.concurrency ||
+					defaultConcurrency(options.conductor.db.poolSize, options.workers),
+			};
 			this.workers.push(
-				options.conductor.buildWorker("default", options.tasks, options.defaultWorker, this.logger),
+				options.conductor.buildWorker("default", options.tasks, config, this.logger),
 			);
 		}
 

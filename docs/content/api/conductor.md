@@ -178,7 +178,7 @@ const worker = conductor.createWorker({
   queue: "queue-name",
   tasks: [task1, task2],
   config: {
-    concurrency?: number,
+    concurrency?: number,       // default: 1
     pollIntervalMs?: number,
     idlePollIntervalMs?: number,
     flushIntervalMs?: number,

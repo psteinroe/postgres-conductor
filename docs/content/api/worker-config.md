@@ -59,6 +59,15 @@ Maximum tasks processed simultaneously:
 }
 ```
 
+**Default:**
+
+- **Default worker:** 10, or fewer so that the slots of all workers of the orchestrator leave 2 connections of the pool free, and at least 1. On postgres.js's default pool of 10 connections that is 8; it is 10 from a pool of 12, and 1 on a pool of up to 3
+- **Workers from `conductor.createWorker()`:** 1
+
+Executions that run at once overlap: they can finish in another order than they started, and they share the memory of the process and the rate limits of the APIs they call. Set `concurrency: 1` to run one execution at a time per process, or limit a single task across processes with [task-level concurrency](../task-execution/concurrency.md).
+
+The connections left free matter when a handler calls `ctx.step()` or another `ctx` method inside `sql.begin()` on the pool the Conductor uses: once handlers hold every connection, each waits for one that only another can free, and all hang. Keep that in mind when you set a higher concurrency than the pool has connections.
+
 **Considerations:**
 
 - CPU-bound tasks: Match CPU cores

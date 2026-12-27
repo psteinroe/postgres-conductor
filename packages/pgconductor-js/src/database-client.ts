@@ -536,6 +536,13 @@ export class DatabaseClient {
 		});
 	}
 
+	/** Connections the pool may open. postgres.js opens one when `max` is no number, as in `?max=20` of a URL */
+	get poolSize(): number {
+		// Tests may pass a fake `sql` without options
+		const options: { max?: unknown } | undefined = this.sql.options;
+		return typeof options?.max === "number" ? options.max : 1;
+	}
+
 	async close(): Promise<void> {
 		if (!this.ownsSql) return;
 		await this.sql.end({ timeout: 0 });

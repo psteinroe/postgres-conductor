@@ -39,6 +39,10 @@ import { parseSchema } from "./lib/validate-schema.js";
  * The configuration options for the Worker.
  */
 export type WorkerConfig = {
+	/**
+	 * Executions (or batches) run at once. Workers of `createWorker()` default to 1; an orchestrator's
+	 * default worker to 10, or fewer on a small connection pool (see `OrchestratorOptions.defaultWorker`)
+	 */
 	concurrency: number;
 	/** Results settled per statement while claims find a backlog; defaults to `concurrency`, at least 10 */
 	flushBatchSize: number;
@@ -142,7 +146,7 @@ export class Worker<
 	private readonly tasks: Map<string, AnyTask>;
 
 	private readonly fetchBatchSize: number;
-	private readonly concurrency: number;
+	public readonly concurrency: number;
 	private readonly flushBatchSize: number;
 	private readonly flushIntervalMs: number;
 	private readonly pollIntervalMs: number;
