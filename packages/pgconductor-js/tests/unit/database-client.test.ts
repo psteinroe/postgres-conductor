@@ -1,4 +1,4 @@
-import { test, expect, describe, vi } from "vitest";
+import { afterEach, test, expect, describe, vi } from "vitest";
 import { DatabaseClient } from "../../src/database-client";
 import type { Sql } from "postgres";
 
@@ -336,4 +336,50 @@ describe("DatabaseClient retry behavior", () => {
 		expect(result).toEqual({ id: "success-after-lock", started: false });
 		expect(attemptCount).toBe(2);
 	}, 10000);
+});
+
+describe("DatabaseClient pool size", () => {
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	function optionsOf(query: string, pgmax?: string) {
+		vi.stubEnv("PGMAX", pgmax);
+		const db = new DatabaseClient({
+			connectionString: `postgres://user:secret@first:5433,second:5434/app${query}`,
+			logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+		});
+		return db["sql"].options;
+	}
+
+	test.each([
+		{ query: "?max=5", pgmax: undefined, max: 5 },
+		{ query: "", pgmax: "5", max: 5 },
+		{ query: "?max=5", pgmax: "7", max: 5 },
+		{ query: "", pgmax: undefined, max: 10 },
+	])("'$query' with PGMAX=$pgmax gives $max connections", ({ query, pgmax, max }) => {
+		expect(optionsOf(query, pgmax).max).toBe(max);
+	});
+
+	// postgres.js opens Array(max).length connections; none would hang every query
+	test.each(["?max=0", "?max=", "?max=abc"])("'%s' gives one connection", (query) => {
+		expect(Array(optionsOf(query).max)).toHaveLength(1);
+	});
+
+	test("keeps the other options of the URL", () => {
+		expect(
+			optionsOf("?max=5&prepare=false&idle_timeout=20&application_name=app&sslmode=require"),
+		).toMatchObject({
+			host: ["first", "second"],
+			port: [5433, 5434],
+			database: "app",
+			user: "user",
+			pass: "secret",
+			max: 5,
+			prepare: false,
+			idle_timeout: 20,
+			ssl: "require",
+			connection: { application_name: "app" },
+		});
+	});
 });

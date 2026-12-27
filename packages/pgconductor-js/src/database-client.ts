@@ -491,6 +491,16 @@ function isParsedOptions(options: object): options is postgres.Options<{}> {
 	return "shared" in options;
 }
 
+// postgres.js 3 keeps `max` from the URL or PGMAX a string, which gives one connection
+function openPool(connectionString: string): Sql {
+	const sql = postgres(connectionString);
+	const options: object = sql.options;
+	assert.ok(isParsedOptions(options));
+	const max = Number(options.max);
+	// No connection is open yet, so the first instance needs no end(). A size of 0 would hang
+	return Number.isInteger(max) && max > 0 ? postgres({ ...options, max }) : sql;
+}
+
 export type SetFakeTimeArgs = {
 	date: Date;
 };
@@ -507,7 +517,7 @@ export class DatabaseClient {
 			this.sql = options.sql;
 			this.ownsSql = options.ownsSql || false;
 		} else if ("connectionString" in options && options.connectionString) {
-			this.sql = postgres(options.connectionString);
+			this.sql = openPool(options.connectionString);
 			this.ownsSql = true;
 		} else {
 			throw new Error(

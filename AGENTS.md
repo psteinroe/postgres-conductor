@@ -208,6 +208,7 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 
 **DatabaseClient** (`database-client.ts`)
 - All database access goes through this interface
+- `openPool()` opens every pool made from `connectionString`: postgres.js 3 keeps `max` from the URL or `PGMAX` a string, which gives one connection, so it converts it
 - Queries are built in `query-builder.ts` or call SQL functions from the migration
 - Example: `db.getExecutions()`, `db.returnExecutions()`, `db.invoke()`
 
