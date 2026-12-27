@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
+import postgres from "postgres";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
@@ -146,6 +147,92 @@ describe("ctx.invoke without waiting (Postgres integration)", () => {
 		const rows =
 			await db.sql`select id from pgconductor._private_executions where task_key = 'work'`;
 		expect(rows).toHaveLength(1);
+	});
+
+	test("fresh invokes read no step, and a replay returns the same ids and started", async () => {
+		const db = await child();
+		const conductor = Conductor.create({
+			sql: db.sql,
+			tasks: TaskSchemas.fromSchema([
+				defineTask({ name: "starter" }),
+				defineTask({ name: "work" }),
+			]),
+			context: {},
+		});
+		const reads: string[] = [];
+		const loadStep = conductor.db.loadStep.bind(conductor.db);
+		conductor.db.loadStep = async (args, opts) => {
+			reads.push(args.key);
+			return loadStep(args, opts);
+		};
+		const keys = ["a", "b", "c", "d", "e"];
+		const attempts: { id: string; started: boolean }[][] = [];
+		const work = conductor.createTask({ name: "work" }, { invocable: true }, async () => {});
+		const starter = conductor.createTask(
+			{ name: "starter" },
+			{ invocable: true },
+			async (_e, ctx) => {
+				const started: { id: string; started: boolean }[] = [];
+				for (const key of keys) started.push(await ctx.invoke(key, { name: "work" }, {}));
+				attempts.push(started);
+				await ctx.sleep("pause", 0);
+			},
+		);
+		const orchestrator = Orchestrator.create({ conductor, tasks: [starter, work] });
+
+		await conductor.ensureInstalled();
+		await conductor.invoke({ name: "starter" }, {});
+		await orchestrator.drain();
+
+		expect(reads).toEqual(["pause", ...keys, "pause"]);
+		expect(attempts).toHaveLength(2);
+		expect(attempts[1]).toEqual(attempts[0]);
+		expect(new Set(attempts[0]?.map(({ id }) => id)).size).toBe(5);
+		expect(attempts[0]?.every(({ started }) => started)).toBe(true);
+	});
+
+	test("a key used twice in one attempt starts one execution, in sequence and at once", async () => {
+		const db = await child();
+		// Several connections, so the concurrent calls reach Postgres at the same time
+		const sql = postgres(db.url, { max: 4 });
+		try {
+			const conductor = Conductor.create({
+				sql,
+				tasks: TaskSchemas.fromSchema([
+					defineTask({ name: "starter" }),
+					defineTask({ name: "work" }),
+				]),
+				context: {},
+			});
+			let ids: string[] = [];
+			const work = conductor.createTask({ name: "work" }, { invocable: true }, async () => {});
+			const starter = conductor.createTask(
+				{ name: "starter" },
+				{ invocable: true },
+				async (_e, ctx) => {
+					const invoke = (key: string) => ctx.invoke(key, { name: "work" }, {});
+					const both = await Promise.all([invoke("at-once"), invoke("at-once")]);
+					const first = await invoke("in-sequence");
+					const second = await invoke("in-sequence");
+					expect(second).toEqual(first);
+					ids = [...both, first, second].map(({ id }) => id);
+				},
+			);
+			const orchestrator = Orchestrator.create({ conductor, tasks: [starter, work] });
+
+			await conductor.ensureInstalled();
+			await conductor.invoke({ name: "starter" }, {});
+			await orchestrator.drain();
+
+			expect(ids).toHaveLength(4);
+			expect(ids[1]).toBe(ids[0]);
+			expect(ids[3]).toBe(ids[2]);
+			const rows =
+				await db.sql`select id from pgconductor._private_executions where task_key = 'work'`;
+			expect(rows).toHaveLength(2);
+		} finally {
+			await sql.end();
+		}
 	});
 
 	test("a lost response is retried without starting a second execution", async () => {

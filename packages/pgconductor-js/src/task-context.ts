@@ -853,14 +853,20 @@ export class TaskContext<
 			onSettled?: OnSettled;
 		} = {},
 	): Promise<StartedExecution> {
-		const cached = await this.#opts.db.loadStep(
-			{
-				executionId: this.#opts.execution.id,
-				queue: this.#opts.execution.queue,
-				key,
-			},
-			{ signal: this.signal },
-		);
+		// Skips the read like ctx.step(). `has_steps` can be stale, which is safe only because
+		// startExecution reads the step again under the row lock and returns a stored one.
+		const unsaved = this.#opts.execution.has_steps === false && !this.#stepKeys.has(key);
+		this.#stepKeys.add(key);
+		const cached = unsaved
+			? undefined
+			: await this.#opts.db.loadStep(
+					{
+						executionId: this.#opts.execution.id,
+						queue: this.#opts.execution.queue,
+						key,
+					},
+					{ signal: this.signal },
+				);
 
 		if (cached !== undefined) {
 			const stored = cached as { id: string; started?: boolean };
