@@ -595,6 +595,16 @@ export class QueryBuilder {
 		held,
 		dueWithinMs,
 	}: GetExecutionsArgs): PendingQuery<[ClaimResult]> {
+		// Claims the worker does not hold, such as one whose response was lost. Only claims of earlier
+		// statements: this one may commit after the worker gave up on it (a connection error while it
+		// waited on a lock) and claimed again with a newer statement.
+		const orphaned = () =>
+			held
+				? this.sql`e.queue = ${queueName}::text
+					and e.locked_by = ${orchestratorId}::uuid
+					and not (e.id = any(${this.sql.array(held.ids, 2951)}::uuid[]))
+					and coalesce(e.claim_generation, 0) < ${held.generation}::bigint`
+				: this.sql`false`;
 		return this.sql<[ClaimResult]>`
 			-- Read limit mode from the database so rolling workers cannot bypass new limits.
 			with task_limits as materialized (
@@ -605,13 +615,36 @@ export class QueryBuilder {
 						and (t.concurrency_limit is not null or t.group_concurrency_limit is not null)
 				) as enabled
 			),
-			-- Locking the owner row keeps recovery from deleting it while the claim is in flight. An
-			-- owner that was already deleted claims nothing.
-			claim_clock as materialized (
+			-- The time for what a poll reads without claiming anything. claim_clock is empty then.
+			clock as materialized (
 				select pgconductor._private_current_time() as now_ts
+			),
+			-- Locking the owner row keeps recovery from deleting it while the claim is in flight. An
+			-- owner that was already deleted claims nothing. A row lock makes the transaction a write,
+			-- so a poll whose snapshot has nothing to claim or release takes none and writes nothing:
+			-- every write below needs this row. The lock comes before any lock on an execution, as in
+			-- _private_remove_orchestrators(), so waiting for a recovery here cannot deadlock with it.
+			claim_clock as materialized (
+				select c.now_ts
 				from pgconductor._private_orchestrators o
+				cross join clock c
 				where o.id = ${orchestratorId}::uuid
-				for key share
+					and (
+						-- ordered like the candidates, so it reads the same index and stops at the first
+						(
+							select true
+							from pgconductor._private_executions e
+							where e.queue = ${queueName}::text
+								and e.run_at <= (select now_ts from clock)
+								and e.run_at < 'infinity'::timestamptz
+								and e.is_available = true
+								and e.task_key = any(${this.sql.array(taskKeys, 1009)}::text[])
+							order by e.priority asc, e.run_at asc, e.created_at asc, e.id asc
+							limit 1
+						)
+						or exists (select 1 from pgconductor._private_executions e where ${orphaned()})
+					)
+				for key share of o
 			), unconstrained_candidates as (
 				select e.id
 				from pgconductor._private_executions e
@@ -771,19 +804,13 @@ export class QueryBuilder {
 			),${
 				held
 					? this.sql`
-			-- Release claims the worker does not hold, such as one whose response was lost. Only
-			-- claims of earlier statements: this one may commit after the worker gave up on it (a
-			-- connection error while it waited on a lock) and claimed again with a newer statement.
 			released_orphans as (
 				update pgconductor._private_executions e
 				set
 					locked_by = null,
 					locked_at = null
 				from claim_clock
-				where e.queue = ${queueName}::text
-					and e.locked_by = ${orchestratorId}::uuid
-					and not (e.id = any(${this.sql.array(held.ids, 2951)}::uuid[]))
-					and coalesce(e.claim_generation, 0) < ${held.generation}::bigint
+				where ${orphaned()}
 			),`
 					: this.sql``
 			} running as materialized (
@@ -806,7 +833,7 @@ export class QueryBuilder {
 					and r.after_seq is not null
 					and (
 						(s.deliver_at is null and s.seq > r.after_seq)
-						or s.deliver_at <= (select now_ts from claim_clock)
+						or s.deliver_at <= (select now_ts from clock)
 					)
 				where not r.cancelled
 			)
@@ -850,12 +877,12 @@ export class QueryBuilder {
 				-- Zero for a row that is due but was not claimable, such as one of a full task
 				(
 					select greatest(coalesce(
-						ceil(extract(epoch from min(e.run_at) - (select now_ts from claim_clock)) * 1000),
+						ceil(extract(epoch from min(e.run_at) - (select now_ts from clock)) * 1000),
 						${dueWithinMs}::float8
 					), 0)::float8
 					from pgconductor._private_executions e
 					where e.queue = ${queueName}::text
-						and e.run_at <= (select now_ts from claim_clock)
+						and e.run_at <= (select now_ts from clock)
 							+ ${dueWithinMs}::float8 * interval '1 millisecond'
 						and e.run_at < 'infinity'::timestamptz
 						and e.is_available = true

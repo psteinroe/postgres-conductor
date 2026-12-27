@@ -82,7 +82,7 @@ How often to check for new work (milliseconds):
 
 ### idlePollIntervalMs
 
-How often an idle worker checks for new work (milliseconds, default: `pollIntervalMs`, and never less than it). An idle worker polls as often as a busy one, although nearly every poll finds nothing, and every poll is a transaction that writes. Set it higher to save those:
+How often an idle worker checks for new work (milliseconds, default: `pollIntervalMs`, and never less than it). An idle worker polls as often as a busy one, although nearly every poll finds nothing. Such a poll writes nothing, but it is still a query and a round trip. Set it higher to save those:
 
 ```typescript
 {
