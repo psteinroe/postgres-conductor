@@ -45,15 +45,20 @@ export type WorkerConfig = {
 	/** Executions claimed per statement; defaults to `concurrency` */
 	fetchBatchSize: number;
 	pollIntervalMs: number;
+	/** Poll interval of a worker that has been idle for 30s; defaults to `pollIntervalMs`, and is at least that */
+	idlePollIntervalMs: number;
 	flushIntervalMs: number;
 };
 
 /**
  * The default configuration for the Worker. `fetchBatchSize` defaults to the worker's
  * `concurrency` and `flushBatchSize` to `concurrency`, at least 10, so one statement claims or
- * settles what its slots run.
+ * settles what its slots run. `idlePollIntervalMs` defaults to `pollIntervalMs`.
  */
-export const DEFAULT_WORKER_CONFIG: Omit<WorkerConfig, "fetchBatchSize" | "flushBatchSize"> = {
+export const DEFAULT_WORKER_CONFIG: Omit<
+	WorkerConfig,
+	"fetchBatchSize" | "flushBatchSize" | "idlePollIntervalMs"
+> = {
 	concurrency: 1,
 	pollIntervalMs: 1000,
 	flushIntervalMs: 2000,
@@ -61,6 +66,10 @@ export const DEFAULT_WORKER_CONFIG: Omit<WorkerConfig, "fetchBatchSize" | "flush
 
 // How long the final flush retries settling results the worker still holds
 const FINAL_FLUSH_TIMEOUT_MS = 10_000;
+
+// How long a worker finds and hears of no work before it polls every idlePollIntervalMs. Shorter, and
+// work that alternates between two processes would wait for the long interval at every hop.
+const IDLE_AFTER_MS = 30_000;
 
 function taskEventFor(execution: Execution): { name: string; payload?: unknown; id?: string } {
 	if (execution.cron_expression) {
@@ -137,6 +146,7 @@ export class Worker<
 	private readonly flushBatchSize: number;
 	private readonly flushIntervalMs: number;
 	private readonly pollIntervalMs: number;
+	private readonly idlePollIntervalMs: number;
 	private readonly clock: Clock;
 
 	private _startDeferred: Deferred<void> | null = null;
@@ -194,6 +204,7 @@ export class Worker<
 
 		this.concurrency = fullConfig.concurrency;
 		this.pollIntervalMs = fullConfig.pollIntervalMs;
+		this.idlePollIntervalMs = Math.max(config.idlePollIntervalMs || 0, this.pollIntervalMs);
 		this.flushIntervalMs = fullConfig.flushIntervalMs;
 		this.fetchBatchSize = config.fetchBatchSize || fullConfig.concurrency;
 		this.flushBatchSize = config.flushBatchSize || Math.max(fullConfig.concurrency, 10);
@@ -443,25 +454,41 @@ export class Worker<
 			window: task.window && new WindowChecker(task.window),
 		}));
 
+		// Claimed work, a write of this process that can make work claimable (a nudge) and a failed claim
+		// end the quiet. A nudge also ends a long wait
+		let quietSince = Date.now();
+		let endLongWait = noop;
+		const removeListener = this.db.onWork(() => {
+			quietSince = Date.now();
+			endLongWait();
+		});
+		const mayWaitLong = () =>
+			this.idlePollIntervalMs > this.pollIntervalMs &&
+			!runOnce &&
+			this.held.size === 0 &&
+			Date.now() - quietSince >= IDLE_AFTER_MS;
+
 		// When the last claim statement went out; every claim also polls the running executions
 		let lastPollAt = 0;
 		// Claim executions, abort cancelled running ones and hand new signals to their handlers
-		const claim = async (batchSize: number, taskKeys: string[]) => {
+		const claim = async (batchSize: number, taskKeys: string[], dueWithinMs?: number) => {
 			lastPollAt = Date.now();
 			const running = [...this._running].map(([id, { claimToken, inbox }]) => ({
 				execution_id: id,
 				claim_token: claimToken,
 				after_seq: inbox ? inbox.afterSeq : null,
 			}));
-			if (batchSize === 0 && running.length === 0) return [];
-			const { executions, signals, cancelled } = await this.db.getExecutions({
+			if (batchSize === 0 && running.length === 0) return { executions: [] };
+			const { executions, signals, cancelled, due_in_ms } = await this.db.getExecutions({
 				orchestratorId,
 				queueName: this.queueName,
 				batchSize,
 				taskKeys,
 				running,
 				held: { ids: [...this.held.keys()], generation: ++this.claimGeneration },
+				dueWithinMs,
 			});
+			if (executions.length > 0) quietSince = Date.now();
 			for (const id of cancelled) this._running.get(id)?.controller.abort({ reason: "cancelled" });
 			for (const stored of signals) this._running.get(stored.execution_id)?.inbox?.push(stored);
 			for (const exec of executions) {
@@ -469,7 +496,7 @@ export class Worker<
 				this.held.set(exec.id, { claimToken: exec.claim_token, slots });
 				for (const slot of slots) this.wakingSlots.add(slot);
 			}
-			return executions;
+			return { executions, wakeAt: due_in_ms === undefined ? null : Date.now() + due_in_ms };
 		};
 
 		const waitForSlot = (ms: number) =>
@@ -526,7 +553,11 @@ export class Worker<
 
 				const settlementsBefore = this.settlements;
 				const requested = Math.min(this.fetchBatchSize, freeSlots * executionsPerSlot);
-				const executions = await claim(requested, taskKeys);
+				const { executions, wakeAt } = await claim(
+					requested,
+					taskKeys,
+					mayWaitLong() ? this.idlePollIntervalMs : undefined,
+				);
 				this.eagerFlush = executions.length < requested;
 				if (this.eagerFlush) this.flushNow();
 
@@ -548,6 +579,19 @@ export class Worker<
 						continue;
 					}
 					await waitForSlot(this.pollIntervalMs);
+					// Asked again, since a nudge may have come during the claim or the wait
+					if (wakeAt && mayWaitLong()) {
+						const openings = windows.flatMap(({ window }) =>
+							window && !window.isWithinWindow(now)
+								? [lastPollAt + window.getNextValidRunAt(now).getTime() - now.getTime()]
+								: [],
+						);
+						const nudged = new AbortController();
+						endLongWait = () => nudged.abort();
+						await waitFor(Math.min(wakeAt, ...openings) - Date.now(), {
+							signal: AbortSignal.any([this.signal, nudged.signal]),
+						});
+					}
 					continue;
 				}
 
@@ -556,10 +600,12 @@ export class Worker<
 					if (this.signal.aborted) break;
 				}
 			} catch {
+				quietSince = Date.now();
 				await waitFor(2000, { signal: this.signal });
 			}
 		}
 
+		removeListener();
 		queue.close();
 	}
 
