@@ -1,5 +1,5 @@
 import { createEventDispatchTask, EVENT_DISPATCH_QUEUE } from "./event-dispatch-task.js";
-import { DEFAULT_WORKER_CONFIG, Worker, type WorkerConfig } from "./worker.js";
+import { Worker, type WorkerConfig } from "./worker.js";
 import { DatabaseClient } from "./database-client.js";
 import { MigrationStore } from "./migration-store.js";
 import { SchemaManager } from "./schema-manager.js";
@@ -129,10 +129,7 @@ export class Orchestrator {
 		}
 
 		if (options.conductor.events.length) {
-			const { pollIntervalMs, flushIntervalMs } = {
-				...DEFAULT_WORKER_CONFIG,
-				...options.defaultWorker,
-			};
+			const { pollIntervalMs, idlePollIntervalMs, flushIntervalMs } = options.defaultWorker || {};
 			this.workers.push(
 				options.conductor.buildWorker(
 					EVENT_DISPATCH_QUEUE,
@@ -141,8 +138,10 @@ export class Orchestrator {
 						concurrency: 1,
 						fetchBatchSize: 10,
 						flushBatchSize: 10,
-						pollIntervalMs,
-						flushIntervalMs,
+						// Unset ones are left out, so the worker applies its own defaults
+						...(pollIntervalMs !== undefined && { pollIntervalMs }),
+						...(idlePollIntervalMs !== undefined && { idlePollIntervalMs }),
+						...(flushIntervalMs !== undefined && { flushIntervalMs }),
 					},
 					this.logger,
 				),

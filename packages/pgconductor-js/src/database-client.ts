@@ -362,6 +362,8 @@ export type ClaimResult = {
 	signals: (StoredSignal & { execution_id: string })[];
 	/** Running executions that were cancelled */
 	cancelled: string[];
+	/** Milliseconds until the next execution is due, at most `dueWithinMs`; set only with it */
+	due_in_ms?: number;
 };
 
 export type EventWaitResult =
@@ -449,6 +451,8 @@ type QueryOptions = {
 	expectError?: boolean;
 	signal?: AbortSignal;
 	deadline?: AbortSignal;
+	/** The statement can make executions claimable, so its success calls the `onWork` listeners */
+	makesWork?: boolean;
 };
 
 // A connection error is ambiguous: the statement may have committed. Only methods whose
@@ -496,6 +500,7 @@ export class DatabaseClient {
 	private readonly builder: QueryBuilder;
 	private readonly ownsSql: boolean;
 	private readonly logger: Logger;
+	private readonly workListeners = new Set<() => void>();
 
 	constructor(options: DatabaseClientOptions) {
 		if ("sql" in options && options.sql) {
@@ -536,6 +541,15 @@ export class DatabaseClient {
 		await this.sql.end({ timeout: 0 });
 	}
 
+	/**
+	 * Calls the listener after each write of this client that can make executions claimable.
+	 * Returns a function that removes it.
+	 */
+	onWork(listener: () => void): () => void {
+		this.workListeners.add(listener);
+		return () => this.workListeners.delete(listener);
+	}
+
 	private async query<T>(callback: (sql: Sql) => Promise<T>, options?: QueryOptions): Promise<T> {
 		const logger = makeChildLogger(this.logger, { label: options?.label });
 
@@ -544,7 +558,9 @@ export class DatabaseClient {
 		while (true) {
 			try {
 				options?.deadline?.throwIfAborted();
-				return await untilDeadline(callback(this.sql), options?.deadline);
+				const result = await untilDeadline(callback(this.sql), options?.deadline);
+				if (options?.makesWork) for (const listener of this.workListeners) listener();
+				return result;
 			} catch (error) {
 				// The caller gave up on the statement
 				if (options?.deadline?.aborted) throw error;
@@ -628,6 +644,7 @@ export class DatabaseClient {
 	async signalExecution(args: SignalExecutionArgs, opts?: QueryMethodOptions): Promise<boolean> {
 		const [row] = await this.query(() => this.builder.buildSignalExecution(args), {
 			label: "signalExecution",
+			makesWork: true,
 			...opts,
 		});
 		return row.stored;
@@ -636,6 +653,7 @@ export class DatabaseClient {
 	async signalWithStart(args: SignalWithStartArgs): Promise<StartedExecution> {
 		const [row] = await this.query(() => this.builder.buildSignalWithStart(args), {
 			label: "signalWithStart",
+			makesWork: true,
 		});
 		return { id: row.id, started: row.started };
 	}
@@ -647,6 +665,7 @@ export class DatabaseClient {
 	): Promise<StartedExecution | null> {
 		const rows = await this.query(() => this.builder.buildSignalWithStartStep(args), {
 			label: "signalWithStartStep",
+			makesWork: true,
 			...opts,
 		});
 		const row = rows[0];
@@ -665,7 +684,7 @@ export class DatabaseClient {
 					${options?.reason || "Cancelled by user"}::text
 				) as cancel_execution
 			`,
-			{ label: "cancelExecution", ...options },
+			{ label: "cancelExecution", makesWork: true, ...options },
 		);
 		return result[0]?.cancel_execution || false;
 	}
@@ -910,6 +929,7 @@ export class DatabaseClient {
 		// A query runs once, so every attempt builds a new one; returned as is, so a deadline cancels it
 		await this.query(() => this.builder.buildReturnExecutions(args) || Promise.resolve(), {
 			label: "returnExecutions",
+			makesWork: true,
 			...opts,
 		});
 	}
@@ -949,7 +969,7 @@ export class DatabaseClient {
 					});
 					return executions.length;
 				}),
-			{ label: "failUnregisteredExecutions", ...opts },
+			{ label: "failUnregisteredExecutions", makesWork: true, ...opts },
 		);
 		return claimed >= args.batchSize;
 	}
@@ -974,6 +994,7 @@ export class DatabaseClient {
 	async scheduleCronExecution(args: ScheduleCronExecutionArgs): Promise<boolean> {
 		const rows = await this.query(() => this.builder.buildScheduleCronExecution(args), {
 			label: "scheduleCronExecution",
+			makesWork: true,
 		});
 		return rows[0]?.placed === true;
 	}
@@ -984,6 +1005,7 @@ export class DatabaseClient {
 	): Promise<void> {
 		await this.query(() => this.builder.buildUnscheduleCronExecution(args), {
 			label: "unscheduleCronExecution",
+			makesWork: true,
 			...opts,
 		});
 	}
@@ -994,12 +1016,16 @@ export class DatabaseClient {
 	): Promise<void> {
 		await this.query(() => this.builder.buildScheduleNextCronExecution(args), {
 			label: "scheduleNextCronExecution",
+			makesWork: true,
 			...opts,
 		});
 	}
 
 	async invoke(spec: ExecutionSpec): Promise<string | null> {
-		const result = await this.query(() => this.builder.buildInvoke(spec), { label: "invoke" });
+		const result = await this.query(() => this.builder.buildInvoke(spec), {
+			label: "invoke",
+			makesWork: true,
+		});
 		return result[0]?.id || null;
 	}
 
@@ -1007,6 +1033,7 @@ export class DatabaseClient {
 	async invokeBatch(specs: ExecutionSpec[]): Promise<(string | null)[]> {
 		const result = await this.query(() => this.builder.buildInvokeBatch(specs), {
 			label: "invokeBatch",
+			makesWork: true,
 		});
 		return result.map((r) => r.id);
 	}
@@ -1066,6 +1093,7 @@ export class DatabaseClient {
 	): Promise<StartedExecution | null> {
 		const rows = await this.query(() => this.builder.buildStartExecution(args), {
 			label: "startExecution",
+			makesWork: true,
 			...opts,
 		});
 		const row = rows[0];
@@ -1086,6 +1114,7 @@ export class DatabaseClient {
 	): Promise<boolean> {
 		const rows = await this.query(() => this.builder.buildClearWaitingState(args), {
 			label: "clearWaitingState",
+			makesWork: true,
 			...opts,
 		});
 		return rows.length > 0;
@@ -1097,6 +1126,7 @@ export class DatabaseClient {
 	): Promise<EventWaitResult | null> {
 		const rows = await this.query(() => this.builder.buildRegisterEventWait(args), {
 			label: "registerEventWait",
+			makesWork: true,
 			...opts,
 		});
 		return rows[0]?.result || null;
@@ -1108,6 +1138,7 @@ export class DatabaseClient {
 	): Promise<EventRaceResult | null> {
 		const rows = await this.query(() => this.builder.buildRegisterEventRace(args), {
 			label: "registerEventRace",
+			makesWork: true,
 			...opts,
 		});
 		return rows[0]?.result || null;
@@ -1125,6 +1156,7 @@ export class DatabaseClient {
 	): Promise<string[]> {
 		const sources = await this.query(() => this.builder.buildDispatchCustomEvents(args), {
 			label: "dispatchCustomEvents",
+			makesWork: true,
 			...opts,
 		});
 		const listens = sources.flatMap((source) => source.listens);
@@ -1132,6 +1164,7 @@ export class DatabaseClient {
 		if (listens.length > 0)
 			await this.query(() => this.builder.buildDeliverListens(listens, unlistened), {
 				label: "deliverListens",
+				makesWork: true,
 				...opts,
 			});
 		return sources.map((source) => source.event_id);
@@ -1160,6 +1193,7 @@ export class DatabaseClient {
 		const id = uuidv7();
 		const result = await this.query(() => this.builder.buildEmitEvent({ ...args, id }), {
 			label: "emitEvent",
+			makesWork: true,
 			...opts,
 		});
 		return result[0]?.id || id;

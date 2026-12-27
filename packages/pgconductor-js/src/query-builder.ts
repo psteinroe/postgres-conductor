@@ -58,6 +58,8 @@ export type GetExecutionsArgs = {
 	 * a statement that commits after the worker gave up on it cannot release a newer claim.
 	 */
 	held?: { ids: string[]; generation: number };
+	/** Also return `due_in_ms`, looking this far ahead */
+	dueWithinMs?: number;
 };
 
 export type RemoveExecutionsArgs = {
@@ -591,6 +593,7 @@ export class QueryBuilder {
 		taskKeys,
 		running = [],
 		held,
+		dueWithinMs,
 	}: GetExecutionsArgs): PendingQuery<[ClaimResult]> {
 		return this.sql<[ClaimResult]>`
 			-- Read limit mode from the database so rolling workers cannot bypass new limits.
@@ -840,7 +843,25 @@ export class QueryBuilder {
 				), '[]'::jsonb) as signals,
 				coalesce((
 					select jsonb_agg(r.id) from running r where r.cancelled
-				), '[]'::jsonb) as cancelled
+				), '[]'::jsonb) as cancelled${
+					dueWithinMs === undefined
+						? this.sql``
+						: this.sql`,
+				-- Zero for a row that is due but was not claimable, such as one of a full task
+				(
+					select greatest(coalesce(
+						ceil(extract(epoch from min(e.run_at) - (select now_ts from claim_clock)) * 1000),
+						${dueWithinMs}::float8
+					), 0)::float8
+					from pgconductor._private_executions e
+					where e.queue = ${queueName}::text
+						and e.run_at <= (select now_ts from claim_clock)
+							+ ${dueWithinMs}::float8 * interval '1 millisecond'
+						and e.run_at < 'infinity'::timestamptz
+						and e.is_available = true
+						and e.task_key = any(${this.sql.array(taskKeys, 1009)}::text[])
+				) as due_in_ms`
+				}
 		`;
 	}
 
