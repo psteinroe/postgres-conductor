@@ -626,7 +626,10 @@ test("an orchestrator recovered as stale aborts its running handlers and stops",
 	await missHeartbeats(db, orch.info.id, 3600);
 	await db.client.recoverStaleOrchestrators({ maxAge: "30 seconds" });
 
-	for (let seconds = 0; !orch.isStopped && seconds < 60; seconds++) {
+	// The next heartbeat finds out, and stopping takes round trips on other connections than these
+	// queries, so wait for the stop in real time: a number of turns can pass in fewer milliseconds
+	const deadline = performance.now() + 10_000;
+	while (!orch.isStopped && performance.now() < deadline) {
 		vi.advanceTimersByTime(1000);
 		await db.sql`select 1`;
 	}
