@@ -79,6 +79,8 @@ export type ClaimUnregisteredExecutionsArgs = {
 export type DispatchCustomEventsArgs = {
 	eventIds: string[];
 	orchestratorId: string;
+	/** The names of the events. `DatabaseClient` picks the statement by them */
+	eventKeys?: string[];
 };
 
 /**
@@ -360,11 +362,10 @@ export type RegisterEventRaceArgs = {
 /** Why the database tells an orchestrator to stop */
 export type ShutdownReason = "breaking_migration" | "newer_migration_detected";
 
-/**
- * From this many exact matches of one event field on, `matchSubscriptions()` tries to do without
- * reading them. It also bounds the candidates each field adds instead.
- */
+/** This many exact matches of one event field make it crowded for `skipCrowdedFields()` */
 const CROWDED_FIELD_MATCHES = 100;
+/** ... and this many make skipping it worth it (`buildFindCrowdedEvents()`) */
+const SKIP_FIELD_MATCHES = 1_000;
 
 export class QueryBuilder {
 	// A transaction's sql builds the same queries, e.g. to claim and settle in one transaction
@@ -2036,10 +2037,10 @@ export class QueryBuilder {
 		`;
 	}
 
-	buildDispatchCustomEvents({
-		eventIds,
-		orchestratorId,
-	}: DispatchCustomEventsArgs): PendingQuery<DispatchedEvent[]> {
+	buildDispatchCustomEvents(
+		{ eventIds, orchestratorId }: DispatchCustomEventsArgs,
+		skipCrowded = false,
+	): PendingQuery<DispatchedEvent[]> {
 		return this.sql<DispatchedEvent[]>`
 			with sources as materialized (
 				select
@@ -2059,7 +2060,7 @@ export class QueryBuilder {
 					and not source.cancelled
 				order by source.id
 				for update of source
-			), ${this.matchSubscriptions()}, listens as materialized (
+			), ${this.matchSubscriptions(skipCrowded)}, listens as materialized (
 				-- delivered by a second statement, which locks the listening executions, so this
 				-- one locks no executions but the waits'. One delivery per execution, with the names
 				-- of the listens the event matched
@@ -2244,101 +2245,13 @@ export class QueryBuilder {
 	 * (`event_id`, `subscription_id`) of every kind. Dispatch and `listListeners` share them, so
 	 * a listener they find is one dispatch delivers to.
 	 *
-	 * A filter's fields are ANDed, so of an event with n crowded fields (an exact value that many
-	 * terms match, such as a tenant), a filter requiring more than n fields also matches on a field
-	 * that is not crowded, or by another operator (prefix, range, ...). Crowded fields are therefore
-	 * only checked for the subscriptions found that way and for the filters requiring n fields or
-	 * fewer. When either are many, every field is scanned.
+	 * `skipCrowded` matches the same subscriptions by another plan (`skipCrowdedFields()`).
+	 * `DatabaseClient` asks for it only when `buildFindCrowdedEvents()` found that it helps.
 	 */
-	private matchSubscriptions(): PendingQuery<Row[]> {
-		// a literal, so that a generic plan knows the limits
-		const crowded = this.sql.unsafe(String(CROWDED_FIELD_MATCHES));
-		// When an exact `term` matches a field of an event (`event_value`), by type. Each is
-		// served by its own index
-		const exactMatches = [
-			this.sql`term.operator = 'exact'
-				and term.scalar_type = 'string'
-				and event_value.scalar_type = 'string'
-				and term.event_key collate "C" = event_value.event_key collate "C"
-				and term.field_name collate "C" = event_value.field_name collate "C"
-				and term.text_value collate "C" = (event_value.value #>> '{}') collate "C"`,
-			this.sql`term.operator = 'exact'
-				and term.scalar_type = 'number'
-				and event_value.scalar_type = 'number'
-				and term.event_key = event_value.event_key
-				and term.field_name = event_value.field_name
-				and term.number_value = case when event_value.scalar_type = 'number'
-					then (event_value.value #>> '{}')::numeric end`,
-			this.sql`term.operator = 'exact'
-				and term.scalar_type = 'boolean'
-				and event_value.scalar_type = 'boolean'
-				and term.event_key = event_value.event_key
-				and term.field_name = event_value.field_name
-				and term.boolean_value = case when event_value.scalar_type = 'boolean'
-					then (event_value.value #>> '{}')::boolean end`,
-			this.sql`term.operator = 'exact'
-				and term.scalar_type = 'null'
-				and event_value.scalar_type = 'null'
-				and term.event_key = event_value.event_key
-				and term.field_name = event_value.field_name`,
-		];
-		// The other operators: the rows of an event (`event_value`) and when a `term` matches them
-		const patternMatches = [
-			this.sql`from event_prefixes event_value
-				join pgconductor._private_event_filter_terms term
-					on term.operator = 'prefix'
-					and term.event_key collate "C" = event_value.event_key collate "C"
-					and term.field_name collate "C" = event_value.field_name collate "C"
-					and term.prefix_length = event_value.prefix_length
-					and term.text_value collate "C" = event_value.prefix_value collate "C"
-				where true`,
-			this.sql`from event_values event_value
-				join pgconductor._private_event_filter_terms term
-					on term.operator = 'numeric_range'
-					and event_value.scalar_type = 'number'
-					and term.event_key = event_value.event_key
-					and term.field_name = event_value.field_name
-					and term.number_range @> case when event_value.scalar_type = 'number'
-						then (event_value.value #>> '{}')::numeric end
-				where true`,
-			this.sql`from event_values event_value
-				join pgconductor._private_event_filter_terms term
-					on term.event_key = event_value.event_key
-					and term.field_name = event_value.field_name
-					and term.operator = 'exists'
-					and term.boolean_value
-				where true`,
-			this.sql`from sources event_value
-				join pgconductor._private_event_filter_terms term
-					on term.event_key = event_value.event_key
-					and term.operator = 'exists'
-					and not term.boolean_value
-				where not event_value.event_payload ? term.field_name`,
-			this.sql`from event_values event_value
-				join pgconductor._private_event_filter_terms term
-					on term.event_key = event_value.event_key
-					and term.field_name = event_value.field_name
-					and term.operator = 'anything_but'
-				where event_value.scalar_type in ('string', 'number', 'boolean', 'null')
-					and case term.scalar_type
-					when 'string' then event_value.scalar_type <> 'string'
-						or term.text_value collate "C" <> (event_value.value #>> '{}') collate "C"
-					when 'number' then event_value.scalar_type <> 'number'
-						or term.number_value <> case when event_value.scalar_type = 'number'
-							then (event_value.value #>> '{}')::numeric end
-					when 'boolean' then event_value.scalar_type <> 'boolean'
-						or term.boolean_value <> case when event_value.scalar_type = 'boolean'
-							then (event_value.value #>> '{}')::boolean end
-					when 'null' then event_value.scalar_type <> 'null'
-					else false
-				end`,
-		];
-		const unionAll = (index: number) => (index ? this.sql`union all` : this.sql``);
-		return this.sql`event_values as materialized (
-				select source.event_id, source.event_key, field.key as field_name,
-					field.value, jsonb_typeof(field.value) as scalar_type
-				from sources source
-				cross join lateral jsonb_each(source.event_payload) field
+	private matchSubscriptions(skipCrowded: boolean): PendingQuery<Row[]> {
+		const exact = this.exactMatches();
+		const values = skipCrowded ? this.sql`scanned_values` : this.sql`event_values`;
+		return this.sql`${this.eventValues()}
 			), event_prefixes as materialized (
 				select
 					event_value.event_id,
@@ -2360,118 +2273,87 @@ export class QueryBuilder {
 				cross join generate_series(
 					term.shortest, least(term.longest, length(event_value.value #>> '{}'))
 				) prefix_length
-				where event_value.scalar_type = 'string'
-			), probed_values as materialized (
-				-- the first ${crowded} exact matches of each field, for events some subscription
-				-- filters by several fields (null for others): all matches, or the field is crowded.
-				-- Ordered like the indexes, so that the limit never makes a sequential scan look cheap
-				select event_value.*, case when filters.most_fields > 1 then array(
-					${exactMatches.map(
-						(matches, index) => this.sql`${unionAll(index)}
-							(select term.subscription_id
-							from pgconductor._private_event_filter_terms term
-							where ${matches}
-							order by term.subscription_id
-							limit ${crowded})`,
-					)}
-				) end as subscription_ids
-				from sources source
-				cross join lateral (
-					select max(subscription.required_field_count) as most_fields
-					from pgconductor._private_custom_event_subscriptions subscription
-					where subscription.event_key = source.event_key
-				) filters
-				join event_values event_value on event_value.event_id = source.event_id
-			), crowded_events as materialized (
-				select probed.event_id, probed.event_key, count(*) as crowded_fields
-				from probed_values probed
-				where cardinality(probed.subscription_ids) = ${crowded}
-				group by probed.event_id, probed.event_key
-			), narrow_filters as materialized (
-				-- what matches on crowded fields and other operators alone: the filters requiring no
-				-- more fields than the event has crowded ones, and the matches of other operators.
-				-- Every other match also has an exact field that is not crowded
-				select crowd.event_id, array(
-					select subscription.id
-					from pgconductor._private_custom_event_subscriptions subscription
-					where subscription.event_key = crowd.event_key
-						and subscription.required_field_count between 1 and crowd.crowded_fields
-					order by subscription.required_field_count, subscription.id
-					limit ${crowded}
-				) as subscription_ids, array(
-					${patternMatches.map(
-						(matches, index) => this.sql`${unionAll(index)}
-							(select term.subscription_id ${matches}
-								and event_value.event_id = crowd.event_id
-							order by term.subscription_id
-							limit ${crowded})`,
-					)}
-				) as pattern_subscription_ids
-				from crowded_events crowd
-			), skipped_values as materialized (
-				-- crowded fields are checked per candidate instead of scanned if that is less work
-				select probed.*
-				from probed_values probed
-				join narrow_filters narrow on narrow.event_id = probed.event_id
-				where cardinality(probed.subscription_ids) = ${crowded}
-					and cardinality(narrow.subscription_ids) < ${crowded}
-					and cardinality(narrow.pattern_subscription_ids) < ${crowded}
-			), scanned_values as materialized (
-				-- the probe did not read all matches of these
-				select probed.*
-				from probed_values probed
-				where (probed.subscription_ids is null
-						or cardinality(probed.subscription_ids) = ${crowded})
-					and not exists (
-						select 1 from skipped_values skipped
-						where skipped.event_id = probed.event_id
-							and skipped.field_name = probed.field_name
-					)
-			), found_fields as materialized (
-				select probed.event_id, probed.field_name,
-					unnest(probed.subscription_ids) as subscription_id
-				from probed_values probed
-				where cardinality(probed.subscription_ids) < ${crowded}
-			), candidates_to_check as materialized (
-				select found.event_id, found.subscription_id
-				from found_fields found
-				where found.event_id in (select skipped.event_id from skipped_values skipped)
-				union
-				select narrow.event_id,
-					unnest(narrow.subscription_ids || narrow.pattern_subscription_ids)
-				from narrow_filters narrow
-				where narrow.event_id in (select skipped.event_id from skipped_values skipped)
+				where event_value.scalar_type = 'string'${
+					skipCrowded ? this.sql`), ${this.skipCrowdedFields()}` : this.sql``
+				}
 			), raw_matched_fields as (
-				${exactMatches.map(
-					(matches) => this.sql`select event_value.event_id, term.subscription_id, term.field_name
-						from scanned_values event_value
-						join pgconductor._private_event_filter_terms term on ${matches}
-						union all`,
-				)}
-				${patternMatches.map(
-					(matches) => this.sql`select event_value.event_id, term.subscription_id, term.field_name
-						${matches}
-						union all`,
-				)}
-				select found.event_id, found.subscription_id, found.field_name
-				from found_fields found
+				select event_value.event_id, term.subscription_id, term.field_name
+				from ${values} event_value
+				join pgconductor._private_event_filter_terms term
+					on ${exact.string}
 				union all
 				select event_value.event_id, term.subscription_id, term.field_name
-				from candidates_to_check candidate
-				-- "offset 0" keeps this a lookup by primary key per candidate
-				cross join lateral (
-					select terms.*
-					from pgconductor._private_event_filter_terms terms
-					where terms.subscription_id = candidate.subscription_id
-					offset 0
-				) term
-				join skipped_values event_value on event_value.event_id = candidate.event_id
-				where ${exactMatches.map(
-					(matches, index) => this.sql`${index ? this.sql`or` : this.sql``} (${matches})`,
-				)}
+				from ${values} event_value
+				join pgconductor._private_event_filter_terms term
+					on ${exact.number}
+				union all
+				select event_value.event_id, term.subscription_id, term.field_name
+				from ${values} event_value
+				join pgconductor._private_event_filter_terms term
+					on ${exact.boolean}
+				union all
+				select event_value.event_id, term.subscription_id, term.field_name
+				from ${values} event_value
+				join pgconductor._private_event_filter_terms term
+					on ${exact.null}
+				union all
+				select event_prefix.event_id, term.subscription_id, term.field_name
+				from event_prefixes event_prefix
+				join pgconductor._private_event_filter_terms term
+					on term.operator = 'prefix'
+					and term.event_key collate "C" = event_prefix.event_key collate "C"
+					and term.field_name collate "C" = event_prefix.field_name collate "C"
+					and term.prefix_length = event_prefix.prefix_length
+					and term.text_value collate "C" = event_prefix.prefix_value collate "C"
+				union all
+				select event_value.event_id, term.subscription_id, term.field_name
+				from event_values event_value
+				join pgconductor._private_event_filter_terms term
+					on term.operator = 'numeric_range'
+					and event_value.scalar_type = 'number'
+					and term.event_key = event_value.event_key
+					and term.field_name = event_value.field_name
+					and term.number_range @> case when event_value.scalar_type = 'number'
+						then (event_value.value #>> '{}')::numeric end
+				union all
+				select event_value.event_id, term.subscription_id, term.field_name
+				from event_values event_value
+				join pgconductor._private_event_filter_terms term
+					on term.event_key = event_value.event_key
+					and term.field_name = event_value.field_name
+					and term.operator = 'exists'
+					and term.boolean_value
+				union all
+				select source.event_id, term.subscription_id, term.field_name
+				from sources source
+				join pgconductor._private_event_filter_terms term
+					on term.event_key = source.event_key
+					and term.operator = 'exists'
+					and not term.boolean_value
+				where not source.event_payload ? term.field_name
+				union all
+				select event_value.event_id, term.subscription_id, term.field_name
+				from event_values event_value
+				join pgconductor._private_event_filter_terms term
+					on term.event_key = event_value.event_key
+					and term.field_name = event_value.field_name
+					and term.operator = 'anything_but'
+				where event_value.scalar_type in ('string', 'number', 'boolean', 'null')
+					and case term.scalar_type
+					when 'string' then event_value.scalar_type <> 'string'
+						or term.text_value collate "C" <> (event_value.value #>> '{}') collate "C"
+					when 'number' then event_value.scalar_type <> 'number'
+						or term.number_value <> case when event_value.scalar_type = 'number'
+							then (event_value.value #>> '{}')::numeric end
+					when 'boolean' then event_value.scalar_type <> 'boolean'
+						or term.boolean_value <> case when event_value.scalar_type = 'boolean'
+							then (event_value.value #>> '{}')::boolean end
+					when 'null' then event_value.scalar_type <> 'null'
+					else false
+				end${skipCrowded ? this.sql`), ${this.checkSkippedFields()}` : this.sql``}
 			), matched_subscriptions as materialized (
 				select matched.event_id, matched.subscription_id
-				from raw_matched_fields matched
+				from ${skipCrowded ? this.sql`all_matched_fields` : this.sql`raw_matched_fields`} matched
 				join pgconductor._private_custom_event_subscriptions subscription
 					on subscription.id = matched.subscription_id
 				group by matched.event_id, matched.subscription_id,
@@ -2486,17 +2368,206 @@ export class QueryBuilder {
 			)`;
 	}
 
-	buildListListeners({
-		event,
-		payload,
-		task,
-		limit,
-	}: ListListenersArgs): PendingQuery<ListenerInfo[]> {
+	/** The CTE with the fields of the events of `sources`, one row each (left open) */
+	private eventValues(): PendingQuery<Row[]> {
+		return this.sql`event_values as materialized (
+				select source.event_id, source.event_key, field.key as field_name,
+					field.value, jsonb_typeof(field.value) as scalar_type
+				from sources source
+				cross join lateral jsonb_each(source.event_payload) field`;
+	}
+
+	/** When an exact `term` matches a field of an event (`event_value`). Each type has its index */
+	private exactMatches() {
+		return {
+			string: this.sql`term.operator = 'exact'
+					and term.scalar_type = 'string'
+					and event_value.scalar_type = 'string'
+					and term.event_key collate "C" = event_value.event_key collate "C"
+					and term.field_name collate "C" = event_value.field_name collate "C"
+					and term.text_value collate "C" = (event_value.value #>> '{}') collate "C"`,
+			number: this.sql`term.operator = 'exact'
+					and term.scalar_type = 'number'
+					and event_value.scalar_type = 'number'
+					and term.event_key = event_value.event_key
+					and term.field_name = event_value.field_name
+					and term.number_value = case when event_value.scalar_type = 'number'
+						then (event_value.value #>> '{}')::numeric end`,
+			boolean: this.sql`term.operator = 'exact'
+					and term.scalar_type = 'boolean'
+					and event_value.scalar_type = 'boolean'
+					and term.event_key = event_value.event_key
+					and term.field_name = event_value.field_name
+					and term.boolean_value = case when event_value.scalar_type = 'boolean'
+						then (event_value.value #>> '{}')::boolean end`,
+			null: this.sql`term.operator = 'exact'
+					and term.scalar_type = 'null'
+					and event_value.scalar_type = 'null'
+					and term.event_key = event_value.event_key
+					and term.field_name = event_value.field_name`,
+		};
+	}
+
+	/** How many exact terms match an `event_value`, counted up to a limit */
+	private countExactMatches(limit: number): PendingQuery<Row[]> {
+		const exact = this.exactMatches();
+		// ordered like the indexes, so that the limit never makes a sequential scan look cheap
+		const probe = (matches: PendingQuery<Row[]>) => this.sql`(
+			select 1 from pgconductor._private_event_filter_terms term
+			where ${matches}
+			order by term.subscription_id
+			limit ${this.sql.unsafe(String(limit))}
+		)`;
+		return this.sql`(select count(*) from (
+			${probe(exact.string)} union all ${probe(exact.number)}
+			union all ${probe(exact.boolean)} union all ${probe(exact.null)}
+		) matching)`;
+	}
+
+	/**
+	 * The CTEs that decide which exact fields of an event `matchSubscriptions()` does not scan:
+	 * `skipped_values`, and `scanned_values` for the rest (left open).
+	 *
+	 * A filter's fields are ANDed. So of an event with n crowded fields (an exact value many terms
+	 * match, such as a tenant), a filter requiring more than n fields also matches on another field
+	 * or by another operator, which finds it without scanning the crowded ones. The filters
+	 * requiring n fields or fewer (`narrow_filters`) are candidates as well; an event with many of
+	 * them skips nothing.
+	 */
+	private skipCrowdedFields(): PendingQuery<Row[]> {
+		// a literal, so that a generic plan knows the limits
+		const crowded = this.sql.unsafe(String(CROWDED_FIELD_MATCHES));
+		return this.sql`crowded_values as materialized (
+				select event_value.*,
+					count(*) over (partition by event_value.event_id) as crowded_fields
+				from event_values event_value
+				where ${this.countExactMatches(CROWDED_FIELD_MATCHES)} = ${crowded}
+			), narrow_filters as materialized (
+				-- once per event name, not per event: it may walk many dead index entries
+				select crowd.event_key, crowd.crowded_fields, array(
+					select subscription.id
+					from pgconductor._private_custom_event_subscriptions subscription
+					where subscription.event_key = crowd.event_key
+						and subscription.required_field_count between 1 and crowd.crowded_fields
+					order by subscription.required_field_count, subscription.id
+					limit ${crowded}
+				) as subscription_ids
+				from (select distinct event_key, crowded_fields from crowded_values) crowd
+			), skipped_values as materialized (
+				select crowd.*, narrow.subscription_ids
+				from crowded_values crowd
+				join narrow_filters narrow on narrow.event_key = crowd.event_key
+					and narrow.crowded_fields = crowd.crowded_fields
+				where cardinality(narrow.subscription_ids) < ${crowded}
+			), scanned_values as materialized (
+				select event_value.*
+				from event_values event_value
+				where not exists (
+					select 1 from skipped_values skipped
+					where skipped.event_id = event_value.event_id
+						and skipped.field_name = event_value.field_name
+				)`;
+	}
+
+	/** Adds the matches on `skipped_values` of every subscription that may match its event */
+	private checkSkippedFields(): PendingQuery<Row[]> {
+		return this.sql`candidates_to_check as materialized (
+				select matched.event_id, matched.subscription_id
+				from raw_matched_fields matched
+				where matched.event_id in (select skipped.event_id from skipped_values skipped)
+				union
+				select skipped.event_id, unnest(skipped.subscription_ids)
+				from skipped_values skipped
+			), all_matched_fields as (
+				select matched.event_id, matched.subscription_id, matched.field_name
+				from raw_matched_fields matched
+				union all
+				select skipped.event_id, term.subscription_id, term.field_name
+				from candidates_to_check candidate
+				-- "offset 0" keeps this a lookup by primary key per candidate
+				cross join lateral (
+					select terms.*
+					from pgconductor._private_event_filter_terms terms
+					where terms.subscription_id = candidate.subscription_id
+						and terms.operator = 'exact'
+					offset 0
+				) term
+				join skipped_values skipped on skipped.event_id = candidate.event_id
+					and skipped.field_name = term.field_name
+				where case
+					when term.scalar_type <> skipped.scalar_type then false
+					when term.scalar_type = 'string' then
+						term.text_value collate "C" = (skipped.value #>> '{}') collate "C"
+					when term.scalar_type = 'number' then
+						term.number_value = (skipped.value #>> '{}')::numeric
+					when term.scalar_type = 'boolean' then
+						term.boolean_value = (skipped.value #>> '{}')::boolean
+					else true
+				end`;
+	}
+
+	/**
+	 * The names among these events whose matching gains from skipping crowded fields: a value that
+	 * very many filters share, and few filters that need checking for another reason. Only a
+	 * choice of plan depends on it, never what matches.
+	 */
+	buildFindCrowdedEvents(
+		events: { eventIds: string[] } | { event: string; payload: Payload },
+	): PendingQuery<{ event_key: string }[]> {
+		const many = this.sql.unsafe(String(SKIP_FIELD_MATCHES));
+		const few = this.sql.unsafe(String(CROWDED_FIELD_MATCHES));
+		// one branch per partial index
+		const otherOperators = this.sql`(select count(*) from (
+			(select 1 from pgconductor._private_event_filter_terms term
+			where term.operator = 'prefix'
+				and term.event_key collate "C" = event_value.event_key collate "C" limit ${few})
+			union all
+			(select 1 from pgconductor._private_event_filter_terms term
+			where term.operator = 'numeric_range' and term.event_key = event_value.event_key limit ${few})
+			union all
+			(select 1 from pgconductor._private_event_filter_terms term
+			where term.operator = 'exists' and term.boolean_value
+				and term.event_key = event_value.event_key limit ${few})
+			union all
+			(select 1 from pgconductor._private_event_filter_terms term
+			where term.operator = 'exists' and not term.boolean_value
+				and term.event_key = event_value.event_key limit ${few})
+			union all
+			(select 1 from pgconductor._private_event_filter_terms term
+			where term.operator = 'anything_but' and term.event_key = event_value.event_key limit ${few})
+		) other)`;
+		return this.sql<{ event_key: string }[]>`
+			with sources as materialized (
+				${
+					"eventIds" in events
+						? this.sql`select source.id as event_id, source.payload ->> 'eventKey' as event_key,
+							source.payload -> 'payload' as event_payload
+						from pgconductor._private_executions source
+						where source.id = any(${this.sql.array(events.eventIds, 2951)}::uuid[])
+							and source.queue = 'pgconductor.internal'`
+						: this.sql`select '00000000-0000-0000-0000-000000000000'::uuid as event_id,
+							${events.event}::text as event_key,
+							${this.sql.json(events.payload)}::jsonb as event_payload`
+				}
+			), ${this.eventValues()}
+			), ${this.skipCrowdedFields()}
+			)
+			select distinct event_value.event_key
+			from skipped_values event_value
+			where ${this.countExactMatches(SKIP_FIELD_MATCHES)} = ${many}
+				and ${otherOperators} < ${few}
+		`;
+	}
+
+	buildListListeners(
+		{ event, payload, task, limit }: ListListenersArgs,
+		skipCrowded = false,
+	): PendingQuery<ListenerInfo[]> {
 		return this.sql<ListenerInfo[]>`
 			with sources as materialized (
 				select '00000000-0000-0000-0000-000000000000'::uuid as event_id,
 					${event}::text as event_key, ${this.sql.json(payload)}::jsonb as event_payload
-			), ${this.matchSubscriptions()}
+			), ${this.matchSubscriptions(skipCrowded)}
 			select e.id, e.task_key as "taskKey", e.queue,
 				case when e.locked_by is not null then 'running' else 'pending' end as status,
 				e.key, e.payload, e.state, e.metadata, ${this.listensOf(this.sql`e.id`)} as listens,

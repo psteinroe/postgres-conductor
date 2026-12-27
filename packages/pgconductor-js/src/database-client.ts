@@ -1,4 +1,5 @@
 import postgres, { type Sql } from "postgres";
+import { CrowdedEvents } from "./lib/crowded-events.js";
 import * as assert from "./lib/assert.js";
 import { waitFor } from "./lib/wait-for.js";
 import type { Migration } from "./migration-store.js";
@@ -491,6 +492,8 @@ function isParsedOptions(options: object): options is postgres.Options<{}> {
 	return "shared" in options;
 }
 
+const CROWDED_CHECK_TIMEOUT_MS = 1_000;
+
 export type SetFakeTimeArgs = {
 	date: Date;
 };
@@ -500,6 +503,7 @@ export class DatabaseClient {
 	private readonly builder: QueryBuilder;
 	private readonly ownsSql: boolean;
 	private readonly logger: Logger;
+	private readonly crowdedEvents = new CrowdedEvents();
 	private readonly workListeners = new Set<() => void>();
 
 	constructor(options: DatabaseClientOptions) {
@@ -1154,11 +1158,14 @@ export class DatabaseClient {
 		args: DispatchCustomEventsArgs,
 		opts?: QueryMethodOptions,
 	): Promise<string[]> {
-		const sources = await this.query(() => this.builder.buildDispatchCustomEvents(args), {
-			label: "dispatchCustomEvents",
-			makesWork: true,
-			...opts,
-		});
+		const { eventIds, eventKeys = [] } = args;
+		const skipCrowded = this.crowdedEvents.hasAny(eventKeys);
+		const startedAt = performance.now();
+		const sources = await this.query(
+			() => this.builder.buildDispatchCustomEvents(args, skipCrowded),
+			{ label: "dispatchCustomEvents", makesWork: true, ...opts },
+		);
+		const elapsedMs = performance.now() - startedAt;
 		const listens = sources.flatMap((source) => source.listens);
 		const unlistened = sources.flatMap((source) => source.unlistened);
 		if (listens.length > 0)
@@ -1167,14 +1174,38 @@ export class DatabaseClient {
 				makesWork: true,
 				...opts,
 			});
+		if (this.crowdedEvents.isCheckDue(eventKeys, elapsedMs))
+			await this.checkCrowdedEvents(eventKeys, { eventIds });
 		return sources.map((source) => source.event_id);
 	}
 
 	async listListeners(args: ListListenersArgs, opts?: QueryMethodOptions): Promise<ListenerInfo[]> {
-		return this.query(() => this.builder.buildListListeners(args), {
+		const { event, payload } = args;
+		const skipCrowded = this.crowdedEvents.hasAny([event]);
+		const startedAt = performance.now();
+		const listeners = await this.query(() => this.builder.buildListListeners(args, skipCrowded), {
 			label: "listListeners",
 			...opts,
 		});
+		if (this.crowdedEvents.isCheckDue([event], performance.now() - startedAt))
+			await this.checkCrowdedEvents([event], { event, payload });
+		return listeners;
+	}
+
+	// Only picks the statement later calls use, so a failure or a slow check must not fail this one
+	private async checkCrowdedEvents(
+		eventKeys: string[],
+		events: Parameters<QueryBuilder["buildFindCrowdedEvents"]>[0],
+	): Promise<void> {
+		const crowded = await this.query(() => this.builder.buildFindCrowdedEvents(events), {
+			label: "findCrowdedEvents",
+			expectError: true,
+			deadline: AbortSignal.timeout(CROWDED_CHECK_TIMEOUT_MS),
+		}).catch(() => []);
+		this.crowdedEvents.record(
+			eventKeys,
+			crowded.map((row) => row.event_key),
+		);
 	}
 
 	/**

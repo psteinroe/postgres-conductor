@@ -49,6 +49,7 @@ export function createEventDispatchTask(
 				{
 					eventIds: events.map((event) => event.execution.id),
 					orchestratorId,
+					eventKeys: [...new Set(events.map((event) => event.payload.eventKey))],
 				},
 				{ signal: context.signal },
 			);
