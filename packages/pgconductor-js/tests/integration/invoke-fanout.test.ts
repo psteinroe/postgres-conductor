@@ -1,5 +1,4 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
-import postgres from "postgres";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { DatabaseClient, type Payload } from "../../src/database-client";
@@ -10,7 +9,14 @@ import type { StartExecutionArgs } from "../../src/query-builder";
 import { TaskSchemas } from "../../src/schemas";
 import { defineTask } from "../../src/task-definition";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
-import { install, openSession, outcome, waitUntilBlocked } from "../fixtures/sessions";
+import {
+	install,
+	openSession,
+	outcome,
+	settle,
+	waitUntilBlocked,
+	type Session,
+} from "../fixtures/sessions";
 import { loseFirstResponse } from "../test-utils";
 
 type Spec = Partial<StartExecutionArgs["spec"]>;
@@ -101,7 +107,7 @@ describe("ctx.invoke calls made at once (Postgres integration)", () => {
 			{ invocable: true },
 			async (_e, ctx) => {
 				const many = await Promise.all(
-					Array.from({ length: 501 }, (_, i) => ctx.invoke(`c${i}`, { name: "work" }, { i })),
+					Array.from({ length: 209 }, (_, i) => ctx.invoke(`c${i}`, { name: "work" }, { i })),
 				);
 				const one = await ctx.invoke("one", { name: "work" }, { i: -1 });
 				attempts.push([...many, one]);
@@ -116,9 +122,9 @@ describe("ctx.invoke calls made at once (Postgres integration)", () => {
 		await db.clock.advance("1m");
 		await orchestrator.drain();
 
-		// 500 together, and the 501st and the later call each on their own
-		expect(together).toHaveBeenCalledTimes(1);
-		expect(alone).toHaveBeenCalledTimes(2);
+		// 100 in each of two statements, then too few to share one: 9, and the later call
+		expect(together).toHaveBeenCalledTimes(2);
+		expect(alone).toHaveBeenCalledTimes(10);
 		expect(attempts).toHaveLength(2);
 		expect(attempts[1]).toEqual(attempts[0]);
 		expect(attempts[0]?.every(({ started }) => started)).toBe(true);
@@ -127,9 +133,9 @@ describe("ctx.invoke calls made at once (Postgres integration)", () => {
 			where task_key = 'work'
 		`;
 		const byId = new Map(rows.map(({ id, i }) => [id, i]));
-		expect(rows).toHaveLength(502);
+		expect(rows).toHaveLength(210);
 		expect(attempts[0]?.map(({ id }) => byId.get(id))).toEqual([
-			...Array.from({ length: 501 }, (_, i) => i),
+			...Array.from({ length: 209 }, (_, i) => i),
 			-1,
 		]);
 	}, 60000);
@@ -151,7 +157,7 @@ describe("ctx.invoke calls made at once (Postgres integration)", () => {
 				const next = random(seed);
 				const pick = <T>(values: readonly [T, ...T[]]): T =>
 					values[Math.floor(next() * values.length)] || values[0];
-				const maybe = <T>(value: T) => (next() < 0.3 ? value : undefined);
+				const maybe = <T>(value: T) => (next() < 0.3 ? value : null);
 				const { id, call } = await claimed(db);
 				const scope = `${seed}:${atOnce}`;
 				// Executions holding some of the dedupe keys, in every state
@@ -178,31 +184,39 @@ describe("ctx.invoke calls made at once (Postgres integration)", () => {
 						(${id}, 'default', 's0', ${db.sql.json({ id, started: true })}),
 						(${id}, 'default', 's1', ${db.sql.json({ id })})
 				`;
-				const calls = Array.from({ length: 2 + Math.floor(next() * 25) }, () => {
-					const key = `s${Math.floor(next() * 40)}`;
-					const dedupe = next() < 0.6 ? `${scope}:${Math.floor(next() * 12)}` : `${id}:${key}`;
-					return call(
-						key,
-						{
-							task_key: pick(["work", "more"]),
-							queue: pick(["default", "other", "it's"]),
-							payload: pick<Payload | null>([
-								null,
-								{ text: `a "quoted" \\ ü ${key}`, n: 1.5 },
-								{ list: [1, null] },
-							]),
-							dedupe_key: dedupe,
-							run_at: maybe(new Date("2030-01-01T00:00:00.123Z")),
-							priority: maybe(7),
-							group: maybe("g"),
-							trace_context: maybe({ traceparent: "00-abc" }),
-							metadata: maybe({ tenant: "t" }),
-							on_settled: maybe({
-								signal: { task_key: "parent", queue: "default", key: "k" },
-							}),
-						},
-						next() < 0.3,
-					);
+				const calls = Array.from({ length: 15 + Math.floor(next() * 30) }, () => {
+					const key = `s${Math.floor(next() * 60)}`;
+					const dedupe = next() < 0.2 ? `${scope}:${Math.floor(next() * 12)}` : `${id}:${key}`;
+					// Required: a new field of a started execution must be compared here too
+					const spec: Required<
+						Omit<
+							StartExecutionArgs["spec"],
+							| "throttle"
+							| "debounce"
+							| "cron_expression"
+							| "parent_execution_id"
+							| "parent_step_key"
+							| "parent_timeout_ms"
+						>
+					> = {
+						task_key: pick(["work", "more"]),
+						queue: pick(["default", "other", "it's"]),
+						payload: pick<Payload | null>([
+							null,
+							{ text: `a "quoted" \\ ü ${key}`, n: 1.5 },
+							{ list: [1, null] },
+						]),
+						dedupe_key: dedupe,
+						run_at: maybe(new Date("2030-01-01T00:00:00.123Z")),
+						priority: maybe(7),
+						group: maybe("g"),
+						trace_context: maybe({ traceparent: "00-abc" }),
+						metadata: maybe({ tenant: "t" }),
+						on_settled: maybe({
+							signal: { task_key: "parent", queue: "default", key: "k" },
+						}),
+					};
+					return call(key, spec, next() < 0.3);
 				});
 
 				let returned: ({ id: string; started: boolean } | null)[] = [];
@@ -212,12 +226,13 @@ describe("ctx.invoke calls made at once (Postgres integration)", () => {
 				const rows = await db.sql<
 					{ id: string; task_key: string; queue: string; dedupe_key: string; ordinary: boolean }[]
 				>`
-					select id, task_key, queue, payload, trace_context, metadata, priority, "group",
-						dedupe_key, parent_execution_id, cancel_with_parent, on_settled, cancelled, is_available,
-						attempts, singleton_on is null as ordinary, completed_at is null as open,
-						failed_at is null as unfailed,
-						case when run_at > '2029-01-01' then run_at end as run_at, abs(extract(epoch from run_at - created_at)) < 5 as due_now
-					from pgconductor._private_executions
+					select id, task_key, queue, dedupe_key, singleton_on is null as ordinary,
+						-- Every column, so one that only one of the statements sets shows
+						to_jsonb(e) - '{id,created_at,run_at,locked_at,locked_by,completed_at,failed_at,singleton_on}'::text[]
+							as stored,
+						case when run_at > '2029-01-01' then run_at end as run_at,
+						abs(extract(epoch from run_at - created_at)) < 5 as due_now
+					from pgconductor._private_executions e
 					where dedupe_key like ${`${scope}:%`} or dedupe_key like ${`${id}:%`}
 					order by created_at, id
 				`;
@@ -236,8 +251,8 @@ describe("ctx.invoke calls made at once (Postgres integration)", () => {
 			};
 			expect(await run(true), `seed ${seed}`).toBe(await run(false));
 		}
-		expect(together).toHaveBeenCalledTimes(rounds);
-		// None fell back to single statements
+		// Nearly every round shares a statement, and none fell back to single ones
+		expect(together.mock.calls.length).toBeGreaterThan(rounds / 2);
 		for (const { type } of together.mock.settledResults) expect(type).toBe("fulfilled");
 	}, 60000);
 
@@ -256,124 +271,206 @@ describe("ctx.invoke calls made at once (Postgres integration)", () => {
 		expect(rows.map(({ key }) => key)).toEqual(keys);
 	});
 
+	/** Enough calls to share a statement */
+	const keys = Array.from({ length: 12 }, (_, i) => `k${String(i).padStart(2, "0")}`);
+
 	test("a call the database refuses fails alone", async () => {
 		const db = await installed();
 		const { id, call } = await claimed(db);
+		const together = vi.spyOn(db.client, "startExecutions");
 		const starting = starter(db.client);
-		const circular: { self?: object } = {};
-		circular.self = circular;
+		const circular = call("circular");
+		const loop: { self?: object } = {};
+		loop.self = loop;
+		Object.assign(circular.spec, { payload: loop });
+		const refused = [
+			call("unknown-queue", { queue: "missing" }),
+			call("nul", { payload: { text: "\u0000" } }),
+			call("invalid-date", { run_at: new Date(Number.NaN) }),
+			circular,
+		];
 		const results = await Promise.allSettled(
-			[
-				call("a"),
-				call("unknown-queue", { queue: "missing" }),
-				call("nul", { payload: { text: "\u0000" } }),
-				call("invalid-date", { run_at: new Date(Number.NaN) }),
-				call("circular", { payload: JSON.parse("{}") }),
-				call("b"),
-			].map((args) => {
-				if (args.key === "circular") Object.assign(args.spec, { payload: circular });
-				return starting.start(args);
-			}),
+			[...keys.map((key) => call(key)), ...refused].map((args) => starting.start(args)),
 		);
+		expect(together).toHaveBeenCalledTimes(1);
 		expect(results.map(({ status }) => status)).toEqual([
-			"fulfilled",
-			"rejected",
-			"rejected",
-			"rejected",
-			"rejected",
-			"fulfilled",
+			...keys.map(() => "fulfilled"),
+			...refused.map(() => "rejected"),
 		]);
 		const steps = await db.sql<{ key: string }[]>`
 			select key from pgconductor._private_steps where execution_id = ${id} order by key
 		`;
-		expect(steps.map(({ key }) => key)).toEqual(["a", "b"]);
+		expect(steps.map(({ key }) => key)).toEqual(keys);
 	});
 
-	test("starts nothing once the claim is lost", async () => {
+	test("few calls, and calls with a dedupe key of their own, use their own statements", async () => {
 		const db = await installed();
-		const { id, call } = await claimed(db);
-		await db.sql`
-			update pgconductor._private_executions set claim_token = gen_random_uuid() where id = ${id}
-		`;
-		expect(await startAll(db.client, [call("a"), call("b")])).toEqual([null, null]);
-		const rows = await db.sql`
-			select id from pgconductor._private_executions where task_key = 'work'
-		`;
-		expect(rows).toHaveLength(0);
+		const { call } = await claimed(db);
+		const together = vi.spyOn(db.client, "startExecutions");
+		await startAll(
+			db.client,
+			keys.slice(0, 9).map((key) => call(key)),
+		);
+		const own = await startAll(
+			db.client,
+			keys.map((key) => call(`own-${key}`, { dedupe_key: "shared" })),
+		);
+		expect(together).not.toHaveBeenCalled();
+		expect(own.filter((row) => row?.started)).toHaveLength(1);
+		expect(new Set(own.map((row) => row?.id)).size).toBe(1);
 	});
 
-	test("a lost response starts no second executions", async () => {
+	test("a step key used twice at once starts what the first call names", async () => {
+		const db = await installed();
+		const { call } = await claimed(db);
+		const twice = call("k00", { task_key: "more", dedupe_key: "other" });
+		const started = await startAll(db.client, [...keys.map((key) => call(key)), twice]);
+		expect(started.at(-1)).toEqual(started[0]);
+		const rows = await db.sql`
+			select id from pgconductor._private_executions where task_key in ('work', 'more')
+		`;
+		expect(rows).toHaveLength(keys.length);
+	});
+
+	test("a lost response starts no second executions, also when some were removed since", async () => {
 		const db = await installed();
 		const { call } = await claimed(db);
 		const client = new DatabaseClient({
-			sql: loseFirstResponse(db.sql, "started_executions"),
+			sql: loseFirstResponse(db.sql, "started_executions", {
+				// One completed and was removed (removeOnComplete), one was cancelled
+				beforeLoss: async () => {
+					await db.sql`delete from pgconductor._private_executions where payload->>'key' = 'k00'`;
+					await db.sql`
+						select pgconductor.cancel_execution(id) from pgconductor._private_executions
+						where payload->>'key' = 'k01'
+					`;
+				},
+			}),
 			logger: new DefaultLogger(),
 		});
-		const started = await startAll(client, [call("a"), call("b")]);
+		const started = await startAll(
+			client,
+			keys.map((key) => call(key)),
+		);
 		const rows = await db.sql<{ id: string }[]>`
 			select id from pgconductor._private_executions where task_key = 'work' order by payload->>'key'
 		`;
-		expect(started).toEqual(rows.map(({ id }) => ({ id, started: true })));
-		expect(rows).toHaveLength(2);
+		expect(started.every((row) => row?.started)).toBe(true);
+		expect(started.slice(1).map((row) => row?.id)).toEqual(rows.map(({ id }) => id));
 	});
 
 	test("large payloads are split over statements", async () => {
 		const db = await installed();
 		const { call } = await claimed(db);
 		const together = vi.spyOn(db.client, "startExecutions");
-		const text = "x".repeat(300 * 1024);
+		const text = "x".repeat(10 * 1024);
 		const started = await startAll(
 			db.client,
-			["a", "b", "c", "d", "e", "f"].map((key) => call(key, { payload: { text } })),
+			Array.from({ length: 50 }, (_, i) => call(`k${i}`, { payload: { text } })),
 		);
-		expect(new Set(started.map((row) => row?.id)).size).toBe(6);
+		expect(new Set(started.map((row) => row?.id)).size).toBe(50);
 		expect(together).toHaveBeenCalledTimes(2);
 	});
 
-	test("two executions starting the same keys in opposite order do not deadlock", async () => {
+	// Each writer runs while the calls hold the starting execution, uncommitted. What it leaves must
+	// not depend on whether the calls shared a statement.
+	describe.each([
+		{ statements: "a shared statement", atOnce: true },
+		{ statements: "statements of their own", atOnce: false },
+	])("writers waiting for $statements", ({ atOnce }) => {
+		async function during(write: (session: Session, parent: StartExecutionArgs) => unknown) {
+			const db = await installed();
+			const { id, call } = await claimed(db);
+			const a = await openSession(db);
+			const b = await openSession(db);
+			try {
+				const client = new DatabaseClient({ sql: a.sql, logger: new DefaultLogger() });
+				const together = vi.spyOn(client, "startExecutions");
+				const calls = keys.map((key) => call(key, {}, true));
+				await a.sql`begin`;
+				if (atOnce) await startAll(client, calls);
+				else for (const args of calls) await client.startExecution(args);
+				expect(together).toHaveBeenCalledTimes(atOnce ? 1 : 0);
+				const written = outcome(Promise.resolve(write(b, call("writer"))));
+				await waitUntilBlocked(db.sql, b, a);
+				await a.sql`commit`;
+				expect(await written).toBe("ok");
+			} finally {
+				await Promise.allSettled([a.end(), b.end()]);
+			}
+			const [parent] = await db.sql`
+				select cancelled, signal_count, failed_at is not null as failed
+				from pgconductor._private_executions where id = ${id}
+			`;
+			const children = await db.sql<{ cancelled: boolean; failed: boolean }[]>`
+				select cancelled, failed_at is not null as failed
+				from pgconductor._private_executions where parent_execution_id = ${id}
+			`;
+			return { parent, children };
+		}
+
+		test("a signal is stored after them", async () => {
+			const { parent, children } = await during(
+				({ sql }, { executionId }) =>
+					sql`select pgconductor.signal_execution(${executionId}::uuid, 'n'::text, 'id'::text)`,
+			);
+			expect(parent).toMatchObject({ signal_count: 1, failed: false });
+			expect(children).toHaveLength(keys.length);
+		});
+
+		test("a cancellation flags the starting execution", async () => {
+			const { parent, children } = await during(
+				({ sql }, { executionId }) =>
+					sql`select pgconductor.cancel_execution(${executionId}::uuid)`,
+			);
+			expect(parent).toMatchObject({ cancelled: true, failed: false });
+			expect(children).toHaveLength(keys.length);
+		});
+
+		test("a permanent failure cancels all they started with cancelWithParent", async () => {
+			const { parent, children } = await during(
+				({ sql }, { executionId, orchestratorId, claimToken }) =>
+					settle(sql, orchestratorId, [
+						{
+							execution_id: executionId,
+							claim_token: claimToken,
+							task_key: "parent",
+							status: "permanently_failed",
+							error: "failed",
+						},
+					]),
+			);
+			expect(parent).toMatchObject({ failed: true });
+			expect(children).toHaveLength(keys.length);
+			expect(children.every(({ failed, cancelled }) => failed && cancelled)).toBe(true);
+		});
+	});
+
+	test("starts nothing when the claim ends while the statement waits for it", async () => {
 		const db = await installed();
-		const one = await claimed(db);
-		const two = await claimed(db);
-		const keys = ["a", "b", "c", "d"];
-		const calls = ({ call }: typeof one, order: string[]) =>
-			order.map((key) => call(key, { dedupe_key: `shared:${key}` }));
+		const { id, call } = await claimed(db);
 		const a = await openSession(db);
 		const b = await openSession(db);
 		try {
-			const start = (session: typeof a, args: StartExecutionArgs[]) =>
-				startAll(new DatabaseClient({ sql: session.sql, logger: new DefaultLogger() }), args);
 			await a.sql`begin`;
-			const first = await start(a, calls(one, keys));
-			const waiting = start(b, calls(two, keys.toReversed()));
-			const done = outcome(waiting);
+			await a.sql`
+				update pgconductor._private_executions set locked_by = null, locked_at = null, claim_token = null
+				where id = ${id}
+			`;
+			const client = new DatabaseClient({ sql: b.sql, logger: new DefaultLogger() });
+			const starting = startAll(
+				client,
+				keys.map((key) => call(key)),
+			);
 			await waitUntilBlocked(db.sql, b, a);
 			await a.sql`commit`;
-			expect(await done).toBe("ok");
-			expect(first.every((row) => row?.started)).toBe(true);
-			expect((await waiting).toReversed()).toEqual(
-				first.map((row) => ({ id: row?.id, started: false })),
-			);
+			expect(await starting).toEqual(keys.map(() => null));
 		} finally {
 			await Promise.allSettled([a.end(), b.end()]);
 		}
-
-		// And racing for real, with fresh keys each round
-		const sql = postgres(db.url, { max: 2, onnotice: () => {} });
-		const client = new DatabaseClient({ sql, logger: new DefaultLogger() });
-		const together = vi.spyOn(client, "startExecutions");
-		try {
-			for (let round = 0; round < 20; round++) {
-				const names = Array.from({ length: 40 }, (_, i) => `r${round}-${i}`);
-				const [x, y] = await Promise.all([
-					startAll(client, calls(one, names)),
-					startAll(client, calls(two, names.toReversed())),
-				]);
-				expect(y.toReversed().map((row) => row?.id)).toEqual(x.map((row) => row?.id));
-				for (const [i, row] of y.toReversed().entries()) expect(row?.started).toBe(!x[i]?.started);
-			}
-			for (const { type } of together.mock.settledResults) expect(type).toBe("fulfilled");
-		} finally {
-			await sql.end();
-		}
-	}, 60000);
+		const rows = await db.sql`
+			select id from pgconductor._private_executions where task_key = 'work'
+		`;
+		expect(rows).toHaveLength(0);
+	});
 });

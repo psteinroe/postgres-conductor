@@ -134,7 +134,7 @@ Both inherit the caller's [metadata](execution-metadata.md) unless `metadata` ov
 
 Retrying the invoking attempt never starts a second execution, even if it crashed right after the start: the execution is deduplicated by a key derived from the caller and the step name. Pass `dedupe_key` to use your own key instead, for example to reconnect to a workflow for a conversation. If an execution of the task already holds the key, `ctx.invoke()` returns its ID with `started: false`, without starting or updating anything.
 
-To start many executions, call `ctx.invoke()` for all of them at once. Calls made together share a few statements, so this is much faster than awaiting each one:
+To start many executions, call `ctx.invoke()` for all of them at once. Many calls made together share a few statements, so this is much faster than awaiting each one (calls with a `dedupe_key` of their own do not share):
 
 ```typescript
 await Promise.all(

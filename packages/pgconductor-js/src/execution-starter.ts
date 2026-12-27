@@ -1,28 +1,35 @@
 import type { DatabaseClient } from "./database-client.js";
+import { Deferred } from "./lib/deferred.js";
 import {
 	startExecutionRow,
 	type StartedExecution,
 	type StartExecutionArgs,
 } from "./query-builder.js";
 
-// Limits of one statement, which holds the row lock of the starting execution while it runs
-const MAX_CALLS = 500;
-const MAX_CHARS = 1024 * 1024;
+/** Fewer calls each use their own statement */
+const MIN_CALLS = 10;
+// Limits of one shared statement, which locks the starting execution while it runs
+const MAX_CALLS = 100;
+const MAX_CHARS = 256 * 1024;
 
 type Call = {
 	args: StartExecutionArgs;
+	started: Promise<StartedExecution | null>;
 	resolve: (started: StartedExecution | null) => void;
 	reject: (error: unknown) => void;
 };
 
 /**
- * Starts the executions of one attempt's `ctx.invoke()` calls. Calls made in the same tick share
- * statements: each statement locks the starting execution, so one per call would run one after
- * another. A call on its own keeps its own statement.
+ * Starts the executions of one attempt's `ctx.invoke()` calls. Many calls made in the same tick
+ * share statements: each statement locks the starting execution, so one per call would run one
+ * after another.
+ *
+ * Only calls with their default dedupe key share one. It names this execution and the step, so no
+ * two calls of a statement meet on a key, and no other execution's calls wait for it.
  */
 export class ExecutionStarter {
-	/** Calls made in the same tick, in order */
-	#calls: Call[] = [];
+	/** Calls made in the same tick that can share a statement, by step key */
+	#calls = new Map<string, Call>();
 
 	constructor(
 		private readonly db: Pick<DatabaseClient, "startExecution" | "startExecutions">,
@@ -31,24 +38,38 @@ export class ExecutionStarter {
 
 	/** Returns null when this worker no longer holds the starting execution */
 	start(args: StartExecutionArgs): Promise<StartedExecution | null> {
-		return new Promise((resolve, reject) => {
-			this.#calls.push({ args, resolve, reject });
-			if (this.#calls.length === 1) queueMicrotask(() => this.flush());
-		});
+		const { key } = args;
+		const startOne = () => this.startOne(args);
+		// A step key used twice: the first call stores the step, this one returns it
+		const first = this.#calls.get(key);
+		if (first) return first.started.then(startOne, startOne);
+		if (args.spec.dedupe_key !== `${args.executionId}:${key}`) return startOne();
+		const { promise: started, resolve, reject } = new Deferred<StartedExecution | null>();
+		this.#calls.set(key, { args, started, resolve, reject });
+		if (this.#calls.size === 1) queueMicrotask(() => this.flush());
+		return started;
+	}
+
+	private startOne(args: StartExecutionArgs): Promise<StartedExecution | null> {
+		return this.db.startExecution(args, { signal: this.signal });
+	}
+
+	private startEach(calls: Call[]): void {
+		for (const { args, resolve, reject } of calls) this.startOne(args).then(resolve, reject);
 	}
 
 	private flush(): void {
-		const calls = this.#calls;
-		this.#calls = [];
-		if (calls.length === 1) return this.startEach(calls);
+		const calls = [...this.#calls.values()];
+		this.#calls = new Map();
+		if (calls.length < MIN_CALLS) return this.startEach(calls);
 
 		let batch: Call[] = [];
-		let rows = new Map<string, string>();
+		let rows: string[] = [];
 		let chars = 0;
 		const send = () => {
-			if (batch.length > 0) void this.startTogether(batch, [...rows.values()]);
+			void this.startTogether(batch, rows);
 			batch = [];
-			rows = new Map();
+			rows = [];
 			chars = 0;
 		};
 		for (const call of calls) {
@@ -62,22 +83,15 @@ export class ExecutionStarter {
 			}
 			if (batch.length === MAX_CALLS || chars + row.length > MAX_CHARS) send();
 			batch.push(call);
-			// Calls with the same step key return what the first one started
-			if (rows.has(call.args.key)) continue;
-			rows.set(call.args.key, row);
+			rows.push(row);
 			chars += row.length;
 		}
 		send();
 	}
 
-	private startEach(calls: Call[]): void {
-		for (const { args, resolve, reject } of calls)
-			this.db.startExecution(args, { signal: this.signal }).then(resolve, reject);
-	}
-
 	private async startTogether(calls: Call[], rows: string[]): Promise<void> {
 		const [first] = calls;
-		if (!first || calls.length === 1) return this.startEach(calls);
+		if (!first || calls.length < MIN_CALLS) return this.startEach(calls);
 		const { executionId, queue, orchestratorId, claimToken } = first.args;
 		try {
 			const started = await this.db.startExecutions({
@@ -86,13 +100,8 @@ export class ExecutionStarter {
 				orchestratorId,
 				claimToken,
 				rows,
-				queues: calls.map(({ args }) => args.spec.queue),
 			});
-			for (const { args, resolve } of calls) {
-				const result = started.get(args.key);
-				// Each caller owns its result
-				resolve(result ? { ...result } : null);
-			}
+			for (const { args, resolve } of calls) resolve(started.get(args.key) || null);
 		} catch {
 			// One call the database refuses rolls back all of them; on their own, only it fails. When
 			// the statement committed and its response was lost, each call finds its step stored.
