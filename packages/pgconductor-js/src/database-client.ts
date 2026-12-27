@@ -30,6 +30,7 @@ import {
 	type CountStepsArgs,
 	type SaveStepArgs,
 	type StartExecutionArgs,
+	type StartExecutionsArgs,
 	type ClearWaitingStateArgs,
 	type EmitEventArgs,
 	type RegisterEventWaitArgs,
@@ -1098,6 +1099,20 @@ export class DatabaseClient {
 		});
 		const row = rows[0];
 		return row ? { id: row.id, started: row.started === true } : null;
+	}
+
+	/**
+	 * Starts many executions of one execution, by step key. Empty when this worker no longer holds
+	 * it. An error fails the calls together, so the caller starts them one by one instead of
+	 * retrying this.
+	 */
+	async startExecutions(args: StartExecutionsArgs): Promise<Map<string, StartedExecution>> {
+		const rows = await this.query(() => this.builder.buildStartExecutions(args), {
+			label: "startExecutions",
+			makesWork: true,
+			expectError: true,
+		});
+		return new Map(rows.map(({ key, id, started }) => [key, { id, started: started === true }]));
 	}
 
 	async checkMetadata(metadata: Payload, opts?: QueryMethodOptions): Promise<void> {

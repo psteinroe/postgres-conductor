@@ -134,6 +134,14 @@ Both inherit the caller's [metadata](execution-metadata.md) unless `metadata` ov
 
 Retrying the invoking attempt never starts a second execution, even if it crashed right after the start: the execution is deduplicated by a key derived from the caller and the step name. Pass `dedupe_key` to use your own key instead, for example to reconnect to a workflow for a conversation. If an execution of the task already holds the key, `ctx.invoke()` returns its ID with `started: false`, without starting or updating anything.
 
+To start many executions, call `ctx.invoke()` for all of them at once. Calls made together share a few statements, so this is much faster than awaiting each one:
+
+```typescript
+await Promise.all(
+  items.map((item) => ctx.invoke(`item-${item.id}`, { name: "process-item" }, item)),
+);
+```
+
 ### Cancelling with the Parent
 
 Pass `cancelWithParent: true` to cancel the execution together with the caller: when the caller is cancelled or fails permanently, the execution is cancelled with the same reason, whatever state it is in (pending, running or suspended in a sleep, wait or child). This applies transitively to executions it started with `cancelWithParent` and to the children it waits on:

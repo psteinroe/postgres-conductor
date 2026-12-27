@@ -44,6 +44,7 @@ export class MockDatabaseClient implements IDatabaseClient {
 	saveStep = vi.fn(async (_args) => ({ existing: null }));
 	setState = vi.fn(async (_args) => true);
 	startExecution = vi.fn(async () => ({ id: "mock-started-id", started: true }));
+	startExecutions = vi.fn(async () => new Map<string, { id: string; started: boolean }>());
 	checkMetadata = vi.fn(async () => {});
 	clearWaitingState = vi.fn(async () => true);
 	registerEventWait = vi.fn(async () => null);

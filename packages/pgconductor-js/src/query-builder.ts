@@ -228,6 +228,38 @@ export type StartExecutionArgs = {
 	cancelWithParent: boolean;
 };
 
+export type StartExecutionsArgs = Pick<
+	StartExecutionArgs,
+	"executionId" | "queue" | "orchestratorId" | "claimToken"
+> & {
+	/** Calls with distinct step keys, from `startExecutionRow()`, in the order they were made */
+	rows: string[];
+	/** The queues they start executions on */
+	queues: string[];
+};
+
+function textLiteral(value: string): string {
+	return `E'${value.replaceAll("\\", "\\\\").replaceAll("'", "''")}'::text`;
+}
+
+/** A `ctx.invoke()` call as json text, a row of `buildStartExecutions()` */
+export function startExecutionRow({ key, spec, cancelWithParent }: StartExecutionArgs): string {
+	return JSON.stringify({
+		key,
+		task_key: spec.task_key,
+		queue: spec.queue,
+		payload: spec.payload || null,
+		trace_context: spec.trace_context || null,
+		metadata: spec.metadata || null,
+		run_at: spec.run_at ? spec.run_at.toISOString() : null,
+		dedupe_key: spec.dedupe_key,
+		priority: spec.priority || 0,
+		group: spec.group || null,
+		cancel_with_parent: cancelWithParent,
+		on_settled: spec.on_settled || null,
+	});
+}
+
 export type ClearWaitingStateArgs = {
 	executionId: string;
 	queue: string;
@@ -1924,6 +1956,104 @@ export class QueryBuilder {
 			select id, started from stored_step
 			union all
 			select id, started from started_execution
+		`;
+	}
+
+	/**
+	 * `buildStartExecution()` for many calls of one execution: the same fence, memo and dedupe, with
+	 * the result of each call as if they ran one after another.
+	 *
+	 * It holds the locks of all its rows until it commits, so it takes none on an execution that
+	 * holds a dedupe key already: a settlement locks several of those in its own order. New ones are
+	 * inserted in dedupe key order, so two parents starting the same keys wait instead of deadlock.
+	 */
+	buildStartExecutions({
+		executionId,
+		queue,
+		orchestratorId,
+		claimToken,
+		rows,
+		queues,
+	}: StartExecutionsArgs): PendingQuery<(StartedExecution & { key: string })[]> {
+		// Literals, not parameters: a cached generic plan prunes partitions only by constants
+		const targetQueues = this.sql.unsafe([...new Set(queues)].sort().map(textLiteral).join(", "));
+		return this.sql<(StartedExecution & { key: string })[]>`
+			with claimed_execution as materialized (
+				select e.id, e.queue
+				from pgconductor._private_executions e
+				where e.id = ${executionId}::uuid
+					and e.queue = ${queue}::text
+					and e.locked_by = ${orchestratorId}::uuid
+					and e.claim_token = ${claimToken}::uuid
+				for update
+			), calls as materialized (
+				-- Sorted before the ids and times are drawn, so claims see the executions in call order
+				select i.*,
+					pgconductor._private_portable_uuidv7() as new_id,
+					pgconductor._private_current_time() as now_ts,
+					(
+						select coalesce(s.result, 'null'::jsonb)
+						from pgconductor._private_steps s
+						where s.execution_id = c.id and s.key = i.key
+					) as stored,
+					(
+						select e.id
+						from pgconductor._private_executions e
+						where e.task_key = i.task_key
+							and e.dedupe_key = i.dedupe_key
+							and e.queue = i.queue
+							and e.queue in (${targetQueues})
+							and e.singleton_on is null
+					) as holder_id
+				from claimed_execution c
+				cross join rows from (
+					jsonb_to_recordset(${`[${rows.join(",")}]`}::text::jsonb) as (
+						key text, task_key text, queue text, payload jsonb, trace_context jsonb, metadata jsonb,
+						run_at timestamptz, dedupe_key text, priority integer, "group" text,
+						cancel_with_parent boolean, on_settled jsonb
+					)
+				) with ordinality i(
+					key, task_key, queue, payload, trace_context, metadata,
+					run_at, dedupe_key, priority, "group",
+					cancel_with_parent, on_settled, position
+				)
+				order by i.position
+			), first_calls as (
+				select distinct on (c.task_key, c.queue, c.dedupe_key) c.*
+				from calls c
+				where c.stored is null and c.holder_id is null
+				order by c.task_key, c.queue, c.dedupe_key, c.position
+			), started_executions as (
+				insert into pgconductor._private_executions as e (
+					id, task_key, queue, payload, trace_context, metadata, created_at, run_at, dedupe_key,
+					priority, "group", parent_execution_id, cancel_with_parent, on_settled
+				)
+				select
+					f.new_id, f.task_key, f.queue, f.payload, f.trace_context, f.metadata, f.now_ts,
+					coalesce(f.run_at, f.now_ts), f.dedupe_key, f.priority, f."group",
+					case when f.cancel_with_parent then c.id end, f.cancel_with_parent, f.on_settled
+				from first_calls f, claimed_execution c
+				order by f.task_key, f.queue, f.dedupe_key
+				on conflict (task_key, dedupe_key, queue) where singleton_on is null
+				do update set dedupe_key = excluded.dedupe_key
+				returning e.id, e.task_key, e.queue, e.dedupe_key
+			), results as materialized (
+				select c.key, c.stored is not null as is_stored,
+					case when c.stored is not null then (c.stored->>'id')::uuid
+						else coalesce(c.holder_id, s.id) end as id,
+					case when c.stored is not null then (c.stored->>'started')::boolean
+						else c.holder_id is null and s.id = c.new_id end as started
+				from calls c
+				left join started_executions s
+					on s.task_key = c.task_key and s.queue = c.queue and s.dedupe_key = c.dedupe_key
+			), saved_steps as (
+				insert into pgconductor._private_steps (execution_id, queue, key, result)
+				select c.id, c.queue, r.key, jsonb_build_object('id', r.id, 'started', r.started)
+				from claimed_execution c, results r
+				where not r.is_stored
+				on conflict (execution_id, key) do nothing
+			)
+			select key, id, started from results
 		`;
 	}
 

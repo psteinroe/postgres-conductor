@@ -36,6 +36,7 @@ import {
 	validateState,
 } from "./task-definition.js";
 import type { TaskIdentifier } from "./task.js";
+import { ExecutionStarter } from "./execution-starter.js";
 import type { Logger } from "./lib/logger.js";
 import { WindowChecker } from "./lib/window-checker.js";
 import type { TypedAbortController } from "./lib/typed-abort-controller.js";
@@ -382,12 +383,14 @@ export class TaskContext<
 	/** The last state write of this attempt: writes run one after another */
 	#stateWrites: Promise<unknown> = Promise.resolve();
 	#listensWrite: Promise<unknown> = Promise.resolve();
+	readonly #starter: ExecutionStarter;
 
 	constructor(opts: TaskContextOptions) {
 		this.#opts = opts;
 		if (opts.window) {
 			this.#windowChecker = new WindowChecker(opts.window);
 		}
+		this.#starter = new ExecutionStarter(opts.db, opts.signal);
 	}
 
 	static create<
@@ -874,29 +877,26 @@ export class TaskContext<
 		}
 
 		await checkPayload(this.#opts.taskDefinitions || [], taskOf(task), payload);
-		const started = await this.#opts.db.startExecution(
-			{
-				executionId: this.#opts.execution.id,
-				queue: this.#opts.execution.queue,
-				orchestratorId: this.#opts.execution.locked_by,
-				claimToken: this.#opts.execution.claim_token,
-				key,
-				spec: {
-					task_key: task.name,
-					queue: task.queue || "default",
-					payload,
-					run_at,
-					dedupe_key: dedupe_key || `${this.#opts.execution.id}:${key}`,
-					priority,
-					group,
-					trace_context: this.#opts.telemetry.traceContext(),
-					metadata: await this.childMetadata(metadata),
-					on_settled: onSettledSpec(onSettled),
-				},
-				cancelWithParent,
+		const started = await this.#starter.start({
+			executionId: this.#opts.execution.id,
+			queue: this.#opts.execution.queue,
+			orchestratorId: this.#opts.execution.locked_by,
+			claimToken: this.#opts.execution.claim_token,
+			key,
+			spec: {
+				task_key: task.name,
+				queue: task.queue || "default",
+				payload,
+				run_at,
+				dedupe_key: dedupe_key || `${this.#opts.execution.id}:${key}`,
+				priority,
+				group,
+				trace_context: this.#opts.telemetry.traceContext(),
+				metadata: await this.childMetadata(metadata),
+				on_settled: onSettledSpec(onSettled),
 			},
-			{ signal: this.signal },
-		);
+			cancelWithParent,
+		});
 		return started || this.abortAndHangup({ reason: "suspended" });
 	}
 

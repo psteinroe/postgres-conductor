@@ -13,3 +13,4 @@ packages/pgconductor-js/src/query-builder.ts buildGetExecutions
 packages/pgconductor-js/src/query-builder.ts buildReturnExecutions
 packages/pgconductor-js/src/query-builder.ts buildClearWaitingState
 packages/pgconductor-js/src/query-builder.ts buildStartExecution
+packages/pgconductor-js/src/query-builder.ts buildStartExecutions

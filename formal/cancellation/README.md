@@ -71,7 +71,7 @@ the conformance tests found that the model had ignored the flag there.
 | Action | Code |
 |---|---|
 | `Claim` | `buildGetExecutions` (`for update skip locked`) |
-| `Invoke` | `startExecution` (`ctx.invoke()` with `cancelWithParent`): locks the claimed parent row and inserts the child. It does not check `cancelled`, so it can commit while the cancelled attempt is being settled |
+| `Invoke` | `startExecution` (`ctx.invoke()` with `cancelWithParent`): locks the claimed parent row and inserts the child. It does not check `cancelled`, so it can commit while the cancelled attempt is being settled. `startExecutions` (calls made at once) is several `Invoke` steps under one lock of `p`: it takes the same fence and lock, inserts all its children in one commit, and takes no lock on an execution its snapshot shows holding a dedupe key |
 | `StartSettle`, `StartBatch`, `BeginLock` | `buildReturnExecutions` taking its snapshot. With `LockNotified`, the `notifying` CTE runs a frame with `fx = "settle"` (`_private_lock_notifying`) over the claimed rows and the executions they notify. `StartBatch` is `p` (permanent failure) and `c1` (completion) in one flush |
 | `SLock` | `valid_results ... for update of e`, one claimed row at a time; reads `cancelled` from the locked row |
 | `SLocks` | `_private_complete_children` (waiting parent of a completed child), `_private_fail_waiting_parents` (ancestors, child first), `_private_resolve_result_waits` (result waiters) |
