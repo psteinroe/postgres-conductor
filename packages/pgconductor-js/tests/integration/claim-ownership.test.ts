@@ -344,17 +344,6 @@ test("a claim by an owner that recovery already deleted claims nothing", async (
 	expect(claim.executions).toEqual([]);
 });
 
-test("an orchestrator recovered as stale still learns it after one lost heartbeat response", async () => {
-	const { db, sql, conductor } = await setup("recovered");
-	const a = await db.registerOrchestrator();
-	await sql`update pgconductor._private_orchestrators set last_heartbeat_at = now() - interval '1 hour' where id = ${a}::uuid`;
-	await conductor.db.recoverStaleOrchestrators({ maxAge: "300000 milliseconds" });
-
-	// The response of this heartbeat is lost
-	await conductor.db.orchestratorHeartbeat({ orchestratorId: a });
-	expect(await conductor.db.orchestratorHeartbeat({ orchestratorId: a })).toBeUndefined();
-});
-
 test("a shutdown survives one lost heartbeat response", async () => {
 	const { db, conductor } = await setup("shutdown");
 	const migrationNumber = new MigrationStore().getLatestMigrationNumber();

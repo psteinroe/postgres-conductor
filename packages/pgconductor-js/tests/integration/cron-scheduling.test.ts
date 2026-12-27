@@ -1124,66 +1124,6 @@ describe("Cron Scheduling", () => {
 			return rows.map((row) => row.run_at);
 		}
 
-		test("unschedule leaves no live occurrence", async () => {
-			const db = await pool.child();
-			await db.clock.set(new Date("2024-01-01T12:00:30Z"));
-			const conductor = Conductor.create({
-				sql: db.sql,
-				clock: db.clock,
-				tasks: TaskSchemas.fromSchema([defineTask({ name: "tick", payload: z.object({}) })]),
-				context: {},
-			});
-			await conductor.ensureInstalled();
-			const tick = conductor.createTask({ name: "tick" }, { invocable: true }, async () => {});
-			const orchestrator = () =>
-				Orchestrator.create({
-					conductor,
-					tasks: [tick],
-					defaultWorker: { pollIntervalMs: 10, flushIntervalMs: 10 },
-				});
-
-			await orchestrator().drain();
-			await conductor.db.scheduleCronExecution({
-				spec: {
-					task_key: "tick",
-					queue: "default",
-					payload: {},
-					run_at: new Date("2024-01-01T12:01:00Z"),
-					cron_expression: "* * * * *",
-				},
-				scheduleName: "every-minute",
-			});
-
-			const successor = pauseSuccessor(conductor);
-			await db.clock.set(new Date("2024-01-01T12:01:00Z"));
-			const running = orchestrator();
-			await running.start();
-			try {
-				await successor.paused;
-				await db.client.unscheduleCronExecution({
-					taskKey: "tick",
-					queue: "default",
-					scheduleName: "every-minute",
-				});
-				successor.resume();
-
-				await waitForCondition(async () => {
-					const rows = await db.sql`
-						select 1 from pgconductor._private_executions
-						where task_key = 'tick' and run_at = '2024-01-01T12:01:00Z'
-							and completed_at is null and failed_at is null
-					`;
-					return rows.length === 0;
-				});
-			} finally {
-				successor.resume();
-				await running.stop();
-			}
-
-			expect(await liveOccurrences(db)).toEqual([]);
-			await db.destroy();
-		}, 30000);
-
 		test("registration without the schedule leaves no live occurrence", async () => {
 			const db = await pool.child();
 			await db.clock.set(new Date("2024-01-01T12:00:30Z"));

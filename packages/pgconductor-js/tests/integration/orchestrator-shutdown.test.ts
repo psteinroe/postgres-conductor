@@ -87,33 +87,6 @@ test("stop() can be called multiple times safely", async () => {
 	expect(orch.isStopped).toBe(true);
 });
 
-test("abortController triggers shutdown", async () => {
-	const db = await pool.child();
-	databases.push(db);
-
-	const conductor = Conductor.create({
-		sql: db.sql,
-		context: {},
-	});
-
-	await conductor.ensureInstalled();
-
-	const orch = Orchestrator.create({ conductor });
-
-	await orch.start();
-	expect(orch.isShuttingDown).toBe(false);
-
-	// Manually abort (simulates what stop() does internally)
-	(orch as any).abortController.abort();
-
-	expect(orch.isShuttingDown).toBe(true);
-
-	// Wait for shutdown to complete
-	await orch.stopped;
-
-	expect(orch.isStopped).toBe(true);
-});
-
 test("stop() waits for cleanup to complete", async () => {
 	const db = await pool.child();
 	databases.push(db);

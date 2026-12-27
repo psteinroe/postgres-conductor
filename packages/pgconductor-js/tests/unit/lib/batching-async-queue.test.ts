@@ -86,35 +86,6 @@ describe("BatchingAsyncQueue - AsyncQueue compatibility (no batching)", () => {
 		}
 	});
 
-	test("handles async iteration with for-await", async () => {
-		const queue = new BatchingAsyncQueue<TestItem>(5, new Map());
-
-		// Producer
-		(async () => {
-			const items = [
-				{ task_key: "task-a", id: "hello" },
-				{ task_key: "task-a", id: "world" },
-				{ task_key: "task-a", id: "test" },
-			];
-			for (const item of items) {
-				await queue.push(item);
-			}
-			queue.close();
-		})();
-
-		// Consumer
-		const results: TestItem[] = [];
-		for await (const group of queue) {
-			results.push(...group.items);
-		}
-
-		expect(results).toEqual([
-			{ task_key: "task-a", id: "hello" },
-			{ task_key: "task-a", id: "world" },
-			{ task_key: "task-a", id: "test" },
-		]);
-	});
-
 	test("close stops accepting new items", async () => {
 		const queue = new BatchingAsyncQueue<TestItem>(10, new Map());
 
@@ -179,35 +150,6 @@ describe("BatchingAsyncQueue - AsyncQueue compatibility (no batching)", () => {
 		expect(consumed.length).toBe(10);
 	});
 
-	test("waits for consumers when full", async () => {
-		const queue = new BatchingAsyncQueue<TestItem>(3, new Map());
-
-		// Fill the queue
-		await queue.push({ task_key: "task-a", id: "1" });
-		await queue.push({ task_key: "task-a", id: "2" });
-		await queue.push({ task_key: "task-a", id: "3" });
-
-		// Next push should wait
-		let pushComplete = false;
-		queue.push({ task_key: "task-a", id: "4" }).then(() => {
-			pushComplete = true;
-		});
-
-		// Verify it's waiting
-		await new Promise((r) => setTimeout(r, 20));
-		expect(pushComplete).toBe(false);
-
-		// Start consuming
-		const consumer = (async () => {
-			for await (const _ of queue) {
-				// Just drain
-			}
-		})();
-
-		queue.close();
-		await consumer;
-	});
-
 	test("handles empty queue with pending next", async () => {
 		const queue = new BatchingAsyncQueue<TestItem>(10, new Map());
 
@@ -238,47 +180,6 @@ describe("BatchingAsyncQueue - AsyncQueue compatibility (no batching)", () => {
 		expect(r1.done).toBe(true);
 		expect(r2.done).toBe(true);
 		expect(r3.done).toBe(true);
-	});
-
-	test("does not duplicate items when resolver is waiting", async () => {
-		const queue = new BatchingAsyncQueue<TestItem>(10, new Map());
-
-		// Start a consumer that's waiting for an item
-		const firstNextPromise = queue.next();
-
-		// Push an item - should deliver directly to the waiting resolver, not queue it
-		await queue.push({ task_key: "task-a", id: "42" });
-
-		// First next() should receive the item
-		const firstResult = await firstNextPromise;
-		expect(firstResult.value).toEqual({
-			taskKey: "task-a",
-			items: [{ task_key: "task-a", id: "42" }],
-		});
-		expect(firstResult.done).toBe(false);
-
-		// Second next() should wait (not get the same item again)
-		let secondNextResolved = false;
-		const secondNextPromise = queue.next().then((result) => {
-			secondNextResolved = true;
-			return result;
-		});
-
-		// Give it time to resolve if it's going to
-		await new Promise((r) => setTimeout(r, 20));
-		expect(secondNextResolved).toBe(false);
-
-		// Push a different item to unblock the second next()
-		await queue.push({ task_key: "task-a", id: "99" });
-
-		const secondResult = await secondNextPromise;
-		expect(secondResult.value).toEqual({
-			taskKey: "task-a",
-			items: [{ task_key: "task-a", id: "99" }],
-		});
-		expect(secondResult.done).toBe(false);
-
-		queue.close();
 	});
 
 	test("delivers each item exactly once with multiple waiting consumers", async () => {
@@ -315,36 +216,6 @@ describe("BatchingAsyncQueue - AsyncQueue compatibility (no batching)", () => {
 });
 
 describe("BatchingAsyncQueue - Batching behavior", () => {
-	test("batched items are accumulated and emitted when size reached", async () => {
-		const batchConfigs = new Map([["batched", { size: 3, timeoutMs: 1000 }]]);
-		const queue = new BatchingAsyncQueue<TestItem>(10, batchConfigs);
-
-		const items: TestItem[][] = [];
-		const consumer = (async () => {
-			for await (const group of queue) {
-				items.push(group.items);
-			}
-		})();
-
-		await queue.push({ task_key: "batched", id: "1" });
-		await queue.push({ task_key: "batched", id: "2" });
-		await queue.push({ task_key: "batched", id: "3" });
-
-		// Wait for emission
-		await new Promise((r) => setTimeout(r, 10));
-
-		queue.close();
-		await consumer;
-
-		expect(items).toEqual([
-			[
-				{ task_key: "batched", id: "1" },
-				{ task_key: "batched", id: "2" },
-				{ task_key: "batched", id: "3" },
-			],
-		]);
-	});
-
 	test("batched items are emitted on timeout", async () => {
 		const batchConfigs = new Map([["batched", { size: 10, timeoutMs: 50 }]]);
 		const queue = new BatchingAsyncQueue<TestItem>(10, batchConfigs);

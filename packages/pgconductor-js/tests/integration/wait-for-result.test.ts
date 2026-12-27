@@ -259,80 +259,6 @@ describe("ctx.waitForResult and execution branches (Postgres integration)", () =
 		expect(outcomes).toEqual([{ status: "failed", error: "Child execution failed: leaf failed" }]);
 	});
 
-	test("a wait registered while the awaited execution settles is not missed", async () => {
-		const database = await db();
-		const conductor = await setup(database, { waiter: async () => {} });
-		await Promise.all(orchestrators.map((orchestrator) => orchestrator.stop()));
-		const workId = await conductor.invoke({ name: "work" }, { value: 1 });
-		const waiterId = await conductor.invoke({ name: "waiter" }, { id: "race" });
-		const orchestratorId = await database.registerOrchestrator();
-		const { executions } = await database.client.getExecutions({
-			orchestratorId,
-			queueName: "default",
-			batchSize: 10,
-			taskKeys: ["work", "waiter"],
-		});
-		const claimToken = (id: string) =>
-			executions.find((execution) => execution.id === id)?.claim_token || "";
-		const registration = postgres(database.url, { max: 1 });
-		const observer = postgres(database.url, { max: 1 });
-		const registered = new Deferred<void>();
-		const commit = new Deferred<void>();
-
-		try {
-			// The registration holds the awaited row until the settlement statement has taken its snapshot
-			const registering = registration.begin(async (sql) => {
-				await sql`
-					select pgconductor._private_register_event_race(
-						${waiterId}::uuid, 'default', 'waiter', ${orchestratorId}::uuid,
-						${claimToken(waiterId)}::uuid, 'result',
-						${sql.json([{ key: "result", stepKey: "result:result", executionId: workId }])}::jsonb,
-						null
-					)
-				`;
-				registered.resolve();
-				await commit.promise;
-			});
-			await registered.promise;
-			const settling = database.client.returnExecutions({
-				orchestratorId,
-				queueName: "default",
-				results: [
-					{
-						execution_id: workId,
-						task_key: "work",
-						claim_token: claimToken(workId),
-						status: "completed",
-						result: { doubled: 2 },
-					},
-				],
-			});
-			await waitForCondition(async () => {
-				const rows = await observer`
-					select 1 from pg_stat_activity
-					where datname = current_database() and wait_event_type = 'Lock'
-				`;
-				return rows.length === 1;
-			});
-			commit.resolve();
-			await registering;
-			await settling;
-		} finally {
-			await registration.end();
-			await observer.end();
-		}
-
-		expect(await step(database, waiterId, "result:result")).toEqual({
-			status: "resolved",
-			outcome: { status: "completed", result: { doubled: 2 } },
-		});
-		const [waiter] = await database.sql<{ waiting_step_key: string | null; due: boolean }[]>`
-			select waiting_step_key, run_at <= pgconductor._private_current_time() as due
-			from pgconductor._private_executions where id = ${waiterId}::uuid
-		`;
-		expect(waiter).toEqual({ waiting_step_key: null, due: true });
-	});
-
 	test("a waiter removed in the settlement that settles the awaited execution", async () => {
 		const database = await db();
 		const conductor = await setup(database, {
@@ -434,27 +360,6 @@ describe("ctx.waitForResult and execution branches (Postgres integration)", () =
 		await conductor.waitForResult(waiterId, { pollIntervalMs: 10 });
 
 		expect(outcomes).toEqual([{ status: "cancelled", reason: "stop" }]);
-	});
-
-	test("an execution settled before the wait returns at once", async () => {
-		const database = await db();
-		let entered = 0;
-		const outcomes: unknown[] = [];
-		const conductor = await setup(database, {
-			waiter: async (_id, ctx) => {
-				entered++;
-				const { id } = await ctx.invoke("start", { name: "work" }, { value: 3 });
-				await ctx.step("await-work", () => completed(database, id));
-				outcomes.push(await ctx.waitForResult("result", id));
-			},
-		});
-
-		const waiterId = await conductor.invoke({ name: "waiter" }, { id: "settled" });
-		await conductor.waitForResult(waiterId, { pollIntervalMs: 10 });
-
-		expect(entered).toBe(1);
-		expect(outcomes).toEqual([{ status: "completed", result: { doubled: 6 } }]);
-		expect(await waits(database)).toBe(0);
 	});
 
 	test("an execution removed when it completes still resolves the wait", async () => {

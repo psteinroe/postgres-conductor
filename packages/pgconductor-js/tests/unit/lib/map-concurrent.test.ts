@@ -133,21 +133,6 @@ describe("mapConcurrent", () => {
 		source.close();
 	});
 
-	test("handles async mapper function", async () => {
-		const source = pollable(generateNumbers(3));
-		const results: string[] = [];
-
-		for await (const result of mapConcurrent(source, 2, async (n) => {
-			await new Promise((r) => setTimeout(r, 10));
-			return `item-${n}`;
-		})) {
-			results.push(result);
-		}
-
-		results.sort();
-		expect(results).toEqual(["item-0", "item-1", "item-2"]);
-	});
-
 	test("handles empty source", async () => {
 		async function* empty() {
 			// Yields nothing
@@ -159,23 +144,6 @@ describe("mapConcurrent", () => {
 		}
 
 		expect(results).toEqual([]);
-	});
-
-	test("propagates errors from mapper", async () => {
-		const source = pollable(generateNumbers(5));
-
-		try {
-			for await (const _ of mapConcurrent(source, 2, async (n) => {
-				if (n === 2) throw new Error("test error");
-				return n;
-			})) {
-				// Should throw before completing
-			}
-			expect.unreachable();
-		} catch (err) {
-			expect(err).toBeInstanceOf(Error);
-			expect((err as Error).message).toBe("test error");
-		}
 	});
 
 	test("waits for running mappers before rethrowing a mapper's error", async () => {

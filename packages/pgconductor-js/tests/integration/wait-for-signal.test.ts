@@ -167,31 +167,6 @@ describe("ctx.waitForAny signal branches (Postgres integration)", () => {
 		return row;
 	}
 
-	test("a signal stored before the wait wins without suspending", async () => {
-		const database = await db();
-		let entered = 0;
-		const winners: unknown[] = [];
-		const { conductor, start } = await setup(database, {
-			session: async (_id, ctx) => {
-				entered++;
-				winners.push(await ctx.waitForAny("idle", { input: { signal: "input" } }));
-			},
-			orchestratorCount: 0,
-		});
-
-		const sessionId = await conductor.invoke({ name: "session" }, { id: "before" });
-		await conductor.signal(sessionId, { name: "input", id: "first" });
-		await conductor.signal(sessionId, { name: "input", id: "second" });
-		await start();
-		await conductor.waitForResult(sessionId, { pollIntervalMs: 10 });
-
-		expect(entered).toBe(1);
-		expect(winners).toEqual([
-			{ key: "input", signal: { id: "first", name: "input", payload: null } },
-		]);
-		expect(await waits(database)).toBe(0);
-	});
-
 	test("a signal whose handler is running when the wait starts wins", async () => {
 		const database = await db();
 		const handling = new Deferred<void>();

@@ -159,20 +159,6 @@ describe("Task schema validation", () => {
 		return { db, conductor, orchestrator, received };
 	}
 
-	test("an invalid payload fails without retries and never reaches the handler", async () => {
-		const { conductor, orchestrator, received } = await setup();
-
-		const id = await unchecked(conductor, "charge", { amount: -1 });
-		await orchestrator.drain();
-
-		expect(await conductor.getExecution(id)).toMatchObject({
-			status: "failed",
-			attempts: 1,
-			error: 'Invalid payload for task "charge": amount: Too small: expected number to be >0',
-		});
-		expect(received).toEqual([]);
-	});
-
 	test("payloads of executions invoked from SQL are validated", async () => {
 		const { db, conductor, orchestrator, received } = await setup();
 

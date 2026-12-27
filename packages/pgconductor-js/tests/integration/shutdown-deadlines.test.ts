@@ -130,8 +130,11 @@ test("a final flush waiting on a lock does not hold up stop()", async () => {
 	const unlock = await lockRow(db, "_private_executions", id);
 	// The final flush gives up after 10 seconds; here after half a second
 	const realSetTimeout = globalThis.setTimeout;
-	vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) =>
-		realSetTimeout(fn, ms === 10_000 ? 500 : ms)) as typeof setTimeout);
+	vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+		fn: (...args: unknown[]) => void,
+		ms?: number,
+		...args: unknown[]
+	) => realSetTimeout(fn, ms === 10_000 ? 500 : ms, ...args)) as typeof setTimeout);
 	try {
 		finish.resolve();
 		await finished.promise;

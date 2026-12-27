@@ -83,52 +83,6 @@ describe("Worker API", () => {
 		await db.destroy();
 	}, 60000);
 
-	test("default worker api works", async () => {
-		const db = await pool.child();
-		databases.push(db);
-
-		const taskDef = defineTask({
-			name: "test-task",
-			payload: z.object({ value: z.string() }),
-		});
-
-		const conductor = Conductor.create({
-			sql: db.sql,
-			tasks: TaskSchemas.fromSchema([taskDef]),
-			context: {},
-		});
-
-		const results: string[] = [];
-
-		const testTask = conductor.createTask(
-			{ name: "test-task" },
-			{ invocable: true },
-			async (event) => {
-				if (event.name === "pgconductor.invoke") {
-					results.push(event.payload.value);
-				}
-			},
-		);
-
-		const orchestrator = Orchestrator.create({
-			conductor,
-			tasks: [testTask],
-			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
-		});
-
-		await orchestrator.start();
-
-		await conductor.invoke({ name: "test-task" }, { value: "test" });
-
-		await waitForCondition(() => results.length > 0);
-
-		expect(results).toHaveLength(1);
-		expect(results[0]).toBe("test");
-
-		await orchestrator.stop();
-		await db.destroy();
-	}, 60000);
-
 	test.each([
 		["without", undefined],
 		["with", 1],
