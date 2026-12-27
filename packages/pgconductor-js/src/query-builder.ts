@@ -867,6 +867,9 @@ export class QueryBuilder {
 		const queue = this.sql.unsafe(
 			`E'${queueName.replaceAll("\\", "\\\\").replaceAll("'", "''")}'::text`,
 		);
+		// An update or delete that joins a CTE carries a copy of the CTE's whole row for its recheck, and
+		// building it reads every TOASTed column (payload, metadata, last error). Writes therefore join
+		// a subquery of the columns they use; "offset 0" keeps the planner from flattening it.
 		const ctes: PendingQuery<any>[] = [];
 		ctes.push(this.sql`now_ts as (select pgconductor._private_current_time() as ts)`);
 		ctes.push(this.sql`result_data as (
@@ -1000,7 +1003,7 @@ export class QueryBuilder {
 					)
 				),
 				locked_by = null, locked_at = null
-			from now_ts nt, idle_candidates r
+			from now_ts nt, (select execution_id, reschedule_in_ms from idle_candidates offset 0) r
 			where e.id = r.execution_id and e.queue = ${queue}
 				and e.locked_by = ${orchestratorId}::uuid
 				and not exists (
@@ -1046,7 +1049,7 @@ export class QueryBuilder {
 		)`);
 		ctes.push(this.sql`deleted_completed as (
 			delete from pgconductor._private_executions e
-			using completed_results r, task_configs tc
+			using (select execution_id, task_key from completed_results offset 0) r, task_configs tc
 			where e.id = r.execution_id and e.queue = ${queue}
 				and e.locked_by = ${orchestratorId}::uuid
 				and tc.key = r.task_key and tc.remove_on_complete_days = 0
@@ -1056,7 +1059,9 @@ export class QueryBuilder {
 		ctes.push(this.sql`updated_completed as (
 			update pgconductor._private_executions e
 			set completed_at = nt.ts, result = r.result, locked_by = null, locked_at = null
-			from now_ts nt, completed_results r, task_configs tc
+			from now_ts nt,
+				(select execution_id, task_key, result from completed_results offset 0) r,
+				task_configs tc
 			where e.id = r.execution_id and e.queue = ${queue}
 				and e.locked_by = ${orchestratorId}::uuid
 				and tc.key = r.task_key
@@ -1131,7 +1136,7 @@ export class QueryBuilder {
 		)`);
 		ctes.push(this.sql`deleted_failed as (
 			delete from pgconductor._private_executions e
-			using permanently_failed_children p
+			using (select execution_id, should_remove from permanently_failed_children offset 0) p
 			where e.id = p.execution_id and e.queue = ${queue}
 				and e.locked_by = ${orchestratorId}::uuid
 				and p.should_remove is true
@@ -1142,7 +1147,11 @@ export class QueryBuilder {
 			set failed_at = nt.ts, last_error = p.child_error,
 				waiting_on_execution_id = null, waiting_step_key = null,
 				locked_by = null, locked_at = null
-			from now_ts nt, permanently_failed_children p
+			from now_ts nt,
+				(
+					select execution_id, should_remove, child_error
+					from permanently_failed_children offset 0
+				) p
 			where e.id = p.execution_id and e.queue = ${queue}
 				and p.should_remove is not true
 			returning e.id
@@ -1221,7 +1230,12 @@ export class QueryBuilder {
 				run_at = greatest(nt.ts, coalesce(e.run_at, nt.ts)) +
 					((array[15, 30, 60, 120, 300, 600, 1200, 2400, 3600, 7200])[least(greatest(e.attempts, 1), 10)] * interval '1 second'),
 				locked_by = null, locked_at = null
-			from now_ts nt, failed_results r, task_configs tc
+			from now_ts nt,
+				(
+					select execution_id, task_key, status, execution_cancelled, error
+					from failed_results offset 0
+				) r,
+				task_configs tc
 			where e.id = r.execution_id and e.queue = ${queue}
 				and e.locked_by = ${orchestratorId}::uuid
 				and tc.key = r.task_key
@@ -1244,7 +1258,7 @@ export class QueryBuilder {
 				run_at = case when r.reschedule_in_ms = -1 then 'infinity'::timestamptz
 					else nt.ts + coalesce(r.reschedule_in_ms, 0) * interval '1 millisecond' end,
 				locked_by = null, locked_at = null
-			from now_ts nt, released_results r
+			from now_ts nt, (select execution_id, reschedule_in_ms from released_results offset 0) r
 			where e.id = r.execution_id and e.queue = ${queue}
 				and e.locked_by = ${orchestratorId}::uuid
 			returning e.id
@@ -1263,7 +1277,8 @@ export class QueryBuilder {
 					else nt.ts + r.timeout_ms * interval '1 millisecond' end,
 				locked_by = null, locked_at = null
 			from now_ts nt, inserted_children ic
-			join invoke_child_data r on r.execution_id = ic.parent_execution_id
+			join (select execution_id, step_key, timeout_ms from invoke_child_data offset 0) r
+				on r.execution_id = ic.parent_execution_id
 			where e.id = r.execution_id and e.queue = ${queue}
 				and e.locked_by = ${orchestratorId}::uuid
 			returning e.id

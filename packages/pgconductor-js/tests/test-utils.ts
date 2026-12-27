@@ -1,5 +1,11 @@
+import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Sql } from "postgres";
+
+// Random text of the given length, which Postgres stores out of line (TOAST) above about 2 KB
+export function incompressible(length: number): string {
+	return randomBytes(length).toString("base64").slice(0, length);
+}
 
 export async function waitForCondition(
 	condition: () => boolean | Promise<boolean>,
