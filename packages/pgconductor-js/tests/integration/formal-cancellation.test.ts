@@ -834,8 +834,9 @@ describe("Cancellation", () => {
 			}, 180000);
 		}
 
-		// Simulated behaviours, their events re-taken eagerly (eagerBehavior) and replayed until as many
-		// as the seed has did (`wanted`): looking for more only runs the model checker. Skipped, and counted in the report the assertion prints:
+		// Simulated behaviours, their events re-taken eagerly (eagerBehavior) and replayed until
+		// `wanted` did, all this seed has: looking for more would only run the model checker.
+		// Skipped, and counted in the report the assertion prints:
 		// - unsupported: a batch (the harness claims each row with its own orchestrator), or no
 		//   event at all (eventsOf)
 		// - notEager: an event the code cannot be forced into once statements run eagerly, mostly a
