@@ -90,10 +90,13 @@ test("cleanup releases locked executions", async () => {
 
 	await conductor.ensureInstalled();
 
+	const started = new Deferred<void>();
+
 	// Create task handler that blocks until shutdown
 	const task = conductor.createTask(taskDefinition, { invocable: true }, async (_event, ctx) => {
 		await new Promise((_resolve, reject) => {
 			ctx.signal.addEventListener("abort", () => reject(new Error("Task was stopped")));
+			started.resolve();
 		});
 	});
 
@@ -109,7 +112,7 @@ test("cleanup releases locked executions", async () => {
 	await conductor.invoke(taskDefinition, {});
 
 	// Wait for worker to claim the execution
-	await new Promise((r) => setTimeout(r, 2000));
+	await started.promise;
 
 	// Verify execution is locked by our orchestrator
 	let locked = await db.sql`

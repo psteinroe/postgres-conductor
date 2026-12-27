@@ -26,6 +26,15 @@ describe("Worker API", () => {
 		await pool?.destroy();
 	});
 
+	const completed = (db: TestDatabase, id: string) =>
+		waitForCondition(async () => {
+			const rows = await db.sql`
+				select id from pgconductor._private_executions
+				where id = ${id}::uuid and completed_at is not null
+			`;
+			return rows.length === 1;
+		});
+
 	test("createWorker() API works", async () => {
 		const db = await pool.child();
 		databases.push(db);
@@ -57,7 +66,7 @@ describe("Worker API", () => {
 		const notificationWorker = conductor.createWorker({
 			queue: "notifications",
 			tasks: [emailTask],
-			config: { concurrency: 2 },
+			config: { concurrency: 2, pollIntervalMs: 50 },
 		});
 
 		const orchestrator = Orchestrator.create({
@@ -68,13 +77,11 @@ describe("Worker API", () => {
 
 		await orchestrator.start();
 
-		await conductor.invoke(
+		const id = await conductor.invoke(
 			{ name: "send-email", queue: "notifications" },
 			{ to: "user@example.com" },
 		);
-
-		// Wait for execution to complete
-		await waitFor(2000);
+		await completed(db, id);
 
 		expect(emailResults).toHaveLength(1);
 		expect(emailResults[0]).toBe("user@example.com");
@@ -117,9 +124,8 @@ describe("Worker API", () => {
 
 		await orchestrator.start();
 
-		await conductor.invoke({ name: "test-task" }, { value: "test" });
-
-		await waitFor(2000);
+		const id = await conductor.invoke({ name: "test-task" }, { value: "test" });
+		await completed(db, id);
 
 		expect(results).toHaveLength(1);
 		expect(results[0]).toBe("test");

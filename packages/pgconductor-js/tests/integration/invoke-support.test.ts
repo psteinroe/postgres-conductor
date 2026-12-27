@@ -289,13 +289,14 @@ describe("Invoke Support", () => {
 			sql: db.sql,
 			tasks: TaskSchemas.fromSchema([parentDefinition, childDefinition]),
 			context: {},
+			clock: db.clock,
 		});
 
 		const eventualChildTask = conductor.createTask(
 			{ name: "eventual-child" },
 			{ invocable: true },
 			async (_event, ctx) => {
-				await ctx.sleep("moderate-sleep", 2000);
+				await ctx.sleep("moderate-sleep", "1h");
 				const result = childFn();
 				childCompleted.resolve();
 				return { result };
@@ -324,6 +325,15 @@ describe("Invoke Support", () => {
 		await orchestrator.start();
 
 		await conductor.invoke({ name: "patient-parent" }, {});
+		await waitForCondition(async () => {
+			const sleeping = await db.sql`
+				select id from pgconductor._private_executions
+				where task_key = 'eventual-child' and locked_by is null
+					and run_at > pgconductor._private_current_time()
+			`;
+			return sleeping.length === 1;
+		});
+		await db.clock.advance("1h");
 		await childCompleted.promise;
 		await orchestrator.stop();
 

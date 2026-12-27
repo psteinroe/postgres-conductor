@@ -7,6 +7,7 @@ import { TestDatabasePool } from "../fixtures/test-database";
 import type { TestDatabase } from "../fixtures/test-database";
 import { TaskSchemas } from "../../src/schemas";
 import { Deferred } from "../../src/lib/deferred";
+import { waitForCondition } from "../test-utils";
 
 describe("Step Support", () => {
 	let pool: TestDatabasePool;
@@ -134,6 +135,7 @@ describe("Step Support", () => {
 			sql: db.sql,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			context: {},
+			clock: db.clock,
 		});
 
 		const sleepTask = conductor.createTask(
@@ -160,12 +162,23 @@ describe("Step Support", () => {
 
 		await orchestrator.start();
 
-		await conductor.invoke({ name: "sleep-task" }, { delay: 2000 });
+		await conductor.invoke({ name: "sleep-task" }, { delay: 60_000 });
 		await sleepStarted.promise;
 
 		expect(executionSteps).toHaveBeenCalledWith("before-sleep");
 		expect(executionSteps).not.toHaveBeenCalledWith("after-sleep");
 
+		await waitForCondition(async () => {
+			const [execution] = await db.sql<{ sleeping: boolean }[]>`
+				select locked_by is null and run_at > pgconductor._private_current_time() as sleeping
+				from pgconductor._private_executions
+				where task_key = 'sleep-task'
+			`;
+			return execution?.sleeping === true;
+		});
+		expect(executionSteps).not.toHaveBeenCalledWith("after-sleep");
+
+		await db.clock.advance("60s");
 		await sleepFinished.promise;
 		expect(executionSteps).toHaveBeenCalledWith("after-sleep");
 

@@ -69,14 +69,20 @@ describe("Basic Task Execution", () => {
 
 		const stoppedPromise = orchestrator.stopped;
 
-		await conductor.invoke(
+		const id = await conductor.invoke(
 			{ name: "hello-task" },
 			{
 				name: "World",
 			},
 		);
 
-		await new Promise((r) => setTimeout(r, 2000));
+		await waitForCondition(async () => {
+			const rows = await db.sql`
+				select id from pgconductor._private_executions
+				where id = ${id}::uuid and completed_at is not null
+			`;
+			return rows.length === 1;
+		});
 
 		await orchestrator.stop();
 
