@@ -439,8 +439,12 @@ const RETRYABLE_SYSTEM_ERROR_CODES = new Set([
 ]);
 
 const MIN_RETRY_DELAY_MS = 100;
-const MAX_RETRY_DELAY_MS = 60_000;
+// Work waits for the next retry after an outage (a flush holds up its worker), so it stays short.
+// Claims and heartbeats of every replica come at least as often, and jitter spreads the retries
+const MAX_RETRY_DELAY_MS = 5_000;
 const BACKOFF_MULTIPLIER = 2;
+// How long statements on replaced connections may still finish
+const REPLACED_CONNECTIONS_TIMEOUT_MS = 30_000;
 
 type DatabaseClientOptions =
 	| { connectionString: string; sql?: never; logger: Logger }
@@ -453,6 +457,8 @@ type QueryOptions = {
 	deadline?: AbortSignal;
 	/** The statement can make executions claimable, so its success calls the `onWork` listeners */
 	makesWork?: boolean;
+	/** The caller copes with giving up on it when connections are replaced; implied by a `signal` */
+	abandonable?: boolean;
 };
 
 // A connection error is ambiguous: the statement may have committed. Only methods whose
@@ -496,9 +502,15 @@ export type SetFakeTimeArgs = {
 };
 
 export class DatabaseClient {
-	private readonly sql: Sql;
-	private readonly builder: QueryBuilder;
+	private sql: Sql;
+	private builder: QueryBuilder;
 	private readonly ownsSql: boolean;
+	// Opens another pool; null for an instance passed in, which is not ours to replace
+	private readonly connect: (() => Sql) | null = null;
+	// Replaced pools whose last statements may still finish
+	private readonly replaced = new Set<Sql>();
+	// Gives up on each running statement that can run again, while connections can be replaced
+	private readonly abandon = new Set<(error: Error) => void>();
 	private readonly logger: Logger;
 	private readonly workListeners = new Set<() => void>();
 
@@ -507,7 +519,9 @@ export class DatabaseClient {
 			this.sql = options.sql;
 			this.ownsSql = options.ownsSql || false;
 		} else if ("connectionString" in options && options.connectionString) {
-			this.sql = postgres(options.connectionString);
+			const { connectionString } = options;
+			this.connect = () => postgres(connectionString);
+			this.sql = this.connect();
 			this.ownsSql = true;
 		} else {
 			throw new Error(
@@ -536,9 +550,46 @@ export class DatabaseClient {
 		});
 	}
 
+	/** Whether `replaceConnections()` can: the pool was created from a connection string */
+	get replacesConnections(): boolean {
+		return this.connect !== null;
+	}
+
+	/**
+	 * Moves to a new pool, for when the connections of this one no longer answer. postgres.js cannot
+	 * free the slot of such a connection: it waits until the kernel gives up on it, about 15 minutes.
+	 * Statements that can run again do so on the new pool, and claims are given up on, as after a
+	 * connection error. The others get a while to finish, as their connection may work after all.
+	 */
+	replaceConnections(): void {
+		if (!this.connect) return;
+		const old = this.sql;
+		this.sql = this.connect();
+		this.builder = new QueryBuilder(this.sql);
+		this.replaced.add(old);
+		setTimeout(() => {
+			this.replaced.delete(old);
+			void old.end({ timeout: 0 });
+		}, REPLACED_CONNECTIONS_TIMEOUT_MS).unref();
+		const error = Object.assign(new Error("The connection stopped answering and was replaced"), {
+			code: "CONNECTION_DESTROYED",
+		});
+		for (const abandon of this.abandon) abandon(error);
+	}
+
 	async close(): Promise<void> {
 		if (!this.ownsSql) return;
-		await this.sql.end({ timeout: 0 });
+		const pools = [this.sql, ...this.replaced];
+		this.replaced.clear();
+		await Promise.all(pools.map((sql) => sql.end({ timeout: 0 })));
+	}
+
+	// Rejects when the connections are replaced; the statement may still run
+	private untilReplaced<T>(pending: Promise<T>): Promise<T> {
+		return new Promise<T>((resolve, reject) => {
+			this.abandon.add(reject);
+			pending.then(resolve, reject).finally(() => this.abandon.delete(reject));
+		});
 	}
 
 	/**
@@ -558,7 +609,10 @@ export class DatabaseClient {
 		while (true) {
 			try {
 				options?.deadline?.throwIfAborted();
-				const result = await untilDeadline(callback(this.sql), options?.deadline);
+				const statement = untilDeadline(callback(this.sql), options?.deadline);
+				const result = await (this.connect && (options?.signal || options?.abandonable)
+					? this.untilReplaced(statement)
+					: statement);
 				if (options?.makesWork) for (const listener of this.workListeners) listener();
 				return result;
 			} catch (error) {
@@ -854,6 +908,8 @@ export class DatabaseClient {
 	async getExecutions(args: GetExecutionsArgs): Promise<ClaimResult> {
 		const [result] = await this.query(() => this.builder.buildGetExecutions(args), {
 			label: "getExecutions",
+			// Never retried: the worker's next claim has a higher generation, which fences a late commit
+			abandonable: true,
 		});
 		return result;
 	}

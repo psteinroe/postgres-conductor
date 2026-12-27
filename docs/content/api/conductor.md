@@ -55,7 +55,7 @@ const conductor = Conductor.create({
 });
 ```
 
-With `connectionString`, the Conductor owns the connection pool. Call [`conductor.close()`](#conductorclose) when you are done with it. A `sql` instance you pass in stays yours to close.
+With `connectionString`, the Conductor owns the connection pool. Call [`conductor.close()`](#conductorclose) when you are done with it. A `sql` instance you pass in stays yours to close, and is not replaced when its [connections fall silent](../scaling/horizontal.md#connections-that-fall-silent).
 
 ## conductor.createTask()
 

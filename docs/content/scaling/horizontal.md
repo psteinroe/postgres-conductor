@@ -103,6 +103,12 @@ A heartbeat can still be late when the process is blocked: a handler that keeps 
 
 After a database outage, every orchestrator's last heartbeat is old. An orchestrator recovers others only once its heartbeats have succeeded for the stale age (30 seconds), counting from when it registered, its last failed heartbeat, or its last heartbeat cycle (from sending one heartbeat to the reply of the next) that took more than a third of the stale age (10 seconds). This holds for an orchestrator that just started too, so the others have that long to reconnect: an orchestrator that was removed stops for good. An outage short enough to fall between two of its heartbeats goes unnoticed, so another orchestrator is safe from it as long as its own heartbeat cycles take at most a third of the stale age as well.
 
+### Connections That Fall Silent
+
+After a failover, or when a host or a network device dies, connections can fall silent: nothing is answered, but no error arrives either. Postgres Conductor sends a heartbeat that gets no answer for a third of the stale age (10 seconds) again on a new connection. If that one is answered, it replaces its connections, so workers continue about 10 to 15 seconds after the connections fell silent.
+
+This needs a pool that Postgres Conductor created from `connectionString`. It never replaces a `sql` instance you pass in: other orchestrators recover the executions, but the workers of that process wait until the operating system gives up on the connections, about 15 minutes on Linux by default. The `keep_alive` option of postgres.js does not shorten this, because keepalive does not run while a sent statement is unacknowledged. The Linux setting `net.ipv4.tcp_retries2` does: with `docker run --sysctl net.ipv4.tcp_retries2=5`, workers continued after about 30 seconds in our test. It applies to every TCP connection of the container.
+
 Liveness uses the database's real time, so the fake time of [tests](../crafting-tasks/testing.md#controlling-time) does not make orchestrators stale.
 
 ## Postgres Version

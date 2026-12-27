@@ -9,6 +9,7 @@ type IDatabaseClient = PublicMethodsOf<DatabaseClient>;
 
 export class MockDatabaseClient implements IDatabaseClient {
 	close = vi.fn(async () => {});
+	replaceConnections = vi.fn(() => {});
 	onWork = vi.fn((_listener: () => void) => () => {});
 	withOwnConnection = vi.fn((): DatabaseClient => {
 		throw new Error("MockDatabaseClient has no connection");

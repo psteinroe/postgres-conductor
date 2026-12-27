@@ -66,6 +66,34 @@ describe("DatabaseClient retry behavior", () => {
 		expect(attemptCount).toBe(3);
 	}, 10000);
 
+	test("keeps retrying every few seconds however long an outage lasts", async () => {
+		vi.useFakeTimers();
+		const random = vi.spyOn(Math, "random").mockReturnValue(1);
+		try {
+			const attempts: number[] = [];
+			const db = new DatabaseClient({
+				sql: createMockSql(() => {
+					attempts.push(Date.now());
+					throw Object.assign(new Error("Connection refused"), { code: "ECONNREFUSED" });
+				}),
+				logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+			});
+			const controller = new AbortController();
+			const result = db.startExecution(start, { signal: controller.signal }).catch(() => {});
+			await vi.advanceTimersByTimeAsync(10 * 60_000);
+			controller.abort();
+			await result;
+
+			const waits = attempts.slice(1).map((at, i) => at - (attempts[i] || 0));
+			// The first retries come fast, the later ones at most 5 s apart plus jitter
+			expect(waits[0]).toBe(150);
+			expect(Math.max(...waits)).toBe(7_500);
+		} finally {
+			random.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
 	test("fails fast on retryable errors when no signal provided", async () => {
 		let attemptCount = 0;
 		const mockSql = createMockSql(() => {
