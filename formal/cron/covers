@@ -14,8 +14,7 @@ packages/pgconductor-js/src/database-client.ts scheduleCronExecution
 migrations/0000000002_claim_fencing_and_notify_locks.sql _private_unschedule
 packages/pgconductor-js/src/task-context.ts unschedule
 packages/pgconductor-js/src/query-builder.ts buildUnscheduleCronExecution
-migrations/0000000004_cancel_linked_children_at_once.sql cancel_execution
-migrations/0000000004_cancel_linked_children_at_once.sql _private_cancel_executions
+migrations/0000000002_claim_fencing_and_notify_locks.sql cancel_execution
 # Start, RetrySlot, Lock, ... (registration replacing or removing static crons)
 migrations/0000000002_claim_fencing_and_notify_locks.sql _private_register_worker
 packages/pgconductor-js/src/worker.ts register

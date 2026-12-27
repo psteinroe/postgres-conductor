@@ -4123,240 +4123,142 @@ begin
 end;
 $function$;
 `,
-  "0000000004_cancel_linked_children_at_once.sql": String.raw`
--- Cancelling an execution, or the linked children of an ended one, reads, locks and ends the whole
--- graph at once. Before, cancel_execution() called itself for every linked child, and each call
--- locked and walked its graph again: 1,000 children took seconds in the parent's settlement, and a
--- chain of 1,000 exceeded the stack depth limit.
+  "0000000004_cancel_simple_children_at_once.sql": String.raw`
+-- The cancel cascade ends linked children that nothing hangs on in one step. Before, it called
+-- cancel_execution() for every child, which locks and walks a graph each time: a parent with 1,000
+-- children took seconds to fail.
 
--- cancels the open executions in p_ids, each with the reason at its position in p_reasons, and
--- returns how many of them it cancelled:
--- - a running one only gets the cancelled flag, and its settlement cancels its linked children
--- - a pending one fails with the executions it waits on, fails the ones waiting on it, and the
---   linked children of all of these are cancelled the same way
--- executions may be in any queue, so its plans are generic and made once per connection. the
--- planner overestimates the graph, so jit would compile every small one, which takes longer than
--- running it.
-create or replace function pgconductor._private_cancel_executions(p_ids uuid[], p_reasons text[])
-returns integer
+-- cancels the executions in p_ids that are simple, each with the reason at its position in
+-- p_reasons, and returns them. an open execution is simple when cancel_execution() would lock and
+-- end only itself: it waits on no execution, none waits on it or for its result, it has no
+-- onSettled and no open linked children. a sleep or a wait for an event, a signal or a result does
+-- not matter. it never waits for a lock: a busy execution is left to the caller, like one that is
+-- not simple. plans are generic, as executions may be in any queue.
+create or replace function pgconductor._private_cancel_simple_executions(p_ids uuid[], p_reasons text[])
+returns uuid[]
 language plpgsql
 volatile
 set search_path to ''
 set plan_cache_mode to force_generic_plan
-set jit to off
 as $function$
 declare
+  v_ids uuid[] := p_ids;
   v_locked_ids uuid[];
-  v_lock_ids uuid[];
-  -- the graph: one entry per execution
-  v_ids uuid[];
-  v_queues text[];
-  v_kinds text[];
-  v_roots integer[];
-  v_failed_waiting boolean[];
-  v_flagged integer;
-  v_failed integer;
-  v_waits jsonb;
-  v_settled jsonb;
 begin
-  -- the graph may change while we wait for locks, so it is read again after locking. a changed
-  -- graph releases the stale locks by rolling back, then locks the new graph. the whole graph is
-  -- locked at once, so a settlement that locks a child before the parent waiting on it cannot
-  -- deadlock with this.
+  -- whether an execution is simple is read once it is locked: starting a child, waiting and
+  -- registering a waiter all lock its row. the locks of the others are released by rolling back,
+  -- since cancel_execution() must not hold them while it waits for the executions they wait on.
   loop
     begin
-      perform pgconductor._private_lock_executions(v_locked_ids);
-
-      -- each step is a lateral join on one row, which stays on the indexes whatever the estimates.
-      -- only a root can have executions waiting on it: invokeAndWait starts the child it waits on
-      with recursive graph as (
-        select e.id, e.queue, 'root' as kind, r.root::integer as root, false as failed_waiting,
-          e.waiting_on_execution_id,
-          -- a running execution is only flagged, unless an execution waiting on it is cancelled
-          e.locked_by is null and e.completed_at is null and e.failed_at is null as expands
-        from unnest(p_ids) with ordinality as r(id, root)
-        join pgconductor._private_executions e on e.id = r.id
-        union all
-        select n.id, n.queue, n.kind, g.root, g.failed_waiting or n.kind = 'waiting',
-          n.waiting_on_execution_id, n.kind <> 'linked' or n.locked_by is null
-        from graph g
-        cross join lateral (
-          select e.id, e.queue, 'awaited' as kind, e.waiting_on_execution_id, e.locked_by
-          from pgconductor._private_executions e
-          where e.id = g.waiting_on_execution_id and g.kind <> 'waiting'
-          union all
-          select e.id, e.queue, 'waiting', e.waiting_on_execution_id, e.locked_by
-          from pgconductor._private_executions e
-          where e.waiting_on_execution_id = g.id and g.kind in ('root', 'waiting')
-            and e.locked_by is null
-          union all
-          select e.id, e.queue, 'linked', e.waiting_on_execution_id, e.locked_by
-          from pgconductor._private_executions e
-          where e.parent_execution_id = g.id and e.cancel_with_parent
-            and e.completed_at is null and e.failed_at is null
-        ) n
-        where g.expands
-      ),
-      nodes as (
-        select distinct on (g.id) g.id, g.queue, g.kind, g.root, g.failed_waiting
-        from graph g
-        order by g.id, g.root
-      )
-      select array_agg(n.id order by n.id), array_agg(n.queue order by n.id),
-        array_agg(n.kind order by n.id), array_agg(n.root order by n.id),
-        array_agg(n.failed_waiting order by n.id)
-      into v_ids, v_queues, v_kinds, v_roots, v_failed_waiting
-      from nodes n;
-
-      -- the executions the failed rows notify are locked with them: they may be a linked parent
-      -- whose cascade holds it while it waits for these rows
-      v_lock_ids := coalesce(v_ids, '{}') || pgconductor._private_notified_executions(v_ids);
-      exit when v_locked_ids = v_lock_ids;
-      v_locked_ids := v_lock_ids;
+      v_locked_ids := array(
+        select e.id
+        from pgconductor._private_executions e
+        where e.id = any(v_ids)
+        for update of e skip locked
+      );
+      v_ids := array(
+        select e.id
+        from pgconductor._private_executions e
+        where e.id = any(v_locked_ids)
+          and e.completed_at is null
+          and e.failed_at is null
+          and e.waiting_on_execution_id is null
+          and coalesce(jsonb_array_length(e.result_waiters), 0) = 0
+          and e.on_settled is null
+          and e.id <> all(array(
+            select waiting.waiting_on_execution_id
+            from pgconductor._private_executions waiting
+            where waiting.waiting_on_execution_id = any(v_locked_ids)
+          ))
+          and e.id <> all(array(
+            select child.parent_execution_id
+            from pgconductor._private_executions child
+            where child.parent_execution_id = any(v_locked_ids)
+              and child.cancel_with_parent
+              and child.completed_at is null
+              and child.failed_at is null
+          ))
+      );
+      exit when cardinality(v_ids) = cardinality(v_locked_ids);
       raise exception using errcode = 'PGC01';
     exception when sqlstate 'PGC01' then
       null;
     end;
   end loop;
 
-  -- running: set the cancelled flag, the workers running them abort them on their next poll
-  with flagged as (
-    update pgconductor._private_executions e
-    set cancelled = true,
-      last_error = case when n.failed_waiting then 'Child execution failed: ' else '' end
-        || p_reasons[n.root]
-    from unnest(v_ids, v_queues, v_kinds, v_roots, v_failed_waiting)
-      as n(id, queue, kind, root, failed_waiting)
-    where e.id = n.id and e.queue = n.queue
-      and e.locked_by is not null
-      and e.completed_at is null
-      and e.failed_at is null
-      and e.cancelled = false
-    returning e.id, n.kind
-  ),
-  -- it no longer waits nor listens, nor holds an exclusive listen name
-  deleted_subscriptions as (
-    delete from pgconductor._private_custom_event_subscriptions s
-    using flagged f
-    where s.execution_id = f.id and f.kind <> 'awaited'
-  )
-  select count(*) filter (where f.kind = 'root') into v_flagged from flagged f;
+  if cardinality(v_ids) = 0 then
+    return v_ids;
+  end if;
 
-  -- pending: fail immediately
-  with pending as materialized (
-    select e.id, e.queue, n.kind,
-      case when n.failed_waiting then 'Child execution failed: ' else '' end
-        || p_reasons[n.root] as error,
-      n.kind <> 'waiting' as cancelled,
-      t.remove_on_fail_days = 0 as should_remove,
-      e.task_key, e.result_waiters, e.on_settled, e.trace_context
-    from unnest(v_ids, v_queues, v_kinds, v_roots, v_failed_waiting)
-      as n(id, queue, kind, root, failed_waiting)
-    join pgconductor._private_executions e on e.id = n.id and e.queue = n.queue
+  -- as cancel_execution() does: a running execution is flagged, a pending one fails
+  with simple as materialized (
+    select e.id, e.queue, r.reason, e.locked_by is not null as running,
+      t.remove_on_fail_days = 0 as should_remove
+    from unnest(p_ids, p_reasons) as r(id, reason)
+    join pgconductor._private_executions e on e.id = r.id
     left join pgconductor._private_tasks t on t.key = e.task_key and t.queue = e.queue
-    where e.locked_by is null
-      and e.completed_at is null
-      and e.failed_at is null
+    where e.id = any(v_ids)
+      and (e.locked_by is null or e.cancelled = false)
+  ),
+  flagged as (
+    update pgconductor._private_executions e
+    set cancelled = true, last_error = s.reason
+    from simple s
+    where e.id = s.id and e.queue = s.queue and s.running
   ),
   removed as (
     delete from pgconductor._private_executions e
-    using pending p
-    where e.id = p.id and e.queue = p.queue and p.should_remove
+    using simple s
+    where e.id = s.id and e.queue = s.queue and not s.running and s.should_remove
   ),
   failed as (
     update pgconductor._private_executions e
     set
       failed_at = pgconductor._private_current_time(),
-      last_error = p.error,
-      cancelled = p.cancelled,
-      waiting_on_execution_id = null,
+      last_error = s.reason,
+      cancelled = true,
       waiting_step_key = null
-    from pending p
-    where e.id = p.id and e.queue = p.queue and p.should_remove is not true
-  ),
-  -- waits and listens end with the execution
-  deleted_subscriptions as (
-    delete from pgconductor._private_custom_event_subscriptions s
-    using pending p
-    where s.execution_id = p.id
+    from simple s
+    where e.id = s.id and e.queue = s.queue and not s.running and s.should_remove is not true
   )
-  select
-    (select count(*) from pending p where p.kind = 'root'),
-    (
-      select jsonb_agg(
-        w.value || jsonb_build_object('outcome', case when p.cancelled
-          then jsonb_build_object('status', 'cancelled', 'reason', p.error)
-          else jsonb_build_object('status', 'failed', 'error', p.error) end)
-      )
-      from pending p
-      cross join lateral jsonb_array_elements(p.result_waiters) w
-    ),
-    (
-      select jsonb_agg(jsonb_build_object(
-        'execution_id', p.id, 'task_key', p.task_key, 'on_settled', p.on_settled,
-        'status', case when p.cancelled then 'cancelled' else 'failed' end,
-        'error', p.error, 'trace_context', p.trace_context
-      ))
-      from pending p
-      where p.on_settled is not null
-    )
-  into v_failed, v_waits, v_settled;
+  -- waits and listens end with the execution
+  delete from pgconductor._private_custom_event_subscriptions subscription
+  using simple s
+  where subscription.execution_id = s.id;
 
-  -- in later statements, so they see the rows ended above: a parent waiting for the result of its
-  -- linked child ends with it, and is neither woken nor signalled
-  if v_waits is not null then
-    perform pgconductor._private_resolve_result_waits(v_waits);
-  end if;
-  if v_settled is not null then
-    perform pgconductor._private_signal_settled(v_settled);
-  end if;
-
-  return v_flagged + v_failed;
-end;
-$function$;
-
--- cancel an execution
-
-create or replace function pgconductor.cancel_execution(
-  p_execution_id uuid,
-  p_reason text default 'Cancelled by user'
-)
-returns boolean
-language plpgsql
-volatile
-set search_path to ''
-as $function$
-begin
-  return pgconductor._private_cancel_executions(array[p_execution_id], array[p_reason]) > 0;
+  return v_ids;
 end;
 $function$;
 
 -- cancels the linked children of ended executions ([{execution_id, reason}]) with the reason
 -- their parent ended with. callers run it after their own writes, and it reads the children
 -- with a fresh snapshot, so it also finds the ones started while the caller waited for a lock.
--- 100 children at a time: a set is locked all at once or not at all, and workers claiming and
--- settling children of a large set would keep one of them busy at any time.
 create or replace function pgconductor._private_cancel_linked_children(p_parents jsonb)
 returns void
 language plpgsql
 volatile
 set search_path to ''
 as $function$
+declare
+  v_ids uuid[];
+  v_reasons text[];
+  v_done uuid[] := '{}';
 begin
-  perform pgconductor._private_cancel_executions(c.ids, c.reasons)
-  from (
-    select array_agg(n.id order by n.n) as ids, array_agg(n.reason order by n.n) as reasons
-    from (
-      select child.id, parent.reason, row_number() over (order by child.id) as n
-      from jsonb_to_recordset(p_parents) as parent(execution_id uuid, reason text)
-      join pgconductor._private_executions child on child.parent_execution_id = parent.execution_id
-      where child.cancel_with_parent
-        and child.completed_at is null
-        and child.failed_at is null
-    ) n
-    group by (n.n - 1) / 100
-    order by (n.n - 1) / 100
-  ) c;
+  select array_agg(child.id), array_agg(parent.reason)
+  into v_ids, v_reasons
+  from jsonb_to_recordset(p_parents) as parent(execution_id uuid, reason text)
+  join pgconductor._private_executions child on child.parent_execution_id = parent.execution_id
+  where child.cancel_with_parent
+    and child.completed_at is null
+    and child.failed_at is null;
+
+  if cardinality(v_ids) > 1 then
+    v_done := pgconductor._private_cancel_simple_executions(v_ids, v_reasons);
+  end if;
+
+  perform pgconductor.cancel_execution(child.id, child.reason)
+  from unnest(v_ids, v_reasons) as child(id, reason)
+  where child.id <> all(v_done);
 end;
 $function$;
 `,
