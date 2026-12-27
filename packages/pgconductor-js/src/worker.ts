@@ -147,11 +147,17 @@ export class Worker<
 		string,
 		{ controller: TypedAbortController<TaskAbortReasons>; claimToken: string; inbox?: SignalInbox }
 	>();
-	// Claim token of each execution claimed and not yet settled, including results buffered for flush
-	private readonly held = new Map<string, string>();
+	// Claim token, and the concurrency limits it counts against (slotsOf), of each execution claimed
+	// and not yet settled, including results buffered for flush
+	private readonly held = new Map<string, { claimToken: string; slots: string[] }>();
 	// Counts the settlements of held executions, and wakes a drain waiting for one
 	private settlements = 0;
 	private settlementWaiter: Deferred<void> | null = null;
+	// Limits claimed against since they last ended a poll wait. The next settlement of an execution
+	// that counts against one ends it again; later ones do not, as the claim after it found no backlog
+	private readonly wakingSlots = new Set<string>();
+	// Aborts when a settlement ends the poll wait; replaced before every claim
+	private slotFreed = new AbortController();
 	// Flushes buffered results at once; set while the pipeline runs
 	private flushNow: () => void = noop;
 	// Set while the last claim came back short: no backlog, so results settle as they arrive
@@ -458,8 +464,21 @@ export class Worker<
 			});
 			for (const id of cancelled) this._running.get(id)?.controller.abort({ reason: "cancelled" });
 			for (const stored of signals) this._running.get(stored.execution_id)?.inbox?.push(stored);
-			for (const exec of executions) this.held.set(exec.id, exec.claim_token);
+			for (const exec of executions) {
+				const slots = this.slotsOf(exec);
+				this.held.set(exec.id, { claimToken: exec.claim_token, slots });
+				for (const slot of slots) this.wakingSlots.add(slot);
+			}
 			return executions;
+		};
+
+		const waitForSlot = (ms: number) =>
+			waitFor(ms, { signal: AbortSignal.any([this.signal, this.slotFreed.signal]) });
+		// Whether this worker alone holds as many executions as the task may run
+		const isFull = (taskKey: string) => {
+			const limit = this.tasks.get(taskKey)?.concurrency;
+			if (!limit) return false;
+			return [...this.held.values()].filter(({ slots }) => slots.includes(taskKey)).length >= limit;
 		};
 
 		// A drain stops claiming once a claim finds nothing, but keeps polling running executions
@@ -493,6 +512,18 @@ export class Worker<
 					.filter(({ window }) => !window || window.isWithinWindow(now))
 					.map(({ name }) => name);
 
+				this.slotFreed = new AbortController();
+				// With every task full (the daily maintenance task aside), a claim finds nothing before a
+				// settlement, so results settle at once and the claim waits for one
+				const untilPoll = lastPollAt + this.pollIntervalMs - Date.now();
+				const others = taskKeys.filter((key) => key !== MAINTENANCE_TASK_NAME);
+				if (untilPoll > 0 && others.length > 0 && others.every(isFull)) {
+					this.eagerFlush = true;
+					this.flushNow();
+					await waitForSlot(untilPoll);
+					continue;
+				}
+
 				const settlementsBefore = this.settlements;
 				const requested = Math.min(this.fetchBatchSize, freeSlots * executionsPerSlot);
 				const executions = await claim(requested, taskKeys);
@@ -516,7 +547,7 @@ export class Worker<
 						intake = false;
 						continue;
 					}
-					await waitFor(this.pollIntervalMs, { signal: this.signal });
+					await waitForSlot(this.pollIntervalMs);
 					continue;
 				}
 
@@ -1245,10 +1276,23 @@ export class Worker<
 		}
 	}
 
+	// The concurrency limits an execution counts against: its task's, and its group's in the task
+	private slotsOf({ task_key, group }: Execution): string[] {
+		const task = this.tasks.get(task_key);
+		const slots: string[] = [];
+		if (task?.concurrency) slots.push(task_key);
+		if (task?.groupConcurrency && group) slots.push(JSON.stringify([task_key, group]));
+		return slots;
+	}
+
 	// A newer claim of the same execution stays held
 	private release(executionId: string, claimToken: string): void {
-		if (this.held.get(executionId) !== claimToken) return;
+		const held = this.held.get(executionId);
+		if (held?.claimToken !== claimToken) return;
 		this.held.delete(executionId);
+		for (const slot of held.slots) {
+			if (this.wakingSlots.delete(slot)) this.slotFreed.abort();
+		}
 		this.settlements++;
 		this.settlementWaiter?.resolve();
 		this.settlementWaiter = null;
