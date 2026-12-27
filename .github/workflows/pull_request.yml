@@ -238,8 +238,8 @@ jobs:
         working-directory: packages/pgconductor-js
         run: pnpm run test:unit
 
-  integration-test:
-    name: Integration Test (Postgres ${{ matrix.pg }}, ${{ matrix.shard }}/3)
+  integration-shard:
+    name: Integration Shard (Postgres ${{ matrix.pg }}, ${{ matrix.shard }}/3)
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -287,4 +287,17 @@ jobs:
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
 
-
+  # The checks the ruleset of main requires, by name. They pass only when every shard passed
+  integration-test:
+    name: Integration Test (Postgres ${{ matrix.pg }})
+    needs: integration-shard
+    if: always()
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        pg: [15, 16, 17]
+    steps:
+      - name: Every shard passed
+        run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.integration-shard.result }}
