@@ -299,6 +299,11 @@ describe("Step Support", () => {
 			reads.push(args.key);
 			return loadStep(args, opts);
 		};
+		const loadSteps = conductor.db.loadSteps.bind(conductor.db);
+		conductor.db.loadSteps = async (args, opts) => {
+			reads.push(...args.keys);
+			return loadSteps(args, opts);
+		};
 		const first = vi.fn(() => 1);
 		const completed = new Deferred<void>();
 		const task = conductor.createTask(

@@ -26,6 +26,7 @@ pgconductor/
         │   ├── task-definition.ts    # Standard Schema / type-only task definitions (payload, returns, state, signals)
         │   ├── reads.ts              # Execution, listener and event reads of Conductor and TaskContext
         │   ├── task-context.ts       # Context API (step, sleep, invoke, invokeAndWait, waitForResult, waitForEvent, waitForAny, onSignal)
+        │   ├── step-reader.ts        # Reads an attempt's saved steps, ahead while it replays
         │   ├── signal-inbox.ts       # In-process delivery of signals to ctx.onSignal handlers
         │   ├── permanent-error.ts    # PermanentError: fails an execution without retries
         │   ├── middleware.ts         # Per-attempt middleware types
@@ -232,6 +233,8 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 - If exists, returns cached result
 - If not, executes fn and saves result
 - Claims return `has_steps` (whether the execution has any saved step). Without any, `ctx.step()` skips the read for keys the attempt has not saved yet; a key another writer stored meanwhile still wins, because `saveStep` returns the stored result on conflict. `ctx.invoke()` skips it too, because `startExecution` reads the step again under the row lock. `has_steps` comes from the claim's snapshot and can be stale, so a method whose write does not recheck the step (`invokeAndWait()`, `sleep()`) must read it
+- `TaskContext` reads steps through `StepReader.load()` (`step-reader.ts`), one per attempt. Keys asked for in the same tick share a statement. After a read that found its step, the next one (`buildLoadSteps`) also fetches a page of the steps saved after it, in `created_at` order; `ctx.step()` and the waits then take them from memory. A page starts at 100 rows and 64 KB and grows to 4 times what was taken from the last one, at most 5000 rows and 1 MB of json text, so scattered reads of a long history stay small. Results over 64 KB are read when asked for. Only one page is held. Sizes are those of the json text, since `pg_column_size` counts compressed bytes
+- A step the reader does not have is always read from the database, never answered from `has_steps` or the end of a page: other writers store steps during an attempt, and `invokeAndWait()` and `sleep()` do not recheck. It keeps only found results, so a key whose stored value can change must not be read through it
 - A saved result is never recomputed. A step is at least once around `fn`: an attempt that ends after `fn`'s side effect but before the save runs `fn` again, so docs recommend idempotency keys for external side effects
 - Handlers replay from the start on every retry and resume; only memoized operations are skipped
 

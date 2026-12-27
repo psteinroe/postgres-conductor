@@ -165,6 +165,13 @@ describe("ctx.invoke without waiting (Postgres integration)", () => {
 			reads.push(args.key);
 			return loadStep(args, opts);
 		};
+		const loadSteps = conductor.db.loadSteps.bind(conductor.db);
+		let statements = 0;
+		conductor.db.loadSteps = async (args, opts) => {
+			statements += 1;
+			reads.push(...args.keys);
+			return loadSteps(args, opts);
+		};
 		const keys = ["a", "b", "c", "d", "e"];
 		const attempts: { id: string; started: boolean }[][] = [];
 		const work = conductor.createTask({ name: "work" }, { invocable: true }, async () => {});
@@ -184,7 +191,9 @@ describe("ctx.invoke without waiting (Postgres integration)", () => {
 		await conductor.invoke({ name: "starter" }, {});
 		await orchestrator.drain();
 
-		expect(reads).toEqual(["pause", ...keys, "pause"]);
+		// The replay reads "a", then "b" together with the steps saved after it
+		expect(reads).toEqual(["pause", "a", "b"]);
+		expect(statements).toBe(1);
 		expect(attempts).toHaveLength(2);
 		expect(attempts[1]).toEqual(attempts[0]);
 		expect(new Set(attempts[0]?.map(({ id }) => id)).size).toBe(5);

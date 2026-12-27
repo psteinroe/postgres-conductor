@@ -569,9 +569,19 @@ describe("a step callback still running when a sibling ends the attempt", () => 
 	test("stop() waits for it when the sibling's checkpoint releases the attempt", async () => {
 		const release = new Deferred<void>();
 		const delivered = new Deferred<void>();
+		const running = new Deferred<void>();
 		const { db, id, orchestrator, gate, aborted, steps } = await setup(
-			(ctx, blocked) => Promise.allSettled([ctx.step("sibling", () => "done"), blocked()]),
-			{ sql: (sql) => delayLoadStep(sql, "sibling", release.promise, delivered), seeded: true },
+			async (ctx, blocked) => {
+				const callback = blocked();
+				// Steps asked for at once are read together, so the delayed read would hold up both
+				await running.promise;
+				await Promise.allSettled([ctx.step("sibling", () => "done"), callback]);
+			},
+			{
+				running,
+				sql: (sql) => delayLoadStep(sql, "sibling", release.promise, delivered),
+				seeded: true,
+			},
 		);
 		try {
 			const stopped = orchestrator.stop();
