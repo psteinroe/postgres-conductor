@@ -900,7 +900,8 @@ export class QueryBuilder {
 				result jsonb, error text,
 				reschedule_in_ms bigint, step_key text, timeout_ms bigint,
 				child_task_name text, child_task_queue text, child_payload jsonb,
-				"group" text, trace_context jsonb, metadata jsonb, signal_names jsonb, final boolean
+				"group" text, priority integer, trace_context jsonb, metadata jsonb, signal_names jsonb,
+				final boolean
 			)
 		)`);
 		// Claimed rows that notify other executions when they end (result waiters, onSettled) are
@@ -936,7 +937,7 @@ export class QueryBuilder {
 				e.signal_count as execution_signal_count, e.result_waiters,
 				e."group" as execution_group, e.payload as execution_payload,
 				e.attempts as execution_attempts, e.trace_context as execution_trace_context,
-				e.metadata as execution_metadata, e.on_settled
+				e.metadata as execution_metadata, e.on_settled, e.priority as execution_priority
 			from result_data r
 			join pgconductor._private_executions e
 				on e.id = r.execution_id
@@ -1286,8 +1287,8 @@ export class QueryBuilder {
 		)`);
 
 		ctes.push(this.sql`inserted_children as (
-			insert into pgconductor._private_executions (id, task_key, queue, payload, run_at, parent_execution_id, "group", trace_context, metadata)
-			select pgconductor._private_portable_uuidv7(), r.child_task_name, r.child_task_queue, r.child_payload, nt.ts, r.execution_id, r."group", r.trace_context, r.metadata
+			insert into pgconductor._private_executions (id, task_key, queue, payload, run_at, parent_execution_id, "group", trace_context, metadata, priority)
+			select pgconductor._private_portable_uuidv7(), r.child_task_name, r.child_task_queue, r.child_payload, nt.ts, r.execution_id, r."group", r.trace_context, r.metadata, coalesce(r.priority, r.execution_priority)
 			from invoke_child_data r, now_ts nt
 			returning id, parent_execution_id
 		)`);

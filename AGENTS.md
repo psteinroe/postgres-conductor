@@ -308,6 +308,10 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 - A held `dedupe_key` never starts a second execution: an ordinary `invoke()` updates the payload and options of the execution holding it, and returns a claimed one as it is. `ctx.invoke()` (`startExecution`) changes nothing in any state
 - Throttled and debounced rows set `singleton_on` to their slot and are unique per `(task_key, singleton_on, dedupe_key, queue)` while non-terminal. Ordinary invokes never update them
 
+**Priority**
+- A child of `ctx.invokeAndWait()` gets its parent's priority on any queue, unless `priority` sets its own (`inserted_children` in settlement); `ctx.invoke()` children default to `0`
+- A child and a woken parent get `run_at = now`, so they queue behind older ready work of their priority. Backdating `run_at` to keep the workflow's place inflates `oldest_ready_age` and makes bursts of workflows finish later at the default poll interval: the last chains run alone, one poll per transition
+
 **Execution Metadata**
 - `metadata jsonb` on `_private_executions` follows the same paths as `trace_context`: event → triggered executions, parent → child, terminal failure → dead-letter delivery, cron occurrence → next occurrence; `trace_context` also goes to signals (see Signals)
 - `TaskContext` passes its metadata explicitly to `ctx.invoke`, `ctx.invokeAndWait` and `ctx.signalWithStart` children, `ctx.emit` and `ctx.schedule`. All take a `metadata` override, resolved and validated by `childMetadata()`; `ctx.schedule` stores it on the occurrence, and each occurrence copies it to the next

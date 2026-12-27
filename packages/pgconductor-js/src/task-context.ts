@@ -100,6 +100,7 @@ export type TaskAbortReasons =
 			task: TaskIdentifier<string, string>;
 			payload: Payload | null;
 			group?: string | null;
+			priority?: number;
 			trace_context: TraceContextCarrier | null;
 			metadata: Payload | null;
 	  };
@@ -741,11 +742,14 @@ export class TaskContext<
 		{
 			timeout,
 			group,
+			priority,
 			metadata,
 		}: {
 			/** Throw and cancel the child when it has not completed after this long; numbers are milliseconds */
 			timeout?: DurationInput;
 			group?: string;
+			/** Priority of the child. Defaults to the priority of this execution. */
+			priority?: number;
 			/** Metadata for this child only. Defaults to the metadata of this execution. */
 			metadata?: Metadata | ((metadata: Readonly<Metadata> | undefined) => Metadata);
 		} = {},
@@ -775,6 +779,7 @@ export class TaskContext<
 				step_key: key,
 				payload,
 				group,
+				priority,
 				trace_context: this.#opts.telemetry.traceContext(),
 				metadata: childMetadata,
 			});
