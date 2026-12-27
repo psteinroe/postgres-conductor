@@ -451,9 +451,24 @@ type QueryOptions = {
 	expectError?: boolean;
 	signal?: AbortSignal;
 	deadline?: AbortSignal;
-	/** The statement can make executions claimable, so its success calls the `onWork` listeners */
-	makesWork?: boolean;
+	/**
+	 * The statement can make executions claimable, so its success calls the `onWork` listeners, with
+	 * where and when if known
+	 */
+	makesWork?: true | ReadyWork[];
 };
+
+/** Work a write made claimable: in `inMs`, in `queue`, or in any queue when that is unknown */
+export type ReadyWork = { queue?: string; inMs: number };
+
+// Executions whose end is awaited that a client remembers the waiting queue of
+const MAX_AWAITED = 10_000;
+
+const msUntil = (date: Date | null | undefined) => (date ? date.getTime() - Date.now() : 0);
+
+// A debounced invocation waits for the end of its slot, which only the database knows
+const readyBy = (spec: ExecutionSpec): ReadyWork[] =>
+	spec.debounce ? [] : [{ queue: spec.queue, inMs: msUntil(spec.run_at) }];
 
 // A connection error is ambiguous: the statement may have committed. Only methods whose
 // statement can run again without a second effect take a signal, which enables retries.
@@ -500,7 +515,11 @@ export class DatabaseClient {
 	private readonly builder: QueryBuilder;
 	private readonly ownsSql: boolean;
 	private readonly logger: Logger;
-	private readonly workListeners = new Set<() => void>();
+	private readonly workListeners = new Set<(ready?: ReadyWork[]) => void>();
+	// The queue to wake when an execution ends: of its waiting parent, `waitForAny()` or `onSettled`
+	// target. An invokeAndWait child has no id yet when its parent suspends, so its parent's id
+	// stands in until the child is claimed
+	private readonly awaited = new Map<string, string>();
 
 	constructor(options: DatabaseClientOptions) {
 		if ("sql" in options && options.sql) {
@@ -542,10 +561,10 @@ export class DatabaseClient {
 	}
 
 	/**
-	 * Calls the listener after each write of this client that can make executions claimable.
-	 * Returns a function that removes it.
+	 * Calls the listener after each write of this client that can make executions claimable, with the
+	 * work that is known to be ready. Returns a function that removes it.
 	 */
-	onWork(listener: () => void): () => void {
+	onWork(listener: (ready?: ReadyWork[]) => void): () => void {
 		this.workListeners.add(listener);
 		return () => this.workListeners.delete(listener);
 	}
@@ -559,7 +578,10 @@ export class DatabaseClient {
 			try {
 				options?.deadline?.throwIfAborted();
 				const result = await untilDeadline(callback(this.sql), options?.deadline);
-				if (options?.makesWork) for (const listener of this.workListeners) listener();
+				if (options?.makesWork) {
+					const ready = options.makesWork === true ? undefined : options.makesWork;
+					for (const listener of this.workListeners) listener(ready);
+				}
 				return result;
 			} catch (error) {
 				// The caller gave up on the statement
@@ -599,6 +621,33 @@ export class DatabaseClient {
 				}
 			}
 		}
+	}
+
+	private awaitEnd(executionId: string, queue: string): void {
+		this.awaited.delete(executionId);
+		this.awaited.set(executionId, queue);
+		const [oldest] = this.awaited.keys();
+		if (oldest !== undefined && this.awaited.size > MAX_AWAITED) this.awaited.delete(oldest);
+	}
+
+	// What settling the results makes ready, as far as this client knows
+	private readyAfter({ queueName, results }: ReturnExecutionsArgs): ReadyWork[] {
+		const ready: ReadyWork[] = [];
+		for (const result of results) {
+			if (result.status === "invoke_child") {
+				this.awaitEnd(result.execution_id, queueName);
+				ready.push({ queue: result.child_task_queue, inMs: 0 });
+			} else if (result.status === "released" || result.status === "idle") {
+				const inMs = result.reschedule_in_ms || 0;
+				if (inMs !== "infinity") ready.push({ queue: queueName, inMs });
+			} else {
+				const queue = this.awaited.get(result.execution_id);
+				if (queue !== undefined) ready.push({ queue, inMs: 0 });
+				// A failed attempt may be retried
+				if (result.status !== "failed") this.awaited.delete(result.execution_id);
+			}
+		}
+		return ready;
 	}
 
 	private isRetryableError(err: ErrorWithOptionalCode): boolean {
@@ -644,7 +693,7 @@ export class DatabaseClient {
 	async signalExecution(args: SignalExecutionArgs, opts?: QueryMethodOptions): Promise<boolean> {
 		const [row] = await this.query(() => this.builder.buildSignalExecution(args), {
 			label: "signalExecution",
-			makesWork: true,
+			makesWork: [{ queue: args.task?.queue, inMs: msUntil(args.signal.at) }],
 			...opts,
 		});
 		return row.stored;
@@ -653,7 +702,7 @@ export class DatabaseClient {
 	async signalWithStart(args: SignalWithStartArgs): Promise<StartedExecution> {
 		const [row] = await this.query(() => this.builder.buildSignalWithStart(args), {
 			label: "signalWithStart",
-			makesWork: true,
+			makesWork: [{ queue: args.queue, inMs: 0 }],
 		});
 		return { id: row.id, started: row.started };
 	}
@@ -665,7 +714,7 @@ export class DatabaseClient {
 	): Promise<StartedExecution | null> {
 		const rows = await this.query(() => this.builder.buildSignalWithStartStep(args), {
 			label: "signalWithStartStep",
-			makesWork: true,
+			makesWork: [{ queue: args.target.queue, inMs: 0 }],
 			...opts,
 		});
 		const row = rows[0];
@@ -855,6 +904,11 @@ export class DatabaseClient {
 		const [result] = await this.query(() => this.builder.buildGetExecutions(args), {
 			label: "getExecutions",
 		});
+		for (const { id, parent_execution_id, subscription_id } of result.executions) {
+			const queue =
+				parent_execution_id && !subscription_id && this.awaited.get(parent_execution_id);
+			if (queue) this.awaitEnd(id, queue);
+		}
 		return result;
 	}
 
@@ -929,7 +983,7 @@ export class DatabaseClient {
 		// A query runs once, so every attempt builds a new one; returned as is, so a deadline cancels it
 		await this.query(() => this.builder.buildReturnExecutions(args) || Promise.resolve(), {
 			label: "returnExecutions",
-			makesWork: true,
+			makesWork: this.readyAfter(args),
 			...opts,
 		});
 	}
@@ -1024,16 +1078,18 @@ export class DatabaseClient {
 	async invoke(spec: ExecutionSpec): Promise<string | null> {
 		const result = await this.query(() => this.builder.buildInvoke(spec), {
 			label: "invoke",
-			makesWork: true,
+			makesWork: readyBy(spec),
 		});
-		return result[0]?.id || null;
+		const id = result[0]?.id || null;
+		if (id && spec.on_settled) this.awaitEnd(id, spec.on_settled.signal.queue);
+		return id;
 	}
 
 	/** One id per spec, in order: null for a throttled one */
 	async invokeBatch(specs: ExecutionSpec[]): Promise<(string | null)[]> {
 		const result = await this.query(() => this.builder.buildInvokeBatch(specs), {
 			label: "invokeBatch",
-			makesWork: true,
+			makesWork: specs.flatMap(readyBy),
 		});
 		return result.map((r) => r.id);
 	}
@@ -1093,10 +1149,12 @@ export class DatabaseClient {
 	): Promise<StartedExecution | null> {
 		const rows = await this.query(() => this.builder.buildStartExecution(args), {
 			label: "startExecution",
-			makesWork: true,
+			makesWork: readyBy(args.spec),
 			...opts,
 		});
 		const row = rows[0];
+		const { on_settled } = args.spec;
+		if (row && on_settled) this.awaitEnd(row.id, on_settled.signal.queue);
 		return row ? { id: row.id, started: row.started === true } : null;
 	}
 
@@ -1136,6 +1194,8 @@ export class DatabaseClient {
 		args: RegisterEventRaceArgs,
 		opts?: QueryMethodOptions,
 	): Promise<EventRaceResult | null> {
+		for (const { executionId } of args.branches)
+			if (executionId) this.awaitEnd(executionId, args.queue);
 		const rows = await this.query(() => this.builder.buildRegisterEventRace(args), {
 			label: "registerEventRace",
 			makesWork: true,
@@ -1156,7 +1216,7 @@ export class DatabaseClient {
 	): Promise<string[]> {
 		const sources = await this.query(() => this.builder.buildDispatchCustomEvents(args), {
 			label: "dispatchCustomEvents",
-			makesWork: true,
+			makesWork: [{ inMs: 0 }],
 			...opts,
 		});
 		const listens = sources.flatMap((source) => source.listens);
@@ -1164,7 +1224,7 @@ export class DatabaseClient {
 		if (listens.length > 0)
 			await this.query(() => this.builder.buildDeliverListens(listens, unlistened), {
 				label: "deliverListens",
-				makesWork: true,
+				makesWork: listens.map(({ queue }) => ({ queue, inMs: 0 })),
 				...opts,
 			});
 		return sources.map((source) => source.event_id);
@@ -1193,7 +1253,7 @@ export class DatabaseClient {
 		const id = uuidv7();
 		const result = await this.query(() => this.builder.buildEmitEvent({ ...args, id }), {
 			label: "emitEvent",
-			makesWork: true,
+			makesWork: [{ queue: "pgconductor.internal", inMs: 0 }],
 			...opts,
 		});
 		return result[0]?.id || id;

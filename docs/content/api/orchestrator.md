@@ -45,6 +45,7 @@ worker that dispatches emitted events to their subscribers.
   concurrency?: number,          // Max concurrent tasks (default: 10)
   pollIntervalMs?: number,       // Poll interval (default: 1000)
   idlePollIntervalMs?: number,   // Poll interval after 30s without work (default: pollIntervalMs)
+  wakeIntervalMs?: number,       // Check early when this process makes work ready, once per interval on average (default: off)
   flushIntervalMs?: number,      // Flush interval (default: 2000)
   fetchBatchSize?: number,       // Fetch batch size (default: 10)
 }

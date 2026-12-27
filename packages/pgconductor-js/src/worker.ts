@@ -15,6 +15,7 @@ import { Deferred } from "./lib/deferred.js";
 import { BatchingAsyncQueue } from "./lib/batching-async-queue.js";
 import { MAX_SLOT_RETRIES, nextCronOccurrence } from "./lib/cron.js";
 import { Clock } from "./lib/clock.js";
+import { EarlyClaims } from "./lib/early-claims.js";
 import { WindowChecker } from "./lib/window-checker.js";
 import {
 	TaskContext,
@@ -47,6 +48,11 @@ export type WorkerConfig = {
 	pollIntervalMs: number;
 	/** Poll interval of a worker that has been idle for 30s; defaults to `pollIntervalMs`, and is at least that */
 	idlePollIntervalMs: number;
+	/**
+	 * Claims at once when this process makes work ready, instead of at the next poll: up to 10 times
+	 * in a row, and once per this interval on average. Unset, the worker only polls.
+	 */
+	wakeIntervalMs?: number;
 	flushIntervalMs: number;
 };
 
@@ -57,7 +63,7 @@ export type WorkerConfig = {
  */
 export const DEFAULT_WORKER_CONFIG: Omit<
 	WorkerConfig,
-	"fetchBatchSize" | "flushBatchSize" | "idlePollIntervalMs"
+	"fetchBatchSize" | "flushBatchSize" | "idlePollIntervalMs" | "wakeIntervalMs"
 > = {
 	concurrency: 1,
 	pollIntervalMs: 1000,
@@ -147,6 +153,7 @@ export class Worker<
 	private readonly flushIntervalMs: number;
 	private readonly pollIntervalMs: number;
 	private readonly idlePollIntervalMs: number;
+	private readonly earlyClaims: EarlyClaims;
 	private readonly clock: Clock;
 
 	private _startDeferred: Deferred<void> | null = null;
@@ -199,6 +206,7 @@ export class Worker<
 		this.concurrency = fullConfig.concurrency;
 		this.pollIntervalMs = fullConfig.pollIntervalMs;
 		this.idlePollIntervalMs = Math.max(config.idlePollIntervalMs || 0, this.pollIntervalMs);
+		this.earlyClaims = new EarlyClaims(config.wakeIntervalMs);
 		this.flushIntervalMs = fullConfig.flushIntervalMs;
 		this.fetchBatchSize = config.fetchBatchSize || fullConfig.concurrency;
 		this.flushBatchSize = config.flushBatchSize || Math.max(fullConfig.concurrency, 10);
@@ -452,10 +460,43 @@ export class Worker<
 		// end the quiet. A nudge also ends a long wait
 		let quietSince = Date.now();
 		let endLongWait = noop;
-		const removeListener = this.db.onWork(() => {
+		let scheduleEarlyClaim = noop;
+		const removeListener = this.db.onWork((ready) => {
 			quietSince = Date.now();
 			endLongWait();
+			for (const { queue, inMs } of ready || []) {
+				const ours = queue === undefined || queue === this.queueName;
+				if (ours && this.earlyClaims.add(inMs)) scheduleEarlyClaim();
+			}
 		});
+		// Until the next poll, or an early claim for work this process made ready since the last claim
+		// was sent
+		const waitForPoll = async () => {
+			const early = new AbortController();
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			scheduleEarlyClaim = () => {
+				clearTimeout(timer);
+				const ms = this.earlyClaims.nextInMs;
+				if (ms >= this.pollIntervalMs) return;
+				timer = setTimeout(
+					() => {
+						this.earlyClaims.spend();
+						early.abort();
+					},
+					Math.max(ms, 0),
+				);
+			};
+			scheduleEarlyClaim();
+			await waitFor(this.pollIntervalMs, {
+				signal: AbortSignal.any([this.signal, early.signal]),
+			});
+			scheduleEarlyClaim = noop;
+			clearTimeout(timer);
+		};
+		// A claim that came back short left nothing ready, so another one right away finds nothing.
+		// With group limits it may have: a claim looks no further than its batch for a free group.
+		const waitsAfterShortClaim =
+			this.earlyClaims.enabled && !runOnce && !allTasks.some((task) => task.groupConcurrency);
 		const mayWaitLong = () =>
 			this.idlePollIntervalMs > this.pollIntervalMs &&
 			!runOnce &&
@@ -520,6 +561,7 @@ export class Worker<
 					.filter(({ window }) => !window || window.isWithinWindow(now))
 					.map(({ name }) => name);
 
+				this.earlyClaims.claiming();
 				const settlementsBefore = this.settlements;
 				const requested = Math.min(this.fetchBatchSize, freeSlots * executionsPerSlot);
 				const { executions, wakeAt } = await claim(
@@ -547,7 +589,7 @@ export class Worker<
 						intake = false;
 						continue;
 					}
-					await waitFor(this.pollIntervalMs, { signal: this.signal });
+					await waitForPoll();
 					// Asked again, since a nudge may have come during the claim or the wait
 					if (wakeAt && mayWaitLong()) {
 						const openings = windows.flatMap(({ window }) =>
@@ -568,6 +610,7 @@ export class Worker<
 					await queue.push(exec); // waits if full
 					if (this.signal.aborted) break;
 				}
+				if (waitsAfterShortClaim && executions.length < requested) await waitForPoll();
 			} catch {
 				quietSince = Date.now();
 				await waitFor(2000, { signal: this.signal });

@@ -129,7 +129,8 @@ export class Orchestrator {
 		}
 
 		if (options.conductor.events.length) {
-			const { pollIntervalMs, idlePollIntervalMs, flushIntervalMs } = options.defaultWorker || {};
+			const { pollIntervalMs, idlePollIntervalMs, wakeIntervalMs, flushIntervalMs } =
+				options.defaultWorker || {};
 			this.workers.push(
 				options.conductor.buildWorker(
 					EVENT_DISPATCH_QUEUE,
@@ -141,6 +142,7 @@ export class Orchestrator {
 						// Unset ones are left out, so the worker applies its own defaults
 						...(pollIntervalMs !== undefined && { pollIntervalMs }),
 						...(idlePollIntervalMs !== undefined && { idlePollIntervalMs }),
+						...(wakeIntervalMs !== undefined && { wakeIntervalMs }),
 						...(flushIntervalMs !== undefined && { flushIntervalMs }),
 					},
 					this.logger,

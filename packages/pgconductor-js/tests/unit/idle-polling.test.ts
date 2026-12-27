@@ -228,6 +228,7 @@ test.each([
 		defaultWorker: { pollIntervalMs: 50, idlePollIntervalMs: IDLE, flushIntervalMs: 20 },
 		inherited: { pollIntervalMs: 50, idlePollIntervalMs: IDLE, flushIntervalMs: 20 },
 	},
+	{ defaultWorker: { wakeIntervalMs: 0 }, inherited: { wakeIntervalMs: 0 } },
 ])("the dispatch worker inherits only what $defaultWorker sets", ({ defaultWorker, inherited }) => {
 	const conductor = Conductor.create({
 		connectionString: "postgres://unused",
