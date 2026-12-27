@@ -104,7 +104,7 @@ What becomes due while the worker waits still runs on time: sleeps, retries, ala
 
 ### flushIntervalMs
 
-The longest a finished execution's result waits before it is written (default 2000). While polls find a backlog (as much work as they asked for), a worker writes its results in batches: when `flushBatchSize` of them wait, or this interval after the first. Once a poll finds less work than it asked for, nothing more is ready to run, so the worker writes results as they arrive (those that arrive during a write go into the next one), which unblocks what waits on them, such as a [concurrency](../task-execution/concurrency.md) limit or a waiting parent. Batches form when the database is busiest:
+The longest a finished execution's result waits before it is written (default 2000). While polls find a backlog (as much work as they asked for), a worker writes its results in batches: when `flushBatchSize` of them wait, when no further result arrived for 200 ms (or a tenth of this interval, if longer), or this interval after the first. So results of slow handlers do not wait for a batch that fills slowly. Once a poll finds less work than it asked for, nothing more is ready to run, so the worker writes results as they arrive (those that arrive during a write go into the next one), which unblocks what waits on them, such as a [concurrency](../task-execution/concurrency.md) limit or a waiting parent. Batches form when the database is busiest:
 
 ```typescript
 {

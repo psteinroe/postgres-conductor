@@ -67,6 +67,11 @@ export const DEFAULT_WORKER_CONFIG: Omit<
 // How long the final flush retries settling results the worker still holds
 const FINAL_FLUSH_TIMEOUT_MS = 10_000;
 
+// Buffered results flush once none arrived for this long, or for a tenth of flushIntervalMs if that is
+// longer: the next one is likely as far away, so waiting for it saves few statements. Above the gap
+// between results of short handlers on one slot, claim included, so those still fill batches.
+const MIN_FLUSH_QUIET_MS = 200;
+
 // How long a worker finds and hears of no work before it polls every idlePollIntervalMs. Shorter, and
 // work that alternates between two processes would wait for the long interval at every hop.
 const IDLE_AFTER_MS = 30_000;
@@ -1253,22 +1258,26 @@ export class Worker<
 			if (inFlight === 0 && buffer.length > 0) void flush();
 		};
 
-		const scheduleFlush = () => {
+		const scheduleFlush = (delayMs = this.flushIntervalMs) => {
 			if (closed) return;
 			if (flushTimer) clearTimeout(flushTimer);
-			flushTimer = setTimeout(flush, this.flushIntervalMs);
+			flushTimer = setTimeout(flush, delayMs);
 		};
+		const quietMs = Math.max(MIN_FLUSH_QUIET_MS, this.flushIntervalMs / 10);
+		// When the interval after the first buffered result ends
+		let flushBy = 0;
 
 		try {
 			for await (const result of source) {
 				buffer.push(result);
 
-				// Start timer only after first result arrives
-				if (!flushTimer) scheduleFlush();
+				// Every result restarts the quiet time, but only the first one the interval
+				if (!flushTimer) flushBy = Date.now() + this.flushIntervalMs;
+				scheduleFlush(Math.min(quietMs, Math.max(flushBy - Date.now(), 0)));
 
-				// With a backlog (the last claim came back full), results wait for a full batch or the
-				// interval, so each statement settles many. Without one, a result settles at once unless
-				// a flush is running; those that arrive meanwhile go into the next one.
+				// With a backlog (the last claim came back full), results wait for a full batch, a pause
+				// between results or the interval, so each statement settles many. Without one, a result
+				// settles at once unless a flush is running; those that arrive meanwhile go into the next.
 				if (buffer.length >= this.flushBatchSize) await flush();
 				else if (this.eagerFlush && inFlight === 0) void flush();
 			}
