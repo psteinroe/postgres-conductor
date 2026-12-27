@@ -169,6 +169,9 @@ export type ScheduleNextCronExecutionArgs = {
 	dedupeKey: string;
 };
 
+/** What a poll for an execution's result reads; `error` only once the execution failed */
+export type ExecutionResultInfo = Pick<ExecutionInfo, "status" | "result" | "error">;
+
 /** An execution by id (of `task` when given), the open one holding `key`, or the one with `dedupeKey` */
 export type GetExecutionArgs =
 	| { executionId: string; task?: { key: string; queue: string } }
@@ -1595,13 +1598,7 @@ export class QueryBuilder {
 	buildGetExecution(args: GetExecutionArgs): PendingQuery<ExecutionInfo[]> {
 		return this.sql<ExecutionInfo[]>`
 			select id, task_key as "taskKey", queue,
-				case
-					when completed_at is not null then 'completed'
-					when failed_at is not null and cancelled then 'cancelled'
-					when failed_at is not null then 'failed'
-					when locked_by is not null then 'running'
-					else 'pending'
-				end as status,
+				${this.executionStatus()},
 				${this.waitingStepKey()},
 				key, payload, state, metadata, ${this.listensOf(this.sql`execution.id`)} as listens, result,
 				last_error as error, attempts, created_at as "createdAt",
@@ -1609,6 +1606,29 @@ export class QueryBuilder {
 			from pgconductor._private_executions execution
 			where ${this.executionLookup(args)}
 		`;
+	}
+
+	/**
+	 * What `conductor.waitForResult()` polls, without the payload, state and metadata, which can be
+	 * large. A retrying execution keeps the error of its last attempt, which is not its result.
+	 */
+	buildGetExecutionResult(args: GetExecutionArgs): PendingQuery<ExecutionResultInfo[]> {
+		return this.sql<ExecutionResultInfo[]>`
+			select ${this.executionStatus()}, result,
+				case when failed_at is not null then last_error end as error
+			from pgconductor._private_executions
+			where ${this.executionLookup(args)}
+		`;
+	}
+
+	private executionStatus() {
+		return this.sql`case
+			when completed_at is not null then 'completed'
+			when failed_at is not null and cancelled then 'cancelled'
+			when failed_at is not null then 'failed'
+			when locked_by is not null then 'running'
+			else 'pending'
+		end as status`;
 	}
 
 	/**
@@ -1653,13 +1673,7 @@ export class QueryBuilder {
 		return this.sql<ExecutionInfo[]>`
 			with page as materialized (
 				select id, task_key as "taskKey", queue,
-					case
-						when completed_at is not null then 'completed'
-						when failed_at is not null and cancelled then 'cancelled'
-						when failed_at is not null then 'failed'
-						when locked_by is not null then 'running'
-						else 'pending'
-					end as status,
+					${this.executionStatus()},
 					${this.waitingStepKey()},
 					key, payload, state, metadata, result, last_error as error, attempts,
 					created_at as "createdAt", completed_at as "completedAt", failed_at as "failedAt"

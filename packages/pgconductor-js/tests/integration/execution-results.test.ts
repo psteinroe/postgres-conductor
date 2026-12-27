@@ -186,6 +186,65 @@ describe("Execution results", () => {
 		expect(await conductor.getExecution({ name: "add" }, id)).toBeNull();
 	});
 
+	test("the read waitForResult polls agrees with getExecution in every state", async () => {
+		const { db, conductor } = await setup();
+		const executionId = await conductor.invoke({ name: "add" }, { a: 1, b: 2 });
+		const { sql } = db;
+
+		const steps = [
+			{ status: "pending", error: null, set: sql`last_error = null` },
+			{ status: "pending", error: null, set: sql`last_error = 'earlier attempt', attempts = 1` },
+			{
+				status: "running",
+				error: null,
+				set: sql`locked_by = gen_random_uuid(), locked_at = now()`,
+			},
+			{
+				status: "running",
+				error: null,
+				set: sql`cancelled = true, last_error = 'no longer needed'`,
+			},
+			{
+				status: "cancelled",
+				error: "no longer needed",
+				set: sql`failed_at = now(), locked_by = null, locked_at = null`,
+			},
+			{ status: "failed", error: "boom", set: sql`cancelled = false, last_error = 'boom'` },
+			{ status: "failed", error: null, set: sql`last_error = null` },
+			{
+				status: "completed",
+				error: null,
+				set: sql`failed_at = null, completed_at = now(), last_error = 'earlier attempt',
+					result = '{"sum": 3}'::jsonb`,
+			},
+		];
+
+		for (const { status, error, set } of steps) {
+			await sql`update pgconductor._private_executions set ${set} where id = ${executionId}`;
+
+			const execution = await conductor.getExecution(executionId);
+			const read = await db.client.getExecutionResult({ executionId });
+
+			expect(read).toEqual({
+				status,
+				result: status === "completed" ? { sum: 3 } : null,
+				error,
+			});
+			expect(read).toMatchObject({ status: execution?.status, result: execution?.result });
+			if (execution?.failedAt) expect(read?.error).toBe(execution.error);
+		}
+
+		expect(
+			await db.client.getExecutionResult({ executionId, task: { key: "add", queue: "default" } }),
+		).toMatchObject({ status: "completed" });
+		expect(
+			await db.client.getExecutionResult({
+				executionId,
+				task: { key: "failing", queue: "default" },
+			}),
+		).toBeNull();
+	});
+
 	test("waitForResult resolves when a running execution completes", async () => {
 		const { conductor, orchestrator } = await setup();
 

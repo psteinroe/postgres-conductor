@@ -856,7 +856,7 @@ export class Conductor<
 			stop.throwIfAborted();
 			// The read is cancelled when stop fires, and a result read after that is not returned
 			const execution = await this.db
-				.getExecution(
+				.getExecutionResult(
 					{
 						executionId,
 						task: task && { key: task.name, queue: task.queue || "default" },
