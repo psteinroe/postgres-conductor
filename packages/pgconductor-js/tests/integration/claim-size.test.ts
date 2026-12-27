@@ -3,6 +3,7 @@ import { test, expect, describe, beforeAll, afterAll } from "vitest";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
 import { defineTask } from "../../src/task-definition";
+import { Deferred } from "../../src/lib/deferred";
 import { TaskSchemas } from "../../src/schemas";
 import type { WorkerConfig } from "../../src/worker";
 import { TestDatabasePool } from "../fixtures/test-database";
@@ -25,7 +26,11 @@ describe("claim size", () => {
 	});
 
 	// Tasks "t0", "t1", ... with the given batch sizes, null for a task without batches
-	async function setup(batchSizes: (number | null)[], defaultWorker: Partial<WorkerConfig>) {
+	async function setup(
+		batchSizes: (number | null)[],
+		defaultWorker: Partial<WorkerConfig>,
+		{ handler = async () => {}, timeoutMs = 20 } = {},
+	) {
 		const db = await pool.child();
 		const definitions = batchSizes.map((_, i) =>
 			defineTask({ name: `t${i}`, payload: z.object({}) }),
@@ -40,9 +45,9 @@ describe("claim size", () => {
 			size === null
 				? conductor.createTask({ name: `t${i}` }, { invocable: true }, async () => {})
 				: conductor.createTask(
-						{ name: `t${i}`, batch: { size, timeoutMs: 20 } },
+						{ name: `t${i}`, batch: { size, timeoutMs } },
 						{ invocable: true },
-						async () => {},
+						handler,
 					),
 		);
 		const orchestrator = Orchestrator.create({
@@ -72,14 +77,36 @@ describe("claim size", () => {
 			if (args.batchSize > limit.value) throw tooLarge();
 			return getExecutions(args);
 		};
-		return { orchestrator, seed, completed, claims, limit };
+		return { db, conductor, orchestrator, seed, completed, claims, limit };
 	}
+
+	test("Postgres refuses a claim over 256 MB with SQLSTATE 54000 and claims nothing", async () => {
+		const { db, conductor } = await setup([null], {});
+		await db.sql`
+			insert into pgconductor._private_executions (id, task_key, queue, payload)
+			select gen_random_uuid(), 't0', 'default', jsonb_build_object('p', repeat('x', 135000000))
+			from generate_series(1, 2)
+		`;
+		const claim = conductor.db.getExecutions({
+			orchestratorId: await db.registerOrchestrator(),
+			queueName: "default",
+			batchSize: 2,
+			taskKeys: ["t0"],
+		});
+		await expect(claim).rejects.toMatchObject({ code: "54000" });
+		const rows = await db.sql`
+			select id from pgconductor._private_executions
+			where task_key = 't0' and locked_by is null and attempts = 0
+		`;
+		expect(rows.length).toBe(2);
+	});
 
 	test.each<[string, (number | null)[], Partial<WorkerConfig>, number]>([
 		["a batch per slot", [50], { concurrency: 2 }, 100],
 		["the smallest batch per slot", [50, 5], { concurrency: 2 }, 10],
 		["one execution per slot of a mixed queue", [50, null], { concurrency: 2 }, 2],
-		["at most 1000 by default", [600], { concurrency: 2 }, 1000],
+		["at most 200 by default", [600], { concurrency: 2 }, 200],
+		["one execution per slot above 200 slots", [1], { concurrency: 250 }, 250],
 		["an explicit fetchBatchSize", [50], { concurrency: 2, fetchBatchSize: 7 }, 7],
 	])("claims %s", async (_name, batchSizes, config, expected) => {
 		const { orchestrator, seed, completed, claims } = await setup(batchSizes, config);
@@ -87,6 +114,40 @@ describe("claim size", () => {
 		await orchestrator.drain();
 		expect(claims[0]).toBe(expected);
 		expect(await completed()).toBe(30);
+	});
+
+	test("holds no more than the batches its slots run", async () => {
+		const running = new Deferred<void>();
+		const { db, orchestrator, seed, claims } = await setup(
+			[10],
+			{ concurrency: 2 },
+			{ handler: () => running.promise, timeoutMs: 60_000 },
+		);
+		const locked = async () => {
+			const [row] = await db.sql<{ count: number }[]>`
+				select count(*)::integer as count from pgconductor._private_executions
+				where task_key = 't0' and locked_by is not null
+			`;
+			return row?.count;
+		};
+		await orchestrator.start();
+		try {
+			// One batch runs and 5 members wait for the second one
+			await seed(15);
+			await waitForCondition(async () => (await locked()) === 15);
+			const seen = claims.length;
+			await waitForCondition(() => claims.length > seen + 1);
+			expect(claims.at(-1)).toBe(5);
+			// The rest of a new backlog stays available to other workers
+			await seed(100);
+			await waitForCondition(async () => (await locked()) !== 15);
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			expect(await locked()).toBe(20);
+		} finally {
+			running.resolve();
+			await orchestrator.stop();
+		}
+		expect(await locked()).toBe(0);
 	});
 
 	test("claims fewer executions while a claim is too large, then more again", async () => {

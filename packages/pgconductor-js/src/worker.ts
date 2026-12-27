@@ -40,9 +40,9 @@ import { parseSchema } from "./lib/validate-schema.js";
  */
 export type WorkerConfig = {
 	concurrency: number;
-	/** Results settled per statement while claims find a backlog; defaults to `fetchBatchSize`'s default, at least 10 */
+	/** Results settled per statement while claims find a backlog; defaults to `concurrency`, at least 10 */
 	flushBatchSize: number;
-	/** Executions claimed per statement; defaults to `concurrency`, times the batch size (up to 1000) when every task is batched */
+	/** Executions claimed per statement; defaults to `concurrency` */
 	fetchBatchSize: number;
 	pollIntervalMs: number;
 	/** Poll interval of a worker that has been idle for 30s; defaults to `pollIntervalMs`, and is at least that */
@@ -51,9 +51,9 @@ export type WorkerConfig = {
 };
 
 /**
- * The default configuration for the Worker. `fetchBatchSize` and `flushBatchSize` default to what
- * the worker's slots run (`defaultStatementSize()`), so one statement claims or settles it.
- * `idlePollIntervalMs` defaults to `pollIntervalMs`.
+ * The default configuration for the Worker. `fetchBatchSize` defaults to the worker's
+ * `concurrency` and `flushBatchSize` to `concurrency`, at least 10, so one statement claims or
+ * settles what its slots run. `idlePollIntervalMs` defaults to `pollIntervalMs`.
  */
 export const DEFAULT_WORKER_CONFIG: Omit<
 	WorkerConfig,
@@ -71,18 +71,11 @@ const FINAL_FLUSH_TIMEOUT_MS = 10_000;
 // work that alternates between two processes would wait for the long interval at every hop.
 const IDLE_AFTER_MS = 30_000;
 
-// Bounds the default size of a statement: more saves few round trips and holds more in memory
-const MAX_DEFAULT_STATEMENT_SIZE = 1000;
+// Bounds the default size of a claim or settlement when every task is batched
+const MAX_BATCHED_STATEMENT_SIZE = 200;
 
 // program_limit_exceeded: the claimed payloads and signals do not fit in one jsonb value (256 MB)
 const PROGRAM_LIMIT_EXCEEDED = "54000";
-
-// A slot runs one execution, or a batch when every task is batched. The smallest batch counts, so a
-// slot never claims many batches of one task because another task has larger ones.
-function defaultStatementSize(concurrency: number, tasks: readonly AnyTask[]): number {
-	const perSlot = tasks.length > 0 ? Math.min(...tasks.map((task) => task.batch?.size || 1)) : 1;
-	return Math.max(concurrency, Math.min(concurrency * perSlot, MAX_DEFAULT_STATEMENT_SIZE));
-}
 
 function taskEventFor(execution: Execution): { name: string; payload?: unknown; id?: string } {
 	if (execution.cron_expression) {
@@ -154,8 +147,13 @@ export class Worker<
 
 	private readonly tasks: Map<string, AnyTask>;
 
-	private readonly fetchBatchSize: number;
+	// Null without an explicit setting
+	private readonly fetchBatchSize: number | null;
 	private readonly concurrency: number;
+	// Size of the smallest batch when every task is batched, otherwise 1
+	private readonly smallestBatch: number;
+	// Default size of a claim or settlement: what the slots run, bounded for batches
+	private readonly statementSize: number;
 	private readonly flushBatchSize: number;
 	private readonly flushIntervalMs: number;
 	private readonly pollIntervalMs: number;
@@ -213,9 +211,15 @@ export class Worker<
 		this.pollIntervalMs = fullConfig.pollIntervalMs;
 		this.idlePollIntervalMs = Math.max(config.idlePollIntervalMs || 0, this.pollIntervalMs);
 		this.flushIntervalMs = fullConfig.flushIntervalMs;
-		const statementSize = defaultStatementSize(fullConfig.concurrency, tasks);
-		this.fetchBatchSize = config.fetchBatchSize || statementSize;
-		this.flushBatchSize = config.flushBatchSize || Math.max(statementSize, 10);
+		this.smallestBatch = Math.min(
+			...(tasks.length ? tasks : [null]).map((t) => t?.batch?.size || 1),
+		);
+		this.statementSize = Math.max(
+			this.concurrency,
+			Math.min(this.concurrency * this.smallestBatch, MAX_BATCHED_STATEMENT_SIZE),
+		);
+		this.fetchBatchSize = config.fetchBatchSize || null;
+		this.flushBatchSize = config.flushBatchSize || Math.max(this.statementSize, 10);
 		this.clock = new Clock({
 			sampleDatabaseTime: (signal) => this.db.getDatabaseTime({ signal }),
 			logger: this.logger,
@@ -310,7 +314,10 @@ export class Worker<
 			}
 		}
 
-		const queue = new BatchingAsyncQueue<Execution>(this.fetchBatchSize * 2, batchConfigs);
+		const queue = new BatchingAsyncQueue<Execution>(
+			(this.fetchBatchSize || this.statementSize) * 2,
+			batchConfigs,
+		);
 		const fetching = this.fetchExecutions(queue, { runOnce });
 		void (async () => {
 			let failure: unknown = null;
@@ -538,7 +545,15 @@ export class Worker<
 					.map(({ name }) => name);
 
 				const settlementsBefore = this.settlements;
-				requested = Math.min(this.fetchBatchSize, freeSlots * executionsPerSlot, claimLimit);
+				// By default a claim fills the batches the free slots run next, counting the members that
+				// already wait for theirs, so the rest stays available to other workers
+				const wanted = this.fetchBatchSize
+					? Math.min(this.fetchBatchSize, freeSlots * executionsPerSlot)
+					: Math.min(
+							this.statementSize,
+							Math.max(freeSlots * this.smallestBatch - queue.accumulating, freeSlots),
+						);
+				requested = Math.min(wanted, claimLimit);
 				const { executions, wakeAt } = await claim(
 					requested,
 					taskKeys,

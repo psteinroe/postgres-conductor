@@ -110,6 +110,15 @@ export class BatchingAsyncQueue<T extends { task_key: string }> implements Polla
 		});
 	}
 
+	/**
+	 * Number of items waiting for their batch to fill or time out.
+	 */
+	get accumulating(): number {
+		let count = 0;
+		for (const { items } of this.batches.values()) count += items.length;
+		return count;
+	}
+
 	private emitGroup(group: BatchGroup<T>): void {
 		if (this.closed) return;
 
