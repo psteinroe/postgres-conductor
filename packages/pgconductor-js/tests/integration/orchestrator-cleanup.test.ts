@@ -293,11 +293,43 @@ async function startWithFakeTimers(orch: Orchestrator): Promise<void> {
 	await starting;
 }
 
+// Statements of the orchestrator's own connection that run now, once holdTimeForHeartbeats() was called
+const inFlight = new Set<Promise<unknown>>();
+
+// Stops fake time in advance() while a heartbeat or a stale recovery runs. Otherwise a round trip that
+// is slow in real time takes seconds of fake time: its cycle counts as slow, which starts the stale age
+// anew. `beforeHeartbeat` can fail or delay a heartbeat, and its delay does take fake time
+function holdTimeForHeartbeats(beforeHeartbeat = async (): Promise<void> => {}): void {
+	const track = <T>(statement: Promise<T>): Promise<T> => {
+		inFlight.add(statement);
+		const done = () => inFlight.delete(statement);
+		statement.then(done, done);
+		return statement;
+	};
+	const { orchestratorHeartbeat, recoverStaleOrchestrators } = DatabaseClient.prototype;
+	vi.spyOn(DatabaseClient.prototype, "orchestratorHeartbeat").mockImplementation(
+		async function (this: DatabaseClient, ...args) {
+			await beforeHeartbeat();
+			return track(orchestratorHeartbeat.apply(this, args));
+		},
+	);
+	vi.spyOn(DatabaseClient.prototype, "recoverStaleOrchestrators").mockImplementation(
+		function (this: DatabaseClient, ...args) {
+			return track(recoverStaleOrchestrators.apply(this, args));
+		},
+	);
+}
+
 // Small steps keep the fake time a query takes close to the real time
 async function advance(db: TestDatabase, ms: number, until = () => false): Promise<void> {
 	for (let elapsed = 0; elapsed < ms && !until(); elapsed += 100) {
 		vi.advanceTimersByTime(100);
 		await db.sql`select 1`;
+		while (inFlight.size > 0) {
+			await Promise.allSettled(inFlight);
+			// A recovery follows its heartbeat
+			await new Promise((resolve) => setImmediate(resolve));
+		}
 	}
 }
 
@@ -322,6 +354,7 @@ async function missHeartbeats(db: TestDatabase, orchestratorId: string, seconds:
 }
 
 test("a starting orchestrator waits the stale age before recovering others", async () => {
+	holdTimeForHeartbeats();
 	const db = await pool.child();
 	databases.push(db);
 
@@ -367,6 +400,7 @@ test("a starting orchestrator waits the stale age before recovering others", asy
 });
 
 test("a live orchestrator recovers a crashed one once it is stale", async () => {
+	holdTimeForHeartbeats();
 	const db = await pool.child();
 	databases.push(db);
 
@@ -394,16 +428,15 @@ test("a live orchestrator recovers a crashed one once it is stale", async () => 
 	expect(runs).toBe(0);
 
 	await missHeartbeats(db, crashedId, 30);
-	// the next heartbeat recovers it, and the next poll claims it. A heartbeat that took longer than
-	// an interval of fake time (a slow CI database) restarts the outage guard, so allow one stale age
-	// more; the bound itself is tested by "a starting orchestrator waits the stale age"
-	await advance(db, 40_000, () => runs > 0);
+	// the next heartbeat recovers it, and the next poll claims it
+	await advance(db, 12_000, () => runs > 0);
 	expect(runs).toBe(1);
 
 	await orch.stop();
 });
 
 test("the heartbeat interval and the stale age are options", async () => {
+	holdTimeForHeartbeats();
 	const db = await pool.child();
 	databases.push(db);
 
@@ -434,7 +467,6 @@ test("the heartbeat interval and the stale age are options", async () => {
 		conductor,
 		tasks: [task],
 		heartbeatIntervalMs: 1000,
-		// Fake time moves while a query runs here, so a cycle may take well over the interval
 		staleAfterMs: 9000,
 	});
 	await startWithFakeTimers(orch);
@@ -469,13 +501,9 @@ test("after missing heartbeats an orchestrator waits the stale age before recove
 
 	// An outage of the database for the orchestrator's heartbeat connection
 	let unreachable = false;
-	const heartbeat = DatabaseClient.prototype.orchestratorHeartbeat;
-	vi.spyOn(DatabaseClient.prototype, "orchestratorHeartbeat").mockImplementation(
-		async function (this: DatabaseClient, args, opts) {
-			if (unreachable) throw new Error("connection refused");
-			return heartbeat.call(this, args, opts);
-		},
-	);
+	holdTimeForHeartbeats(async () => {
+		if (unreachable) throw new Error("connection refused");
+	});
 
 	vi.useFakeTimers();
 	const orch = Orchestrator.create({ conductor, tasks: [task] });
@@ -517,16 +545,11 @@ test("a heartbeat cycle longer than a third of the stale age makes an orchestrat
 
 	// Round trips the length of which the heartbeat connection needs while the database is slow
 	let slowHeartbeats = 0;
-	const heartbeat = DatabaseClient.prototype.orchestratorHeartbeat;
-	vi.spyOn(DatabaseClient.prototype, "orchestratorHeartbeat").mockImplementation(
-		async function (this: DatabaseClient, args, opts) {
-			if (slowHeartbeats > 0) {
-				slowHeartbeats--;
-				await new Promise((resolve) => setTimeout(resolve, 3000));
-			}
-			return heartbeat.call(this, args, opts);
-		},
-	);
+	holdTimeForHeartbeats(async () => {
+		if (slowHeartbeats === 0) return;
+		slowHeartbeats--;
+		await new Promise((resolve) => setTimeout(resolve, 3000));
+	});
 
 	vi.useFakeTimers();
 	const orch = Orchestrator.create({ conductor, tasks: [task] });
