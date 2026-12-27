@@ -477,6 +477,53 @@ describe("Batch Processing", () => {
 		expect(executed).toBe(true);
 	}, 30000);
 
+	test("a drain does not wait out the timeout of a batch nothing can fill", async () => {
+		const db = await pool.child();
+		databases.push(db);
+
+		const fill = defineTask({ name: "batch-fill", payload: z.object({ value: z.number() }) });
+		const feeder = defineTask({ name: "feeder", payload: z.object({}) });
+
+		const conductor = Conductor.create({
+			sql: db.sql,
+			tasks: TaskSchemas.fromSchema([fill, feeder]),
+			context: {},
+		});
+
+		const batches: number[][] = [];
+		const fillTask = conductor.createTask(
+			{ name: "batch-fill", batch: { size: 10, timeoutMs: 60_000 } },
+			{ invocable: true },
+			async (events) => {
+				batches.push(events.map((event) => event.payload.value).sort());
+			},
+		);
+		// Runs while the first member waits, and adds the second one
+		const feederTask = conductor.createTask(
+			{ name: "feeder" },
+			{ invocable: true },
+			async (_event, ctx) => {
+				await new Promise((resolve) => setTimeout(resolve, 300));
+				await ctx.invoke("second", { name: "batch-fill" }, { value: 2 });
+			},
+		);
+
+		const orchestrator = Orchestrator.create({
+			conductor,
+			tasks: [fillTask, feederTask],
+			defaultWorker: { concurrency: 2, pollIntervalMs: 50, flushIntervalMs: 50 },
+		});
+
+		await conductor.ensureInstalled();
+		await conductor.invoke({ name: "batch-fill" }, { value: 1 });
+		await conductor.invoke({ name: "feeder" }, {});
+
+		await orchestrator.drain();
+
+		// One batch: the drain waited for the feeder, which could still add a member
+		expect(batches).toEqual([[1, 2]]);
+	}, 20_000);
+
 	test("fails cancelled executions claimed alongside active ones", async () => {
 		const db = await pool.child();
 		databases.push(db);
