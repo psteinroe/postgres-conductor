@@ -860,7 +860,7 @@ export class Conductor<
 
 		while (true) {
 			stop.throwIfAborted();
-			// The read is cancelled when stop fires, and a result read after that is not returned
+			// Rejects as soon as stop fires, and a result read after that is not returned
 			const execution = await this.db
 				.getExecutionResult({ executionId, task: lookup }, { signal: stop })
 				.catch((error: unknown) => {

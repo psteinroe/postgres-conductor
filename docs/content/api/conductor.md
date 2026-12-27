@@ -456,7 +456,7 @@ const result = await conductor.waitForResult(
 );
 ```
 
-Resolves with the return value of a completed execution. The timeout also cancels a read in flight, so a blocked database cannot delay the rejection, and `timeout: 0` rejects at once. Rejects with the error message if the execution failed or was cancelled, and rejects if the execution does not exist. The result is only available while the execution exists: with `removeOnComplete: true` the execution is removed when it completes, so `waitForResult` rejects with a not found error.
+Resolves with the return value of a completed execution. The timeout does not wait for a read in flight, so a blocked database cannot delay the rejection (a read still running a second later is cancelled), and `timeout: 0` rejects at once. Rejects with the error message if the execution failed or was cancelled, and rejects if the execution does not exist. The result is only available while the execution exists: with `removeOnComplete: true` the execution is removed when it completes, so `waitForResult` rejects with a not found error.
 
 By default the delay between reads starts at 20 ms and grows with the time already waited, up to one second, so a short task's result arrives soon after it finished and a long task costs about one read per second. The task still starts only when its worker polls (`pollIntervalMs` of the worker, one second by default). Set `pollIntervalMs` here to read at a fixed interval instead.
 
