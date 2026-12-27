@@ -3,8 +3,9 @@ import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
-import type { DatabaseClient } from "../../src/database-client";
+import { DatabaseClient } from "../../src/database-client";
 import { defineEvent } from "../../src/event-definition";
+import { DefaultLogger } from "../../src/lib/logger";
 import { Orchestrator } from "../../src/orchestrator";
 import { EventSchemas, TaskSchemas } from "../../src/schemas";
 import { StepReader } from "../../src/step-reader";
@@ -24,26 +25,41 @@ afterAll(async () => {
 
 const KB = 1024;
 
-/** Records every step read: the keys asked for, and what the statement returned */
+/** Records the keys of every read, and the json text a page held for steps not asked for */
 function recordReads(db: DatabaseClient) {
-	const reads: { keys: string[]; page: string[]; bytes: number }[] = [];
+	const reads: { keys: string[]; ahead: number }[] = [];
+	const lists: number[] = [];
 	const loadStep = db.loadStep.bind(db);
 	const loadSteps = db.loadSteps.bind(db);
+	const listSteps = db.listSteps.bind(db);
 	db.loadStep = async (args, opts) => {
-		reads.push({ keys: [args.key], page: [], bytes: 0 });
+		reads.push({ keys: [args.key], ahead: 0 });
 		return loadStep(args, opts);
 	};
 	db.loadSteps = async (args, opts) => {
 		const steps = await loadSteps(args, opts);
-		const page = steps.filter(({ requested }) => !requested);
+		const ahead = steps.slice(1).filter(({ included }) => included);
 		reads.push({
 			keys: args.keys,
-			page: page.map(({ key }) => key),
-			bytes: page.reduce((sum, { result }) => sum + JSON.stringify(result).length, 0),
+			ahead: ahead.reduce((sum, { result }) => sum + JSON.stringify(result).length, 0),
 		});
 		return steps;
 	};
-	return reads;
+	db.listSteps = async (args, opts) => {
+		const steps = await listSteps(args, opts);
+		lists.push(steps ? steps.length : -1);
+		return steps;
+	};
+	return { reads, lists };
+}
+
+/** The same numbers for the same seed */
+function random(seed: number): (below: number) => number {
+	let state = seed;
+	return (below) => {
+		state = (state * 1103515245 + 12345) % 2147483648;
+		return Math.floor((state / 2147483648) * below);
+	};
 }
 
 describe("StepReader", () => {
@@ -69,10 +85,10 @@ describe("StepReader", () => {
 					with ordinality as t(r, i)
 			`;
 		}
-		const reads = recordReads(db.client);
+		const { reads, lists } = recordReads(db.client);
 		const reader = () =>
 			new StepReader(db.client, { id, queue: "default" }, new AbortController().signal);
-		return { db, id, reads, reader };
+		return { db, id, reads, lists, reader };
 	}
 
 	async function save(db: TestDatabase, id: string, key: string, result: postgres.JSONValue) {
@@ -82,196 +98,360 @@ describe("StepReader", () => {
 		`;
 	}
 
+	const numbered = (count: number) => Array.from({ length: count }, (_, n) => ({ n }));
+
 	test("replays 1000 steps in a few reads", async () => {
-		const { reads, reader } = await saved(Array.from({ length: 1000 }, (_, n) => ({ n })));
+		const { reads, lists, reader } = await saved(numbered(1000));
 		const steps = reader();
 		for (let n = 0; n < 1000; n++) expect(await steps.load(`s${n}`)).toEqual({ n });
-
-		expect(reads.map(({ keys, page }) => [keys[0], page.length])).toEqual([
-			["s0", 0],
-			["s1", 100],
-			["s102", 400],
-			["s503", 496],
-		]);
+		expect(reads.length + lists.length).toBeLessThan(25);
 	});
 
-	test("reading a few of many saved steps does not read the others", async () => {
-		const { reads, reader } = await saved(Array.from({ length: 5000 }, (_, n) => ({ n })));
-		const one = reader();
-		await one.load("s0");
-		await one.load("new");
-		await one.load("new-too");
-		expect(reads.flatMap(({ page }) => page)).toEqual([]);
-
-		// Scattered steps: the pages nobody reads do not grow
-		const scattered = reader();
-		for (const n of [0, 1000, 2000, 3000, 4000]) {
-			expect(await scattered.load(`s${n}`)).toEqual({ n });
-		}
-		expect(Math.max(...reads.map(({ page }) => page.length))).toBe(100);
-	});
-
-	test("a step stored after a read did not find it is found", async () => {
-		const { db, id, reader } = await saved([1, 2, 3]);
+	test("a replay of ten steps reads them one by one", async () => {
+		const { reads, lists, reader } = await saved(numbered(10));
 		const steps = reader();
-		for (const key of ["s0", "s1", "s2"]) await steps.load(key);
+		for (let n = 0; n < 10; n++) expect(await steps.load(`s${n}`)).toEqual({ n });
+		expect(reads.map(({ keys }) => keys)).toEqual(numbered(10).map(({ n }) => [`s${n}`]));
+		expect(lists).toEqual([]);
+	});
+
+	test("a few steps of a long history do not scan it", async () => {
+		const { reads, lists, reader } = await saved(numbered(6000));
+		const steps = reader();
+		// Up to the 11th step nothing but the steps asked for is read, then the scan is refused
+		for (let n = 0; n < 19; n++) expect(await steps.load(`s${n * 300}`)).toEqual({ n: n * 300 });
+		expect(lists).toEqual([-1]);
+		expect(reads.every(({ keys }) => keys.length === 1)).toBe(true);
+		// It is worth it after twice as many
+		for (let n = 0; n < 19; n++) await steps.load(`s${n * 300 + 1}`);
+		expect(lists[1]).toBeGreaterThan(0);
+	});
+
+	test("steps saved while a replay runs are found, also after its list ended", async () => {
+		const { db, id, reader } = await saved(numbered(30));
+		const steps = reader();
+		for (let n = 0; n < 30; n++) await steps.load(`s${n}`);
 		expect(await steps.load("late")).toBeUndefined();
 		await save(db, id, "late", "stored");
 		expect(await steps.load("late")).toBe("stored");
 	});
 
-	test("a page is limited by the size of its json text, not its compressed size", async () => {
+	test("steps read ahead are limited by their json text, not its compressed size", async () => {
 		// 60 KB each, stored in under 1 KB
 		const { reads, reader } = await saved(
-			Array.from({ length: 200 }, (_, n) => ({ n, text: "x".repeat(60 * KB) })),
+			numbered(100).map(({ n }) => ({ n, text: "x".repeat(60 * KB) })),
 		);
 		const steps = reader();
-		for (let n = 0; n < 200; n++) expect(await steps.load(`s${n}`)).toMatchObject({ n });
-
-		expect(Math.max(...reads.map(({ bytes }) => bytes))).toBeLessThan((1024 + 64) * KB);
-		expect(reads.length).toBeLessThan(25);
+		for (let n = 0; n < 100; n++) expect(await steps.load(`s${n}`)).toMatchObject({ n });
+		expect(Math.max(...reads.map(({ ahead }) => ahead))).toBeLessThanOrEqual(256 * KB);
+		expect(reads.length).toBeLessThan(60);
 	});
 
 	test("results too large for a page are read when asked for", async () => {
-		const compressible = "x".repeat(200 * KB);
-		const incompressible = randomBytes(100 * KB).toString("base64");
-		const results = [1, 2, compressible, 3, incompressible, null, 4];
+		const results = [
+			...numbered(12),
+			"x".repeat(200 * KB),
+			1,
+			randomBytes(100 * KB).toString("base64"),
+			null,
+			2,
+		];
 		const { reads, reader } = await saved(results);
 		const steps = reader();
 		for (const [n, result] of results.entries()) expect(await steps.load(`s${n}`)).toEqual(result);
-
-		expect(reads.map(({ keys }) => keys)).toEqual([["s0"], ["s1"], ["s2"], ["s4"]]);
-		expect(reads[1]?.page).toEqual(["s2", "s3", "s4", "s5", "s6"]);
-		expect(reads[1]?.bytes).toBeLessThan(KB);
+		expect(Math.max(...reads.map(({ ahead }) => ahead))).toBeLessThan(KB);
+		expect(reads.slice(-2).map(({ keys }) => keys)).toEqual([["s12"], ["s14"]]);
 	});
 
-	test("steps asked for at once are read together, and callers share no result", async () => {
-		const { reads, reader } = await saved(Array.from({ length: 20 }, (_, n) => ({ n })));
+	test("steps asked for at once come from one page, and callers share no result", async () => {
+		const { reads, reader } = await saved(numbered(60));
 		const steps = reader();
-		const keys = Array.from({ length: 10 }, (_, n) => `s${9 - n}`);
-		const loaded = await Promise.all([...keys, "missing"].map((key) => steps.load(key)));
-		expect(loaded).toEqual([...keys.map((_, n) => ({ n: 9 - n })), undefined]);
-		expect(reads).toHaveLength(1);
+		for (let n = 0; n < 12; n++) await steps.load(`s${n}`);
+		const before = reads.length;
+		const keys = Array.from({ length: 20 }, (_, n) => `s${31 - n}`);
+		const loaded = await Promise.all(keys.map((key) => steps.load(key)));
+		expect(loaded).toEqual(keys.map((_, n) => ({ n: 31 - n })));
+		expect(reads.length).toBe(before);
 
-		const [a, b] = await Promise.all([steps.load("s10"), steps.load("s10")]);
-		const c = await steps.load("s10");
-		expect([a, b, c]).toEqual([{ n: 10 }, { n: 10 }, { n: 10 }]);
-		expect(new Set([a, b, c]).size).toBe(3);
+		const same = await Promise.all([steps.load("s40"), steps.load("s40"), steps.load("s40")]);
+		expect(same).toEqual([{ n: 40 }, { n: 40 }, { n: 40 }]);
+		expect(new Set(same).size).toBe(3);
 	});
 
-	test("a failed read rejects its callers and the next one reads again", async () => {
-		const { db, reader } = await saved([1, 2, 3]);
-		const steps = reader();
-		await steps.load("s0");
-		const loadSteps = db.client.loadSteps;
-		db.client.loadSteps = async () => {
-			throw new Error("connection lost");
-		};
-		await expect(Promise.all([steps.load("s1"), steps.load("s2")])).rejects.toThrow(
-			"connection lost",
-		);
-		db.client.loadSteps = loadSteps;
-		expect(await steps.load("s1")).toBe(2);
-		expect(await steps.load("s2")).toBe(3);
-	});
+	test.each(["listSteps", "loadSteps"] as const)(
+		"a failing %s leaves the replay reading one by one",
+		async (method) => {
+			const { db, reads, reader } = await saved(numbered(40));
+			let failed = 0;
+			db.client[method] = async () => {
+				failed += 1;
+				throw new Error("statement timeout");
+			};
+			const steps = reader();
+			for (let n = 0; n < 40; n += 4) {
+				const four = [n, n + 1, n + 2, n + 3];
+				const loaded = await Promise.all(four.map((i) => steps.load(`s${i}`)));
+				expect(loaded).toEqual(four.map((i) => ({ n: i })));
+			}
+			expect(failed).toBe(1);
+			expect(reads).toHaveLength(40);
+		},
+	);
+
+	test("random reads find every step stored before them, while others are stored", async () => {
+		for (let seed = 1; seed <= 12; seed++) {
+			const next = random(seed * 7919);
+			const count = 20 + next(150);
+			const results = Array.from({ length: count }, (_, n) =>
+				next(12) === 0 ? null : { n, text: "x".repeat(next(9) === 0 ? next(90 * KB) : next(200)) },
+			);
+			const { db, id } = await saved(results);
+			const sql = postgres(db.url, { max: 4 });
+			try {
+				const steps = new StepReader(
+					new DatabaseClient({ sql, logger: new DefaultLogger() }),
+					{ id, queue: "default" },
+					new AbortController().signal,
+				);
+				const stored = new Map<string, unknown>(results.map((result, n) => [`s${n}`, result]));
+				const started = new Map<string, unknown>();
+				let position = 0;
+				let written = 0;
+				const check = async (key: string) => {
+					const existed = stored.has(key);
+					const result = await steps.load(key);
+					const expected = stored.has(key) ? stored.get(key) : started.get(key);
+					if (result === undefined) {
+						if (existed) throw new Error(`seed ${seed}: ${key} was stored but not found`);
+						return;
+					}
+					expect(result, `seed ${seed}: ${key}`).toEqual(expected);
+					// The caller owns it
+					if (result && typeof result === "object") Object.assign(result, { n: "changed" });
+				};
+				const write = async () => {
+					const key = `w${written++}`;
+					const value = { key };
+					started.set(key, value);
+					await sql`
+						insert into pgconductor._private_steps (execution_id, queue, key, result)
+						values (${id}::uuid, 'default', ${key}, ${sql.json(value)})
+					`;
+					stored.set(key, value);
+				};
+				const pick = () => {
+					const kind = next(20);
+					// A deploy removed steps, or moved one
+					if (kind === 0) position += next(15);
+					if (kind === 1) return `s${next(count)}`;
+					if (kind === 2) return `w${next(written + 3)}`;
+					return `s${position++}`;
+				};
+				while (position < count) {
+					const parallel = next(4) === 0 ? 1 + next(25) : 1;
+					const work = Array.from({ length: parallel }, () => check(pick()));
+					if (next(5) === 0) work.push(write());
+					await Promise.all(work);
+				}
+			} finally {
+				await sql.end();
+			}
+		}
+	}, 60000);
 });
 
-describe("replays with read-ahead", () => {
-	async function run(handler: Parameters<typeof build>[1], options: { maxAttempts?: number } = {}) {
+describe("handlers with read-ahead", () => {
+	const event = defineEvent({
+		name: "ping",
+		payload: z.object({ id: z.string() }),
+		filterable: ["id"],
+	});
+	const setup = async (readAhead: boolean) => {
 		const db = await pool.child();
-		const { conductor, task } = build(db, handler);
-		const reads = recordReads(conductor.db);
+		const conductor = Conductor.create({
+			sql: db.sql,
+			tasks: TaskSchemas.fromSchema([
+				defineTask({ name: "wf", payload: z.object({ seed: z.number() }) }),
+				defineTask({
+					name: "work",
+					payload: z.object({ n: z.number().optional() }),
+					returns: z.object({ got: z.number() }),
+				}),
+			]),
+			events: EventSchemas.fromSchema([event]),
+			context: {},
+		});
+		// Without a list, every step is read by itself, as before there was a StepReader
+		if (!readAhead) conductor.db.listSteps = async () => [];
 		await conductor.ensureInstalled();
+		return { db, conductor };
+	};
+
+	/** Runs the workflows of the seeds, and returns what each handler saw, ran and stored */
+	async function run(readAhead: boolean, seeds: number[]) {
+		const { db, conductor } = await setup(readAhead);
+		const { reads } = recordReads(conductor.db);
+		const seen = new Map<number, Map<string, string>>();
+		const callbacks: string[] = [];
+		const deployed = new Set<number>();
+		const thrown = new Set<number>();
+		const changed: string[] = [];
+
+		const wf = conductor.createTask(
+			{ name: "wf", maxAttempts: 100 },
+			{ invocable: true },
+			async ({ payload: { seed } }, ctx) => {
+				const next = random(seed);
+				const log = seen.get(seed) || new Map<string, string>();
+				seen.set(seed, log);
+				// A replay must see what the attempts before it saw
+				const see = (key: string, value: unknown) => {
+					const text = JSON.stringify(value) || "undefined";
+					const before = log.get(key);
+					if (before !== undefined && before !== text) changed.push(`${seed} ${key}`);
+					log.set(key, text);
+				};
+				const step = async (key: string, size = 0) => {
+					const value = await ctx.step(key, () => {
+						callbacks.push(`${seed} ${key}`);
+						return size < 0 ? null : { key, text: "x".repeat(size) };
+					});
+					see(key, value);
+					if (value) value.key = "changed by the caller";
+				};
+				const operations: ((key: string) => Promise<void>)[] = [
+					(key) => step(key, next(3000)),
+					(key) => step(key, -1),
+					async (key) => {
+						const sizes = Array.from({ length: 2 + next(8) }, () => next(100));
+						await Promise.all(sizes.map((size, i) => step(`${key}/${i}`, size)));
+					},
+					async (key) => {
+						await ctx.sleep(key, 0);
+					},
+					async (key) => {
+						const child = await ctx.invoke(key, { name: "work" }, { n: next(100) });
+						see(key, child.started);
+						const outcome = await ctx.waitForResult(`${key}/result`, child.id);
+						see(`${key}/result`, outcome);
+					},
+					async (key) => {
+						see(key, await ctx.invokeAndWait(key, { name: "work" }, { n: next(100) }));
+					},
+					async (key) => {
+						const id = `${seed} ${key}`;
+						const filter = { id: [id] };
+						const subscription = await ctx.subscribe(key, { event, filter });
+						await ctx.step(`${key}/emit`, async () => {
+							await ctx.emit("ping", { id });
+						});
+						if (next(2) === 0) see(key, await subscription.wait());
+						else see(key, await ctx.waitForAny(`${key}/any`, { subscription }));
+					},
+					async (key) => {
+						await ctx.step(`${key}/send`, async () => {
+							await ctx.sendSignal(ctx.executionId, { name: key, id: key, payload: key });
+						});
+						see(key, await ctx.waitForAny(key, { sent: { signal: key } }));
+					},
+					async (key) => {
+						const started = await ctx.signalWithStart(key, {
+							task: "work",
+							key: `${seed} ${key}`,
+							signal: { name: "input", id: key },
+							input: {},
+						});
+						see(key, started.started);
+					},
+				];
+				const some = async (prefix: string, count: number) => {
+					for (let i = 0; i < count; i++) {
+						const operation = operations[next(3) === 0 ? next(operations.length) : 0];
+						await operation?.(`${prefix}${i}`);
+					}
+				};
+
+				await some("a", 15);
+				// A deploy meanwhile removed steps, added some and reordered others
+				const kept = Array.from({ length: 25 }, (_, n) => n);
+				const order = deployed.has(seed)
+					? [...kept.filter((n) => n % 7 !== 3).reverse(), 100, 101, 102]
+					: kept;
+				for (const n of order) await step(`changing${n}`, n * 10);
+				await some("b", 15);
+				if (!deployed.has(seed)) {
+					deployed.add(seed);
+					await ctx.sleep("deploy", 0);
+				}
+				if (!thrown.has(seed)) {
+					thrown.add(seed);
+					throw new Error("retry");
+				}
+				await some("c", 10);
+			},
+		);
+		const work = conductor.createTask(
+			{ name: "work" },
+			{ invocable: true },
+			async ({ payload }) => ({ got: payload.n || 0 }),
+		);
 		const orchestrator = Orchestrator.create({
 			conductor,
-			tasks: [task],
-			defaultWorker: { pollIntervalMs: 20, flushIntervalMs: 1 },
+			tasks: [wf, work],
+			defaultWorker: { pollIntervalMs: 20, flushIntervalMs: 1, concurrency: 20 },
 		});
 		await orchestrator.start();
 		try {
-			const id = await conductor.invoke({ name: "wf" }, {});
-			if (!id) throw new Error("not invoked");
-			// Throws when the execution fails
-			await conductor.waitForResult(id, { pollIntervalMs: 20 });
-			return { reads };
+			for (const seed of seeds) await conductor.invoke({ name: "wf" }, { seed });
+			await waitForCondition(async () => {
+				// Retries do not wait for their backoff
+				await db.sql`
+					update pgconductor._private_executions set run_at = now()
+					where last_error = 'retry' and locked_by is null and run_at > now()
+						and waiting_step_key is null
+				`;
+				const [row] = await db.sql`
+					select count(*)::int as open from pgconductor._private_executions
+					where task_key in ('wf', 'work') and completed_at is null and failed_at is null
+				`;
+				return row?.open === 0;
+			}, 50_000);
 		} finally {
 			await orchestrator.stop();
 		}
+		const executions = await db.sql`
+			select task_key, count(*)::int as count, 
+				array_agg(distinct last_error) filter (where failed_at is not null) as failed
+			from pgconductor._private_executions where task_key in ('wf', 'work') group by 1 order by 1
+		`;
+		const steps = await db.sql`
+			select e.payload->>'seed' as seed, s.key
+			from pgconductor._private_steps s
+			join pgconductor._private_executions e on e.id = s.execution_id
+			where e.task_key = 'wf' order by 1, 2
+		`;
+		return {
+			pages: reads.filter(({ keys }) => keys.length > 1).length,
+			changed,
+			behaviour: {
+				seen: [...seen].map(([seed, log]) => [seed, [...log].sort()]).sort(),
+				callbacks: callbacks.sort(),
+				executions: [...executions],
+				steps: [...steps],
+			},
+		};
 	}
 
-	const wf = defineTask({ name: "wf" });
-	const ping = defineEvent({ name: "ping", payload: z.object({ n: z.number() }) });
-
-	function build(
-		db: TestDatabase,
-		handler: (ctx: Context, sql: TestDatabase["sql"]) => Promise<void>,
-	) {
-		const conductor = create(db);
-		const task = conductor.createTask({ name: "wf" }, { invocable: true }, (_event, ctx) =>
-			handler(ctx, db.sql),
-		);
-		return { conductor, task };
-	}
-	const create = (db: TestDatabase) =>
-		Conductor.create({
-			sql: db.sql,
-			tasks: TaskSchemas.fromSchema([wf]),
-			events: EventSchemas.fromSchema([ping]),
-			context: {},
-		});
-	type Handler = Parameters<ReturnType<typeof create>["createTask"]>[2];
-	type Context = Parameters<Handler>[1];
-
-	test("an event that dispatch stores during the replay is found", async () => {
-		let attempts = 0;
-		const received: { attempt: number; n: number }[] = [];
-		await run(async (ctx, sql) => {
-			attempts += 1;
-			const pings = await ctx.subscribe("ping", { event: ping });
-			for (let n = 0; n < 5; n++) await ctx.step(`s${n}`, () => n);
-			await ctx.sleep("pause", 0);
-			await ctx.step("emit", async () => {
-				await ctx.emit("ping", { n: 7 });
-			});
-			await waitForCondition(async () => {
-				const rows = await sql`
-					select 1 from pgconductor._private_steps
-					where execution_id = ${ctx.executionId}::uuid and key = 'ping'
-				`;
-				return rows.length === 1;
-			});
-			const { payload } = await pings.wait({ timeout: "1m" });
-			received.push({ attempt: attempts, n: payload.n });
-		});
-		expect(received).toEqual([{ attempt: 2, n: 7 }]);
-	});
-
-	test("every callback runs once and every replay sees the saved results", async () => {
-		const runs = new Map<string, number>();
-		const wrong: string[] = [];
-		const { reads } = await run(async (ctx) => {
-			const step = async (key: string, size = 0) => {
-				const value = await ctx.step(key, () => {
-					runs.set(key, (runs.get(key) || 0) + 1);
-					return { key, text: "x".repeat(size) };
-				});
-				if (value.key !== key || value.text.length !== size) wrong.push(key);
-				// A caller owns its result
-				value.key = "changed";
-			};
-			for (let round = 0; round < 6; round++) {
-				for (let n = 0; n < 30; n++) await step(`${round}-${n}`, n % 10 === 0 ? 80 * KB : 0);
-				await step(`${round}-3`);
-				await Promise.all([9, 2, 5, 0, 7].map((n) => step(`${round}-parallel-${n}`)));
-				await Promise.all([step(`${round}-twice`), step(`${round}-twice`)]);
-				const nothing = await ctx.step(`${round}-void`, () => {});
-				if (nothing !== undefined && nothing !== null) wrong.push("void");
-				await ctx.sleep(`${round}-pause`, 0);
-			}
-		});
-		expect(wrong).toEqual([]);
-		const twice = [...runs].filter(([key, count]) => count > 1 && !key.endsWith("-twice"));
-		expect(twice).toEqual([]);
-		expect(reads.length).toBeGreaterThan(0);
-	}, 30000);
+	test("random workflows behave as when every step is read by itself", async () => {
+		const seeds = Array.from({ length: 12 }, (_, n) => 1000 + n * 37);
+		const [ahead, oneByOne] = await Promise.all([run(true, seeds), run(false, seeds)]);
+		expect(ahead.pages).toBeGreaterThan(12);
+		expect(oneByOne.pages).toBe(0);
+		expect([ahead.changed, oneByOne.changed]).toEqual([[], []]);
+		expect(ahead.behaviour.executions).toMatchObject([
+			{ task_key: "wf", count: 12, failed: null },
+			{ task_key: "work", failed: null },
+		]);
+		expect(ahead.behaviour).toEqual(oneByOne.behaviour);
+	}, 60000);
 });

@@ -27,6 +27,8 @@ import {
 	type GetStepsArgs,
 	type StepsInfo,
 	type LoadStepArgs,
+	type ListStepsArgs,
+	type SavedStep,
 	type LoadStepsArgs,
 	type LoadedStep,
 	type CountStepsArgs,
@@ -1055,7 +1057,16 @@ export class DatabaseClient {
 		return rows[0].result;
 	}
 
-	/** The requested steps that exist, then the page of steps saved after them, in saved order */
+	/** The steps saved after one, in saved order; null when the execution has too many to scan */
+	async listSteps(args: ListStepsArgs, opts?: QueryMethodOptions): Promise<SavedStep[] | null> {
+		const [row] = await this.query(() => this.builder.buildListSteps(args), {
+			label: "listSteps",
+			...opts,
+		});
+		return row.steps;
+	}
+
+	/** Those of `keys` that exist, in their order */
 	async loadSteps(args: LoadStepsArgs, opts?: QueryMethodOptions): Promise<LoadedStep[]> {
 		return this.query(() => this.builder.buildLoadSteps(args), { label: "loadSteps", ...opts });
 	}
