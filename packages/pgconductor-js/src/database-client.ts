@@ -439,12 +439,8 @@ const RETRYABLE_SYSTEM_ERROR_CODES = new Set([
 ]);
 
 const MIN_RETRY_DELAY_MS = 100;
-// Work waits for the next retry after an outage (a flush holds up its worker), so it stays short.
-// Claims and heartbeats of every replica come at least as often, and jitter spreads the retries
-const MAX_RETRY_DELAY_MS = 5_000;
+const MAX_RETRY_DELAY_MS = 60_000;
 const BACKOFF_MULTIPLIER = 2;
-// How long statements on replaced connections may still finish
-const REPLACED_CONNECTIONS_TIMEOUT_MS = 30_000;
 
 type DatabaseClientOptions =
 	| { connectionString: string; sql?: never; logger: Logger }
@@ -507,8 +503,10 @@ export class DatabaseClient {
 	private readonly ownsSql: boolean;
 	// Opens another pool; null for an instance passed in, which is not ours to replace
 	private readonly connect: (() => Sql) | null = null;
-	// Replaced pools whose last statements may still finish
+	// Replaced pools with statements that cannot run again, which may still finish
 	private readonly replaced = new Set<Sql>();
+	// Running statements that cannot run again, by their pool
+	private readonly unrepeatable = new Map<Sql, number>();
 	// Gives up on each running statement that can run again, while connections can be replaced
 	private readonly abandon = new Set<(error: Error) => void>();
 	private readonly logger: Logger;
@@ -559,7 +557,7 @@ export class DatabaseClient {
 	 * Moves to a new pool, for when the connections of this one no longer answer. postgres.js cannot
 	 * free the slot of such a connection: it waits until the kernel gives up on it, about 15 minutes.
 	 * Statements that can run again do so on the new pool, and claims are given up on, as after a
-	 * connection error. The others get a while to finish, as their connection may work after all.
+	 * connection error. The others stay on the old pool, which ends once they finished or failed.
 	 */
 	replaceConnections(): void {
 		if (!this.connect) return;
@@ -567,10 +565,7 @@ export class DatabaseClient {
 		this.sql = this.connect();
 		this.builder = new QueryBuilder(this.sql);
 		this.replaced.add(old);
-		setTimeout(() => {
-			this.replaced.delete(old);
-			void old.end({ timeout: 0 });
-		}, REPLACED_CONNECTIONS_TIMEOUT_MS).unref();
+		this.endReplaced(old);
 		const error = Object.assign(new Error("The connection stopped answering and was replaced"), {
 			code: "CONNECTION_DESTROYED",
 		});
@@ -582,6 +577,24 @@ export class DatabaseClient {
 		const pools = [this.sql, ...this.replaced];
 		this.replaced.clear();
 		await Promise.all(pools.map((sql) => sql.end({ timeout: 0 })));
+	}
+
+	private endReplaced(sql: Sql): void {
+		if (this.unrepeatable.has(sql) || !this.replaced.delete(sql)) return;
+		void sql.end({ timeout: 0 });
+	}
+
+	// Keeps a replaced pool open until the statement settled
+	private async untilSettled<T>(sql: Sql, pending: Promise<T>): Promise<T> {
+		this.unrepeatable.set(sql, (this.unrepeatable.get(sql) || 0) + 1);
+		try {
+			return await pending;
+		} finally {
+			const others = (this.unrepeatable.get(sql) || 0) - 1;
+			if (others > 0) this.unrepeatable.set(sql, others);
+			else this.unrepeatable.delete(sql);
+			this.endReplaced(sql);
+		}
 	}
 
 	// Rejects when the connections are replaced; the statement may still run
@@ -610,9 +623,11 @@ export class DatabaseClient {
 			try {
 				options?.deadline?.throwIfAborted();
 				const statement = untilDeadline(callback(this.sql), options?.deadline);
-				const result = await (this.connect && (options?.signal || options?.abandonable)
-					? this.untilReplaced(statement)
-					: statement);
+				const result = await (!this.connect
+					? statement
+					: options?.signal || options?.abandonable
+						? this.untilReplaced(statement)
+						: this.untilSettled(this.sql, statement));
 				if (options?.makesWork) for (const listener of this.workListeners) listener();
 				return result;
 			} catch (error) {

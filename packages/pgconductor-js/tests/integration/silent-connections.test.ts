@@ -2,8 +2,9 @@
 // answered, and no error ever ends their statements. The proxy forwards to Postgres until told
 // to swallow everything on the connections it has; new ones work.
 import net from "node:net";
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { Conductor } from "../../src/conductor";
+import { DatabaseClient } from "../../src/database-client";
 import { Deferred } from "../../src/lib/deferred";
 import type { Logger } from "../../src/lib/logger";
 import { Orchestrator } from "../../src/orchestrator";
@@ -54,6 +55,8 @@ async function startProxy(target: URL) {
 		},
 	};
 }
+
+const silentLogger: Logger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
 
 describe("silent connections", () => {
 	let pool: TestDatabasePool;
@@ -166,6 +169,79 @@ describe("silent connections", () => {
 		expect(await t.count()).toEqual({ done: 1, attempts: 1 });
 		const rows = await db.sql`select id from pgconductor._private_orchestrators`;
 		expect(rows).toHaveLength(0);
+	}, 40_000);
+
+	test("replacing connections ends no statement that cannot run again", async () => {
+		const db = await pool.child();
+		const client = new DatabaseClient({ connectionString: db.url, logger: silentLogger });
+		cleanups.push(() => client.close());
+		await db.sql`create table held (id integer primary key)`;
+		await db.sql`insert into held values (1)`;
+		const backends = async () => {
+			const [row] = await db.sql<{ count: number }[]>`
+				select count(*)::integer as count from pg_stat_activity
+				where datname = current_database() and pid <> pg_backend_pid()
+			`;
+			return row?.count || 0;
+		};
+		const query = client["query"].bind(client);
+		const old = client["sql"];
+		let runs = 0;
+		let unrepeatable: Promise<unknown> | undefined;
+		let repeatable: Promise<unknown> | undefined;
+		await db.sql.begin(async (tx) => {
+			await tx`select id from held for update`;
+			const wait = (sql: typeof old) => sql`select id from held for update`;
+			unrepeatable = query(wait);
+			repeatable = query(
+				(sql) => {
+					runs++;
+					return wait(sql);
+				},
+				{ signal: new AbortController().signal },
+			);
+			await waitForCondition(async () => {
+				const [row] = await tx<{ count: number }[]>`
+					select count(*)::integer as count from pg_locks where not granted
+				`;
+				return (row?.count || 0) >= 2;
+			});
+			client.replaceConnections();
+			await waitForCondition(() => runs === 2);
+		});
+		expect(await unrepeatable).toHaveLength(1);
+		expect(await repeatable).toHaveLength(1);
+		// The old pool is closed, and only the new one's connection is left
+		await waitForCondition(async () => (await backends()) === 1);
+		await expect(old`select 1`).rejects.toMatchObject({ code: "CONNECTION_ENDED" });
+	}, 40_000);
+
+	test("a blocked event loop replaces nothing", async () => {
+		const db = await pool.child();
+		const t = await setup(db, async () => {});
+		await t.orchestrator.start();
+		// Blocks once a heartbeat was sent, so its answer waits in the socket longer than a heartbeat may
+		const send = DatabaseClient.prototype.orchestratorHeartbeat;
+		let blocked = 0;
+		const spy = vi
+			.spyOn(DatabaseClient.prototype, "orchestratorHeartbeat")
+			.mockImplementation(function (this: DatabaseClient, ...args) {
+				const sent = send.apply(this, args);
+				if (blocked++ === 0) {
+					setImmediate(() =>
+						setImmediate(() => {
+							Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2_000);
+						}),
+					);
+				}
+				return sent;
+			});
+		cleanups.push(() => spy.mockRestore());
+		await waitForCondition(() => blocked >= 4);
+
+		expect(t.replaced()).toBe(false);
+		await t.invoke();
+		await waitForCondition(async () => (await t.count())?.done === 1);
 	}, 40_000);
 
 	test("a settlement waiting on a lock is not given up on while heartbeats are answered", async () => {
