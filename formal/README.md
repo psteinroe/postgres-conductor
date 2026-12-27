@@ -7,6 +7,7 @@ TLA+ models of the concurrency promises of Postgres Conductor, checked with
 ```sh
 just verify            # every model
 just verify signals    # one model
+just verify --shard 2/5   # one of 5 parts that together run every check, as CI does
 ```
 
 A model checks every order of the steps in a small model of the design, at small bounds. It checks

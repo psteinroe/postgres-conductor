@@ -1,0 +1,19 @@
+# <seconds on a GitHub runner> <model> <line of its checks file>, for the checks that take 3 seconds or
+# more. verify.sh --shard balances its parts with these; see the comment there
+70 claims 0 -workers auto -config TwoExecutions.cfg ClaimFencing.tla
+46 cancellation 0 -workers auto Cancellation.tla
+46 cancellation 0 -workers auto -config Awaited.cfg Cancellation.tla
+34 cancellation 0 -workers auto -lncheck final -config Liveness.cfg Cancellation.tla
+30 orchestrators 0 -workers auto -config CycleMinRatio.cfg StaleRecovery.tla
+30 orchestrators 12 -workers auto -config TripMinRatio.cfg StaleRecovery.tla
+29 claims 0 -workers auto -config TwoFaults.cfg ClaimFencing.tla
+20 orchestrators 0 -workers auto -config CycleDefault.cfg StaleRecovery.tla
+16 orchestrators 12 -workers auto -config NoRecoveryDeadline.cfg StaleRecovery.tla
+14 cron 0 -workers auto CronChain.tla
+13 cancellation 0 -workers auto -config AncestorNotify.cfg Cancellation.tla
+11 cancellation 12 -config StaleSnapshot.cfg Cancellation.tla
+8 cancellation 0 -config ResultWaitParent.cfg Cancellation.tla
+8 orchestrators 0 StaleRecovery.tla
+4 cancellation 0 -config OnSettledParent.cfg Cancellation.tla
+4 claims 0 -workers auto ClaimFencing.tla
+3 cancellation 12 -config HoldAndWait.cfg Cancellation.tla

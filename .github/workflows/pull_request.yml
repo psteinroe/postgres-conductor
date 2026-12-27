@@ -70,7 +70,11 @@ jobs:
         run: pnpm exec oxfmt --check
 
   formal:
-    name: Formal Models
+    name: Formal Models (${{ matrix.shard }}/5)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout PR branch
@@ -89,7 +93,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Model check
-        run: bash ./formal/verify.sh
+        run: bash ./formal/verify.sh --shard ${{ matrix.shard }}/5
 
   formal-drift:
     name: Formal Model Drift

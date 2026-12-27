@@ -5,6 +5,7 @@
 # an invariant, 13 for liveness, 11 for deadlock, 20 for a trace that does not conform).
 #   bash formal/verify.sh            # every model
 #   bash formal/verify.sh signals    # one model
+#   bash formal/verify.sh --shard 2/5   # one of 5 parts that together run every check (CI)
 set -euo pipefail
 
 # keep in step with the everystate entry of the pnpm catalog (pnpm-workspace.yaml)
@@ -22,6 +23,16 @@ ran=0
 
 node "$root/drift.mjs" --self-test
 
+shard=1
+shards=1
+if [ "${1:-}" = "--shard" ]; then
+	[[ "${2:-}" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] ||
+		{ echo "--shard takes <part>/<parts>, e.g. 2/5" >&2; exit 1; }
+	shard="${BASH_REMATCH[1]}"
+	shards="${BASH_REMATCH[2]}"
+	shift 2
+fi
+
 if [ "$#" -gt 0 ]; then
 	dirs=("$@")
 else
@@ -32,10 +43,35 @@ else
 fi
 
 for dir in "${dirs[@]}"; do
-	checks="$root/$dir/checks"
-	[ -f "$checks" ] || { echo "no checks file: $checks" >&2; exit 1; }
-	while read -r expected args; do
-		case "$expected" in "" | "#"*) continue ;; esac
+	[ -f "$root/$dir/checks" ] || { echo "no checks file: $root/$dir/checks" >&2; exit 1; }
+done
+
+# "<model> <expected> <arguments>" of every check, in order
+list_checks() {
+	for dir in "${dirs[@]}"; do
+		sed -E "/^[[:space:]]*(#|$)/d; s|^|$dir |" "$root/$dir/checks"
+	done
+}
+
+# The checks of this shard. Slowest first, each check goes to the shard with the least seconds so far.
+# A check that formal/slow-checks does not list counts as 1 second: a wrong or missing number only
+# unbalances the shards, since every check is in exactly one of them
+plan="$(
+	list_checks |
+		awk 'NR == FNR { if ($0 !~ /^(#|$)/) { s = $1; sub(/^[0-9]+ +/, ""); seconds[$0] = s } next }
+			{ print (($0 in seconds) ? seconds[$0] : 1), FNR, $0 }' "$root/slow-checks" - |
+		sort -k1,1nr -k2,2n |
+		awk -v shard="$shard" -v shards="$shards" '{
+			to = 1
+			for (i = 2; i <= shards; i++) if (load[i] + 0 < load[to] + 0) to = i
+			load[to] += $1
+			if (to == shard) print
+		}' |
+		sort -k2,2n | cut -d" " -f3-
+)"
+
+if [ -n "$plan" ]; then
+	while read -r dir expected args; do
 		ran=$((ran + 1))
 		log="$(mktemp)"
 		# shellcheck disable=SC2086
@@ -51,8 +87,8 @@ for dir in "${dirs[@]}"; do
 			failed=$((failed + 1))
 		fi
 		rm -f "$log"
-	done <"$checks"
-done
+	done <<<"$plan"
+fi
 
 echo "$ran checks, $failed failed"
 [ "$failed" = 0 ]
