@@ -318,6 +318,9 @@ export type StoredSignal = {
 	trace_context?: TraceContextCarrier | null;
 };
 
+/** SQLSTATE of a statement that waited longer than its `lock_timeout` */
+const LOCK_NOT_AVAILABLE = "55P03";
+
 /** SQLSTATE `_private_put_listens()` raises for an exclusive listen another execution holds */
 const LISTEN_HELD = "PGC02";
 
@@ -795,7 +798,16 @@ export class DatabaseClient {
 						}
 					}
 
-					await tx.unsafe(migration.sql);
+					try {
+						await tx.savepoint((sp) => sp.unsafe(migration.sql));
+					} catch (err) {
+						// It gave up on a lock (its lock_timeout), so statements queued behind it can run
+						if ((err as { code?: string })?.code !== LOCK_NOT_AVAILABLE) throw err;
+						this.logger.warn(
+							`Migration ${migration.version} is waiting for a lock and will be tried again`,
+						);
+						return "busy" as const;
+					}
 					// Migration 0 creates the ledger, so it is not checked above and may already be recorded
 					await tx`
 						insert into pgconductor.schema_migrations (version, name, breaking)

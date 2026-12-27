@@ -11,7 +11,7 @@ packages/pgconductor-js/src/task-context.ts schedule
 packages/pgconductor-js/src/query-builder.ts buildScheduleCronExecution
 packages/pgconductor-js/src/database-client.ts scheduleCronExecution
 # Start, Lock, DeleteSnap/DeleteApply, CancelSnap/CancelApply (removal)
-migrations/0000000002_claim_fencing_and_notify_locks.sql _private_unschedule
+migrations/0000000005_live_schedule_index.sql _private_unschedule
 packages/pgconductor-js/src/task-context.ts unschedule
 packages/pgconductor-js/src/query-builder.ts buildUnscheduleCronExecution
 migrations/0000000002_claim_fencing_and_notify_locks.sql cancel_execution
