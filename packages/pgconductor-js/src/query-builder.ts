@@ -2137,9 +2137,7 @@ export class QueryBuilder {
 					subscription.id as subscription_id,
 					subscription.execution_id,
 					subscription.queue,
-					subscription.step_key,
-					source.event_key,
-					source.event_payload
+					subscription.step_key
 				from matched_subscriptions matched
 				join pgconductor._private_custom_event_subscriptions subscription
 					on subscription.id = matched.subscription_id
@@ -2156,7 +2154,9 @@ export class QueryBuilder {
 				-- Only an execution suspended at an event wait is woken; it may be waiting
 				-- on another of its subscriptions and suspend again. The flag is read
 				-- from the locked row because the statement snapshot may be older.
-				select execution.id, execution.queue,
+				-- One row per wait: the planner expects one row here, so a later join back to
+				-- this CTE would be a nested loop over the square of an event's waits
+				select execution.id, execution.queue, wait.step_key, wait.event_id,
 					execution.locked_by is null
 						and execution.waiting_on_execution_id is null
 						and execution.waiting_step_key is not null as suspended
@@ -2170,17 +2170,16 @@ export class QueryBuilder {
 				for update of execution
 			), inserted_wait_steps as (
 				insert into pgconductor._private_steps (execution_id, queue, key, result)
-				select wait.execution_id, wait.queue, wait.step_key,
+				select wait.id, wait.queue, wait.step_key,
 					jsonb_build_object(
 						'status', 'resolved',
 						'event', jsonb_build_object(
-							'name', wait.event_key,
-							'payload', wait.event_payload
+							'name', source.event_key,
+							'payload', source.event_payload
 						)
 					)
-				from selected_waits wait
-				join locked_wait_executions execution
-					on execution.id = wait.execution_id and execution.queue = wait.queue
+				from locked_wait_executions wait
+				join sources source on source.event_id = wait.event_id
 				on conflict (execution_id, key) do nothing
 				returning execution_id, queue, key
 			), deleted_waits as (
@@ -2197,10 +2196,13 @@ export class QueryBuilder {
 					waiting_on_execution_id = null,
 					waiting_step_key = null
 				from deleted_waits wait
-				join locked_wait_executions locked
-					on locked.id = wait.execution_id and locked.queue = wait.queue
 				where execution.id = wait.execution_id and execution.queue = wait.queue
-					and locked.suspended
+					-- "is true" keeps this a hashed subplan instead of a join (see above)
+					and ((wait.execution_id, wait.queue) in (
+						select locked.id, locked.queue
+						from locked_wait_executions locked
+						where locked.suspended
+					)) is true
 				returning execution.id
 			)
 			select source.event_id, coalesce((
