@@ -336,6 +336,41 @@ describe("DatabaseClient retry behavior", () => {
 		expect(attemptCount).toBe(1);
 	});
 
+	test.each([
+		{ endsAfterMs: 5, cancels: 0 },
+		{ endsAfterMs: 60_000, cancels: 1 },
+	])(
+		"a timed-out result read that takes $endsAfterMs ms is cancelled $cancels times",
+		async ({ endsAfterMs, cancels }) => {
+			vi.useFakeTimers();
+			try {
+				const cancel = vi.fn();
+				const mockSql = createMockSql(() =>
+					Object.assign(new Promise<object[]>((resolve) => setTimeout(resolve, endsAfterMs, [])), {
+						cancel,
+					}),
+				);
+				const db = new DatabaseClient({
+					sql: mockSql,
+					logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+				});
+				const deadline = new AbortController();
+				const read = db.getExecutionResult(
+					{ executionId: crypto.randomUUID() },
+					{ signal: deadline.signal },
+				);
+				deadline.abort(new Error("deadline"));
+
+				await expect(read).rejects.toThrow("deadline");
+				expect(cancel).not.toHaveBeenCalled();
+				await vi.advanceTimersByTimeAsync(2000);
+				expect(cancel).toHaveBeenCalledTimes(cancels);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+
 	test("retries on lock not available", async () => {
 		let attemptCount = 0;
 		const mockSql = createMockSql(() => {
