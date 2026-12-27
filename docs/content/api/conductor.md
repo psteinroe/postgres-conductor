@@ -180,6 +180,7 @@ const worker = conductor.createWorker({
   config: {
     concurrency?: number,
     pollIntervalMs?: number,
+    idlePollIntervalMs?: number,
     flushIntervalMs?: number,
     fetchBatchSize?: number,
   },
