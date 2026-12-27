@@ -581,9 +581,9 @@ describe("cancelling linked children (Postgres integration)", () => {
 				// 3 running parents, each with 40 linked children: half claimable, some suspended on a child
 				// of their own, some notifying their parent
 				await db.sql`
-					insert into pgconductor._private_executions (id, task_key, queue, key, locked_by, claim_token, attempts)
+					insert into pgconductor._private_executions (id, task_key, queue, key, locked_by, locked_at, claim_token, attempts)
 					select ('00000000-0000-4000-8000-' || lpad(p::text, 12, '0'))::uuid, 'parent', 'default',
-						'parent-' || p, ${orchestratorId}::uuid, ${ORCHESTRATOR}::uuid, 1
+						'parent-' || p, ${orchestratorId}::uuid, now(), ${ORCHESTRATOR}::uuid, 1
 					from generate_series(1, 3) p
 				`;
 				await db.sql`
