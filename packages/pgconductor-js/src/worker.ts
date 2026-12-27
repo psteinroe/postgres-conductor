@@ -71,6 +71,9 @@ const FINAL_FLUSH_TIMEOUT_MS = 10_000;
 // work that alternates between two processes would wait for the long interval at every hop.
 const IDLE_AFTER_MS = 30_000;
 
+// Least time between two refreshes of a partition's statistics by one worker
+const STATISTICS_REFRESH_INTERVAL_MS = 1000;
+
 function taskEventFor(execution: Execution): { name: string; payload?: unknown; id?: string } {
 	if (execution.cron_expression) {
 		const [prefix, scheduleName] = execution.dedupe_key?.split("::") || [];
@@ -462,6 +465,31 @@ export class Worker<
 			this.held.size === 0 &&
 			Date.now() - quietSince >= IDLE_AFTER_MS;
 
+		// A burst into a small queue leaves every connection with plans made for a tiny table, which
+		// scan all of it, until autovacuum analyzes it about a minute later. The worker does so at once,
+		// next to its claims. A burst analyzed before it committed counts no rows ("sparse"), so a full
+		// claim afterwards repeats it once.
+		let refreshing = Promise.resolve();
+		let isRefreshing = false;
+		let refreshedAt = 0;
+		let mayRepeat = false;
+		const refreshStatistics = (
+			{ partition, reason }: { partition: string; reason: "grown" | "sparse" },
+			claimWasFull: boolean,
+		) => {
+			if (isRefreshing || Date.now() - refreshedAt < STATISTICS_REFRESH_INTERVAL_MS) return;
+			if (reason === "sparse" && !(mayRepeat && claimWasFull)) return;
+			mayRepeat = reason === "grown";
+			isRefreshing = true;
+			refreshing = this.db
+				.analyzePartition(partition, { deadline: this.signal })
+				.catch(noop) // logged by the client; claims work without it
+				.finally(() => {
+					isRefreshing = false;
+					refreshedAt = Date.now();
+				});
+		};
+
 		// When the last claim statement went out; every claim also polls the running executions
 		let lastPollAt = 0;
 		// Claim executions, abort cancelled running ones and hand new signals to their handlers
@@ -473,7 +501,7 @@ export class Worker<
 				after_seq: inbox ? inbox.afterSeq : null,
 			}));
 			if (batchSize === 0 && running.length === 0) return { executions: [] };
-			const { executions, signals, cancelled, due_in_ms } = await this.db.getExecutions({
+			const claimed = await this.db.getExecutions({
 				orchestratorId,
 				queueName: this.queueName,
 				batchSize,
@@ -482,6 +510,10 @@ export class Worker<
 				held: { ids: [...this.held.keys()], generation: ++this.claimGeneration },
 				dueWithinMs,
 			});
+			const { executions, signals, cancelled, due_in_ms, stale_statistics } = claimed;
+			if (stale_statistics) {
+				refreshStatistics(stale_statistics, batchSize > 0 && executions.length >= batchSize);
+			}
 			if (executions.length > 0) quietSince = Date.now();
 			for (const id of cancelled) this._running.get(id)?.controller.abort({ reason: "cancelled" });
 			for (const stored of signals) this._running.get(stored.execution_id)?.inbox?.push(stored);
@@ -576,6 +608,7 @@ export class Worker<
 
 		removeListener();
 		queue.close();
+		await refreshing;
 	}
 
 	// --- Stage 2: Execute tasks concurrently ---

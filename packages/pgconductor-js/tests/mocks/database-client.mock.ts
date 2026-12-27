@@ -27,6 +27,7 @@ export class MockDatabaseClient implements IDatabaseClient {
 	getEvent = vi.fn(async () => null);
 	listEvents = vi.fn(async () => []);
 	countEvents = vi.fn(async () => 0);
+	analyzePartition = vi.fn(async () => {});
 	getExecutions = vi.fn(async () => ({ executions: [], signals: [], cancelled: [] }));
 	returnExecutions = vi.fn(async (_results) => {});
 	removeExecutions = vi.fn(async () => false);
