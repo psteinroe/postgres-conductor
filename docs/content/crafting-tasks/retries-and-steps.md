@@ -87,6 +87,8 @@ The handler always runs from the start: on every retry and every resume after `c
 
 Steps can run concurrently, for example with `Promise.all()`. When one of them throws or the handler hangs up in another (`ctx.sleep()`, a wait, or `orchestrator.stop()`), the attempt ends only after the callbacks still running return and save their results, or once `timeoutMs` elapses. A timeout or cancellation ends the attempt at once.
 
+Put a database transaction inside a step, not a step inside a transaction: `ctx.step()` within `sql.begin()` can [hang under load](../api/conductor.md#invoking-in-a-transaction) when both use the same pool.
+
 ## Working with Loops
 
 Loops without steps re-process all items on retry:
