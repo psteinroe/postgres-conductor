@@ -226,6 +226,63 @@ describe("execution foundations", () => {
 		expect([...remaining]).toEqual([{ id: newerId }]);
 	});
 
+	test("retention cleanup batches that start at the previous batch's end remove everything expired", async () => {
+		const db = await database();
+		const queue = "retention-batches";
+		await db.client.registerWorker({
+			queueName: queue,
+			taskSpecs: [
+				{ key: "expiring", queue, removeOnCompleteDays: 1, removeOnFailDays: 1 },
+				{ key: "kept", queue },
+			],
+			cronSchedules: [],
+			eventSubscriptions: [],
+		});
+		// Kept history between the expired rows, completed and failed rows interleaved, times that
+		// differ by a microsecond, and three rows of one time that no batch of two can hold
+		await db.sql`
+			insert into pgconductor._private_executions (task_key, queue, completed_at, failed_at)
+			select
+				case when i % 3 = 0 then 'kept' else 'expiring' end,
+				${queue},
+				case when i % 2 = 0 then at end,
+				case when i % 2 = 1 then at end
+			from generate_series(1, 24) i
+			cross join lateral (
+				select pgconductor._private_current_time() - interval '3 days'
+					+ (i / 6) * interval '1 microsecond' as at
+			) t
+		`;
+		await db.sql`
+			insert into pgconductor._private_executions (task_key, queue, completed_at)
+			values ('expiring', ${queue}, pgconductor._private_current_time())
+		`;
+
+		let batches = 0;
+		let batch: { hasMore: boolean; upTo: string | null } = { hasMore: true, upTo: null };
+		while (batch.hasMore) {
+			batch = await db.client.removeExecutions({
+				queueName: queue,
+				batchSize: 2,
+				from: batch.upTo,
+			});
+			batches++;
+		}
+
+		expect(batches).toBe(9);
+		const remaining = await db.sql<{ task_key: string; count: number }[]>`
+			select task_key, count(*)::int as count
+			from pgconductor._private_executions
+			where queue = ${queue}
+			group by task_key
+			order by task_key
+		`;
+		expect([...remaining]).toEqual([
+			{ task_key: "expiring", count: 1 },
+			{ task_key: "kept", count: 8 },
+		]);
+	});
+
 	test("retention cleanup skips locked executions without ending the cleanup loop", async () => {
 		const db = await database();
 
@@ -277,7 +334,7 @@ describe("execution foundations", () => {
 
 		try {
 			await locked;
-			const hasMore = await db.client.removeExecutions({
+			const { hasMore } = await db.client.removeExecutions({
 				queueName: "retention-lock",
 				batchSize: 1,
 			});
