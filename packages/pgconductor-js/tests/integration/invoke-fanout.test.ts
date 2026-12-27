@@ -160,15 +160,24 @@ describe("ctx.invoke calls made at once (Postgres integration)", () => {
 				const maybe = <T>(value: T) => (next() < 0.3 ? value : null);
 				const { id, call } = await claimed(db);
 				const scope = `${seed}:${atOnce}`;
-				// Executions holding some of the dedupe keys, in every state
+				// Executions holding some of the dedupe keys, in every state: keys the calls pass, and
+				// default ones whose step was never stored
 				const states = ["pending", "running", "completed", "failed", "cancelled", "throttled"];
-				for (const [n, state] of states.entries()) {
+				const holders = states.flatMap((state, n) => [
+					{ state, queue: n % 2 ? "other" : "default", key: `${scope}:${n}` },
+					...["default", "other", "it's"].map((queue) => ({
+						state,
+						queue,
+						key: `${id}:s${n + 2}`,
+					})),
+				]);
+				for (const { state, queue, key } of holders) {
 					await db.sql`
 						insert into pgconductor._private_executions (
 							task_key, queue, payload, dedupe_key, locked_at, locked_by, completed_at, failed_at,
 							cancelled, singleton_on
 						) values (
-							'work', ${n % 2 ? "other" : "default"}, ${db.sql.json({ state })}, ${`${scope}:${n}`},
+							'work', ${queue}, ${db.sql.json({ state })}, ${key},
 							${state === "running" ? db.sql`now()` : null},
 							${state === "running" ? crypto.randomUUID() : null},
 							${state === "completed" ? db.sql`now()` : null},
