@@ -230,7 +230,7 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 - `ctx.step(name, fn)` checks if step exists in database before executing
 - If exists, returns cached result
 - If not, executes fn and saves result
-- Claims return `has_steps` (whether the execution has any saved step). Without any, `ctx.step()` skips the read for keys the attempt has not saved yet; a key another writer stored meanwhile still wins, because `saveStep` returns the stored result on conflict
+- Claims return `has_steps` (whether the execution has any saved step). Without any, `ctx.step()` skips the read for keys the attempt has not saved yet; a key another writer stored meanwhile still wins, because `saveStep` returns the stored result on conflict. `ctx.invoke()` skips it too, because `startExecution` reads the step again under the row lock. `has_steps` comes from the claim's snapshot and can be stale, so a method whose write does not recheck the step (`invokeAndWait()`, `sleep()`) must read it
 - A saved result is never recomputed. A step is at least once around `fn`: an attempt that ends after `fn`'s side effect but before the save runs `fn` again, so docs recommend idempotency keys for external side effects
 - Handlers replay from the start on every retry and resume; only memoized operations are skipped
 
