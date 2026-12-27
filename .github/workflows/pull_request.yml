@@ -69,9 +69,36 @@ jobs:
       - name: Format
         run: pnpm exec oxfmt --check
 
+  # Tells which jobs a pull request cannot affect. Anything unclear runs them
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    outputs:
+      formal: ${{ steps.detect.outputs.formal }}
+    steps:
+      # GitHub's merge of the PR into its base; the first parent is that base
+      - name: Checkout PR branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      # The models read nothing outside formal/ (Formal Model Drift compares them with the code), so
+      # with the same models, everystate version and job, their result is the one main has
+      - name: Detect
+        id: detect
+        if: github.event_name == 'pull_request'
+        run: |
+          status=0
+          git diff --quiet --no-renames HEAD^1 HEAD -- formal package.json pnpm-lock.yaml \
+            pnpm-workspace.yaml packages/pgconductor-js/package.json \
+            .github/workflows/pull_request.yml || status=$?
+          if [ "$status" = 0 ]; then echo "formal=false" >> "$GITHUB_OUTPUT"; fi
+
   formal:
     name: Formal Models
     runs-on: ubuntu-latest
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.formal != 'false' }}
     steps:
       - name: Checkout PR branch
         uses: actions/checkout@v4
