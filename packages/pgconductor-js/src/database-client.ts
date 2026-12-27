@@ -19,6 +19,7 @@ import {
 	type ScheduleCronExecutionArgs,
 	type UnscheduleCronExecutionArgs,
 	type ScheduleNextCronExecutionArgs,
+	type ExecutionResultInfo,
 	type GetExecutionArgs,
 	type EventFilterArgs,
 	type ListEventsArgs,
@@ -845,6 +846,19 @@ export class DatabaseClient {
 	): Promise<ExecutionInfo | null> {
 		const rows = await this.query(() => this.builder.buildGetExecution(args), {
 			label: "getExecution",
+			deadline: opts?.signal,
+			...opts,
+		});
+		return rows[0] || null;
+	}
+
+	/** Like `getExecution()`, but only the status, result and error; the signal cancels it too */
+	async getExecutionResult(
+		args: GetExecutionArgs,
+		opts?: QueryMethodOptions,
+	): Promise<ExecutionResultInfo | null> {
+		const rows = await this.query(() => this.builder.buildGetExecutionResult(args), {
+			label: "getExecutionResult",
 			deadline: opts?.signal,
 			...opts,
 		});
