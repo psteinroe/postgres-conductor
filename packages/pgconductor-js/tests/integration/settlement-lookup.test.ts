@@ -1,7 +1,8 @@
 import postgres from "postgres";
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { Conductor } from "../../src/conductor";
-import type { ExecutionResult } from "../../src/database-client";
+import { DatabaseClient, type ExecutionResult } from "../../src/database-client";
+import { DefaultLogger } from "../../src/lib/logger";
 import { QueryBuilder } from "../../src/query-builder";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { waitForCondition } from "../test-utils";
@@ -50,8 +51,13 @@ beforeAll(async () => {
 	`;
 	if (!row) throw new Error("expected the partition of the default queue");
 	partition = row.name;
-	// The plans below are those of a partition without statistics
+	// The plans below are those of a queue with a history
 	await db.sql`alter table pgconductor.${db.sql(partition)} set (autovacuum_enabled = off)`;
+	await db.sql`
+		insert into pgconductor._private_executions (task_key, queue, payload, completed_at)
+		select 'kept', 'default', '{}', now() from generate_series(1, 20000)
+	`;
+	await db.sql`analyze pgconductor._private_executions`;
 }, 60_000);
 
 afterAll(async () => {
@@ -80,23 +86,14 @@ async function claimBatch(taskKey = "kept") {
 	}));
 }
 
-// Settlement finds its rows by id. Reading them through the locked_by index visits every row the
-// orchestrator holds, and every one it settled that vacuum could not remove, once per write; the
-// task_key index and a scan visit the queue's history.
-describe.each(["force_custom_plan", "force_generic_plan"])(
-	"settlement reads by id (%s)",
-	(mode) => {
-		beforeAll(async () => {
-			await db.sql`select set_config('plan_cache_mode', ${mode}, false)`;
-		});
-		afterAll(async () => {
-			await db.sql`reset plan_cache_mode`;
-		});
-
-		async function scans(results: ExecutionResult[]) {
-			return await db.sql.begin(async (tx) => {
-				const count = async () => {
-					const [row] = await tx<{ table: number; locked_by: number; task_key: number }[]>`
+// Through the locked_by index a settlement visits every row the orchestrator holds, and every one
+// it settled that vacuum could not remove, once per write; a scan or the task_key index visits the
+// queue's history.
+describe("a settlement by id reads neither the locked_by index nor the history", () => {
+	async function scans(results: ExecutionResult[]) {
+		return await db.sql.begin(async (tx) => {
+			const count = async () => {
+				const [row] = await tx<{ table: number; locked_by: number; task_key: number }[]>`
 					select
 						pg_stat_get_xact_numscans(${`pgconductor.${partition}`}::regclass)::int as table,
 						pg_stat_get_xact_numscans(${`pgconductor.idx_${partition}_locked_by`}::regclass)::int
@@ -104,42 +101,111 @@ describe.each(["force_custom_plan", "force_generic_plan"])(
 						pg_stat_get_xact_numscans(${`pgconductor.idx_${partition}_task_key`}::regclass)::int
 							as task_key
 				`;
-					if (!row) throw new Error("expected scan counts");
-					return row;
-				};
-				const before = await count();
-				await new QueryBuilder(tx).buildReturnExecutions({
-					orchestratorId,
-					queueName: "default",
-					results,
-				});
-				const after = await count();
-				return {
-					table: after.table - before.table,
-					locked_by: after.locked_by - before.locked_by,
-					task_key: after.task_key - before.task_key,
-				};
+				if (!row) throw new Error("expected scan counts");
+				return row;
+			};
+			const before = await count();
+			await new QueryBuilder(tx).buildReturnExecutions({
+				orchestratorId,
+				queueName: "default",
+				results,
+				byId: true,
 			});
-		}
+			const after = await count();
+			return {
+				table: after.table - before.table,
+				locked_by: after.locked_by - before.locked_by,
+				task_key: after.task_key - before.task_key,
+			};
+		});
+	}
 
-		test.each(
-			OUTCOMES.flatMap((outcome) => ["kept", "removed"].map((task) => ({ task, ...outcome }))),
-		)("$status ($task)", async ({ task, ...outcome }) => {
-			const claims = await claimBatch(task);
-			const results = claims.map((claim) => ({ ...claim, ...outcome }));
+	test.each(
+		OUTCOMES.flatMap((outcome) => ["kept", "removed"].map((task) => ({ task, ...outcome }))),
+	)("$status ($task)", async ({ task, ...outcome }) => {
+		const claims = await claimBatch(task);
+		const results = claims.map((claim) => ({ ...claim, ...outcome }));
 
-			expect(await scans(results)).toEqual({ table: 0, locked_by: 0, task_key: 0 });
+		expect(await scans(results)).toEqual({ table: 0, locked_by: 0, task_key: 0 });
 
-			const [row] = await db.sql<{ held: number }[]>`
+		const [row] = await db.sql<{ held: number }[]>`
 				select count(*)::int as held from pgconductor._private_executions
 				where locked_by = ${orchestratorId}::uuid
 			`;
-			expect(row?.held).toBe(0);
-		});
-	},
-);
+		expect(row?.held).toBe(0);
+	});
+});
 
-describe("settlement fence", () => {
+describe("choosing the lookup", () => {
+	test("large batches and the settlements after a slow one go by id, without a cached plan", async () => {
+		const sql = postgres(db.url, { max: 1, onnotice: () => {} });
+		const other = postgres(db.url, { max: 1 });
+		const build = vi.spyOn(QueryBuilder.prototype, "buildReturnExecutions");
+		try {
+			const client = new DatabaseClient({ sql, logger: new DefaultLogger() });
+			const settle = async (results: ExecutionResult[]) => {
+				await client.returnExecutions({ orchestratorId, queueName: "default", results });
+				return build.mock.lastCall?.[0].byId;
+			};
+			const cached = async () => {
+				const [row] = await sql<{ count: number }[]>`
+					select count(*)::int as count from pg_prepared_statements
+					where statement like '%valid_results%' and statement not like '%pg_prepared_statements%'
+				`;
+				return row?.count;
+			};
+			const claims = await claimBatch();
+			const [first, second, third] = claims.map((claim) => ({
+				...claim,
+				status: "completed" as const,
+				result: {},
+			}));
+			if (!first || !second || !third) throw new Error("expected three claims");
+			const missing = Array.from({ length: 200 }, () => ({
+				...first,
+				execution_id: crypto.randomUUID(),
+			}));
+
+			expect(await settle(missing)).toBe(true);
+			expect(await cached()).toBe(0);
+			// A large batch says nothing about the next one
+			expect(await settle([first])).toBe(false);
+			expect(await cached()).toBe(1);
+
+			let slow: Promise<unknown> | undefined;
+			await other.begin(async (tx) => {
+				await tx`
+					select 1 from pgconductor._private_executions
+					where id = ${second.execution_id}::uuid for update
+				`;
+				slow = settle([second]);
+				await tx`select pg_sleep(0.2)`;
+			});
+			expect(await slow).toBe(false);
+			expect(await settle([third])).toBe(true);
+			expect(await cached()).toBe(1);
+
+			const rows = await db.sql`
+				select 1 from pgconductor._private_executions
+				where id = any(${claims.map((claim) => claim.execution_id)}::uuid[])
+					and completed_at is not null
+			`;
+			expect(rows).toHaveLength(BATCH);
+		} finally {
+			build.mockRestore();
+			await Promise.all([sql.end(), other.end()]);
+		}
+	});
+});
+
+describe.each([false, true])("settlement fence (by id: %s)", (byId) => {
+	const settle = (settler: string, results: ExecutionResult[]) =>
+		new QueryBuilder(db.sql).buildReturnExecutions({
+			orchestratorId: settler,
+			queueName: "default",
+			results,
+			byId,
+		});
 	const snapshot = (ids: string[]) => db.sql`
 		select to_jsonb(e) as row from pgconductor._private_executions e
 		where e.id = any(${ids}::uuid[]) order by e.id
@@ -162,15 +228,14 @@ describe("settlement fence", () => {
 			}
 			const before = await snapshot(ids);
 
-			await db.client.returnExecutions({
-				orchestratorId: by === "another orchestrator" ? crypto.randomUUID() : orchestratorId,
-				queueName: "default",
-				results: claims.map((claim) => ({
+			await settle(
+				by === "another orchestrator" ? crypto.randomUUID() : orchestratorId,
+				claims.map((claim) => ({
 					...claim,
 					...outcome,
 					claim_token: token === "own" ? claim.claim_token : crypto.randomUUID(),
 				})),
-			});
+			);
 
 			expect(await snapshot(ids)).toEqual(before);
 			await db.sql`delete from pgconductor._private_executions where id = any(${ids}::uuid[])`;
@@ -197,11 +262,11 @@ describe("settlement fence", () => {
 						where id = any(${ids}::uuid[])
 					`;
 				}
-				settled = db.client.returnExecutions({
+				// execute() sends it: a postgres.js query otherwise waits for its first await
+				settled = settle(
 					orchestratorId,
-					queueName: "default",
-					results: claims.map((claim) => ({ ...claim, status: "completed", result: {} })),
-				});
+					claims.map((claim) => ({ ...claim, status: "completed", result: {} })),
+				)?.execute();
 				await waitForCondition(async () => {
 					const [row] = await watcher<{ waiting: boolean }[]>`
 						select exists (

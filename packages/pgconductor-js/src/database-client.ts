@@ -440,6 +440,22 @@ const RETRYABLE_SYSTEM_ERROR_CODES = new Set([
 
 const MIN_RETRY_DELAY_MS = 100;
 const MAX_RETRY_DELAY_MS = 60_000;
+
+// From about this many results, planning costs less than settling with the cached plan
+const SETTLE_BY_ID_BATCH_SIZE = 200;
+// Execution time in Postgres, without planning and the network
+const SLOW_SETTLEMENT_MS = 20;
+const SETTLE_BY_ID_AFTER_SLOW = 500;
+
+/** Plans the query for the tables as they are now, instead of caching a plan on the connection */
+function unprepared<T extends object>(query: T): T {
+	// postgres.js reads it per query, but offers no other way to set it on a tagged one. Without
+	// effect, the statement still runs, with a cached plan
+	if ("options" in query && typeof query.options === "object" && query.options) {
+		Object.assign(query.options, { prepare: false });
+	}
+	return query;
+}
 const BACKOFF_MULTIPLIER = 2;
 
 type DatabaseClientOptions =
@@ -501,6 +517,8 @@ export class DatabaseClient {
 	private readonly ownsSql: boolean;
 	private readonly logger: Logger;
 	private readonly workListeners = new Set<() => void>();
+	/** By queue: how many more settlements look their results up by id, after a slow one */
+	private readonly settleById = new Map<string, number>();
 
 	constructor(options: DatabaseClientOptions) {
 		if ("sql" in options && options.sql) {
@@ -925,13 +943,29 @@ export class DatabaseClient {
 		return row?.count || 0;
 	}
 
+	/**
+	 * Settles with a cached plan, which reads the rows of the orchestrator through an index. That
+	 * takes quadratic time for a large batch, and any batch is slow while an old snapshot keeps the
+	 * index entries of settled rows, or when the plan was cached while the queue was (nearly) empty.
+	 * Large batches, and the settlements after a slow one, look results up by id with a new plan,
+	 * which costs a few milliseconds of planning.
+	 */
 	async returnExecutions(args: ReturnExecutionsArgs, opts?: QueryMethodOptions): Promise<void> {
+		const remaining = this.settleById.get(args.queueName) || 0;
+		const byId = remaining > 0 || args.results.length >= SETTLE_BY_ID_BATCH_SIZE;
 		// A query runs once, so every attempt builds a new one; returned as is, so a deadline cancels it
-		await this.query(() => this.builder.buildReturnExecutions(args) || Promise.resolve(), {
-			label: "returnExecutions",
-			makesWork: true,
-			...opts,
-		});
+		const rows = await this.query<{ ms: number }[] | void>(
+			() => {
+				const query = this.builder.buildReturnExecutions({ ...args, byId });
+				if (!query) return Promise.resolve();
+				return byId ? unprepared(query) : query;
+			},
+			{ label: "returnExecutions", makesWork: true, ...opts },
+		);
+		if (remaining > 0) this.settleById.set(args.queueName, remaining - 1);
+		else if (!byId && (rows?.[0]?.ms || 0) > SLOW_SETTLEMENT_MS) {
+			this.settleById.set(args.queueName, SETTLE_BY_ID_AFTER_SLOW);
+		}
 	}
 
 	async removeExecutions(args: RemoveExecutionsArgs, opts?: QueryMethodOptions): Promise<boolean> {

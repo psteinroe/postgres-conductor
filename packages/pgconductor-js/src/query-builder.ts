@@ -869,7 +869,8 @@ export class QueryBuilder {
 		orchestratorId,
 		queueName,
 		results,
-	}: ReturnExecutionsArgs): PendingQuery<any> | null {
+		byId = false,
+	}: ReturnExecutionsArgs & { byId?: boolean }): PendingQuery<{ ms: number }[]> | null {
 		if (results.length === 0) return null;
 
 		const toMs = (ms: number | "infinity" | undefined) => (ms === "infinity" ? -1 : ms);
@@ -891,11 +892,12 @@ export class QueryBuilder {
 		// An update or delete that joins a CTE carries a copy of the CTE's whole row for its recheck, and
 		// building it reads every TOASTed column (payload, metadata, last error). Writes therefore join
 		// a subquery of the columns they use; "offset 0" keeps the planner from flattening it.
-		// Results are looked up by id. A plain locked_by comparison lets the planner read the locked_by
-		// index instead: every row the orchestrator holds in the queue, and every entry of rows it
-		// settled that vacuum could not remove yet, once per write. "is true" keeps the comparison
-		// (null never matches) out of reach of that index, and of the task_key index below.
-		const owned = this.sql`(e.locked_by = ${orchestratorId}::uuid) is true`;
+		// Both comparisons are true for the same rows (null never matches), but no index serves the
+		// first, so the planner looks results up by id. Through the locked_by index every write visits
+		// all rows the orchestrator holds, and all it settled that vacuum could not remove yet.
+		const owned = byId
+			? this.sql`(e.locked_by = ${orchestratorId}::uuid) is true`
+			: this.sql`e.locked_by = ${orchestratorId}::uuid`;
 		const ctes: PendingQuery<any>[] = [];
 		ctes.push(this.sql`now_ts as (select pgconductor._private_current_time() as ts)`);
 		ctes.push(this.sql`result_data as (
@@ -922,43 +924,35 @@ export class QueryBuilder {
 				)
 			)
 			from result_data r
-			cross join lateral (
-				select e.id from pgconductor._private_executions e
-				where e.id = r.execution_id
-					and e.queue = ${queue}
-					and ${owned}
-					and e.claim_token = r.claim_token
-					and (
-						(e.parent_execution_id is not null and e.subscription_id is null)
-						or e.on_settled is not null
-						or jsonb_array_length(e.result_waiters) > 0
-					)
-				offset 0
-			) e
+			join pgconductor._private_executions e
+				on e.id = r.execution_id
+				and e.queue = ${queue}
+				and ${owned}
+				and e.claim_token = r.claim_token
+			where (e.parent_execution_id is not null and e.subscription_id is null)
+				or e.on_settled is not null
+				or jsonb_array_length(e.result_waiters) > 0
 			having count(*) > 0
 		)`);
 		// Lock the claimed rows for the whole statement. This prevents recovery or a
-		// new claim from racing the side effects below. The lateral lookups here and above are one
-		// per result: as a join, a plan cached while the partition was small scans all of it later.
+		// new claim from racing the side effects below.
 		ctes.push(this.sql`valid_results as materialized (
-			select r.*, e.*
+			select r.*,
+				e.cancelled as execution_cancelled, e.last_error as execution_last_error,
+				e.subscription_id, e.parent_execution_id, e.cancel_with_parent,
+				e.signal_count as execution_signal_count, e.result_waiters,
+				e."group" as execution_group, e.payload as execution_payload,
+				e.attempts as execution_attempts, e.trace_context as execution_trace_context,
+				e.metadata as execution_metadata, e.on_settled
 			from result_data r
-			cross join lateral (
-				select e.cancelled as execution_cancelled, e.last_error as execution_last_error,
-					e.subscription_id, e.parent_execution_id, e.cancel_with_parent,
-					e.signal_count as execution_signal_count, e.result_waiters,
-					e."group" as execution_group, e.payload as execution_payload,
-					e.attempts as execution_attempts, e.trace_context as execution_trace_context,
-					e.metadata as execution_metadata, e.on_settled
-				from pgconductor._private_executions e
-				where e.id = r.execution_id
-					and e.queue = ${queue}
-					and (e.task_key = r.task_key) is true
-					and ${owned}
-					and e.claim_token = r.claim_token
-				for update
-			) e
+			join pgconductor._private_executions e
+				on e.id = r.execution_id
+				and e.queue = ${queue}
+				and e.task_key = r.task_key
+				and ${owned}
+				and e.claim_token = r.claim_token
 			where (select count(*) from notifying) >= 0
+			for update of e
 		)`);
 		ctes.push(this.sql`task_configs as materialized (
 			-- one row per task key of the results; maintenance settles executions of tasks with no row
@@ -984,10 +978,12 @@ export class QueryBuilder {
 		// execution that ended itself (ctx.complete(), a final result).
 		ctes.push(this.sql`signal_requeued as materialized (
 			select c.execution_id
-			from valid_results c
-			where c.status in ('completed', 'idle')
-				and not c.execution_cancelled
-				and c.execution_signal_count > 0
+			from (
+				select * from completed_candidates
+				union all
+				select * from idle_candidates
+			) c
+			where c.execution_signal_count > 0
 				and c.final is not true
 				and (
 					c.execution_signal_count > coalesce((
@@ -1043,12 +1039,9 @@ export class QueryBuilder {
 				)
 			returning e.id
 		)`);
-		// "status in (...) or execution_cancelled", written so that the planner expects few rows: it
-		// expects half of them for a boolean, and then prefers scanning a small partition to its key
 		ctes.push(this.sql`failed_results as (
 			select * from valid_results
-			where case when execution_cancelled then 'failed' else status end
-				in ('failed', 'permanently_failed')
+			where status in ('failed', 'permanently_failed') or execution_cancelled
 		)`);
 		ctes.push(this.sql`released_results as (
 			select * from valid_results where status = 'released' and not execution_cancelled
@@ -1077,13 +1070,13 @@ export class QueryBuilder {
 			set failed_at = nt.ts, completed_at = null,
 				last_error = 'Parent timed out before child completed',
 				locked_by = null, locked_at = null
-			from now_ts nt,
-				(
-					select execution_id from completed_results
-					where execution_id in (select o.id from orphan_ids o) offset 0
-				) r
-			where e.id = r.execution_id and e.queue = ${queue}
+			from now_ts nt, orphan_ids o
+			where e.id = o.id and e.queue = ${queue}
 				and ${owned}
+				${
+					// implied by the join: the planner expects 1000 orphans and would scan the partition
+					byId ? this.sql`and e.id = any(array(select id from orphan_ids))` : this.sql``
+				}
 			returning e.id
 		)`);
 		ctes.push(this.sql`deleted_completed as (
@@ -1349,7 +1342,7 @@ export class QueryBuilder {
 		// the cascade sees children and waits that changed while this statement waited for locks.
 		// They run last: subqueries on the row count of every write run them to completion first
 		// (the planner drops a count nothing reads).
-		return this.sql`
+		return this.sql<{ ms: number }[]>`
 			with recursive ${combined}
 			select
 				(
@@ -1369,7 +1362,9 @@ export class QueryBuilder {
 					) t
 					where w.writes >= 0
 					having count(*) > 0
-				) as cascaded
+				) as cascaded,
+				-- after the writes and without the network, for DatabaseClient.returnExecutions()
+				(extract(epoch from clock_timestamp() - statement_timestamp()) * 1000)::float8 as ms
 			from (select count(*) as writes from writes) w
 		`;
 	}
