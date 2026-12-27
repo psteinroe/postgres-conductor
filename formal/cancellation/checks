@@ -1,5 +1,7 @@
 # the design keeps the promises: no wait cycle, no deadlock, cascades complete (safety)
 0 -workers auto Cancellation.tla
+# the same when the linked children take more than one batch of the cascade
+0 -workers auto -config CascadeBatches.cfg Cancellation.tla
 # the same with an awaited execution: clearWaitingState and _private_register_event_race
 0 -workers auto -config Awaited.cfg Cancellation.tla
 # the same, with the liveness properties (cascade ends children and ancestor, flags settle)
