@@ -79,17 +79,16 @@ export type DispatchCustomEventsArgs = {
 	orchestratorId: string;
 };
 
-/** An event dispatch matched to listens of an execution, delivered as a signal. */
+/**
+ * An event dispatch matched to listens of an execution, delivered as a signal. It only names the
+ * event: `buildDeliverListens` reads its key, payload and trace from the stored event.
+ */
 export type ListenDelivery = {
 	execution_id: string;
 	queue: string;
 	event_id: string;
-	event_key: string;
-	payload: Payload;
 	/** Names of the listens the event matched */
 	listens: string[];
-	/** The event's trace */
-	trace_context: TraceContextCarrier | null;
 };
 
 /**
@@ -2159,10 +2158,7 @@ export class QueryBuilder {
 					'execution_id', l.execution_id,
 					'queue', l.queue,
 					'event_id', source.event_id,
-					'event_key', source.event_key,
-					'payload', source.event_payload,
-					'listens', l.names,
-					'trace_context', source.trace_context
+					'listens', l.names
 				) order by l.execution_id)
 				from listens l
 				where l.event_id = source.event_id
@@ -2382,14 +2378,29 @@ export class QueryBuilder {
 		)`;
 	}
 
+	/**
+	 * Adds each event's key, payload and trace to its deliveries in SQL, so the payload does not
+	 * travel to the worker and back once per listening execution.
+	 */
 	buildDeliverListens(
 		deliveries: ListenDelivery[],
 		unlistened: UnlistenedDelivery[],
 	): PendingQuery<[]> {
 		return this.sql<[]>`
-			select pgconductor._private_deliver_listens(
-				${this.sql.json(deliveries)}::jsonb, ${this.sql.json(unlistened)}::jsonb
-			)
+			select pgconductor._private_deliver_listens((
+				select coalesce(jsonb_agg(d.value || jsonb_build_object(
+					'event_key', e.payload ->> 'eventKey',
+					'payload', e.payload -> 'payload',
+					'trace_context', e.trace_context
+				)), '[]'::jsonb)
+				from jsonb_array_elements(${this.sql.json(deliveries)}::jsonb) d
+				-- a left join, so that a delivery whose event row is gone fails on the signal's
+				-- not-null name. An inner join would drop it, which reads as "every listener
+				-- ended": the unlistened triggers would fire, or the event would be lost silently
+				left join pgconductor._private_executions e
+					on e.id = (d.value ->> 'event_id')::uuid
+					and e.queue = 'pgconductor.internal'
+			), ${this.sql.json(unlistened)}::jsonb)
 		`;
 	}
 

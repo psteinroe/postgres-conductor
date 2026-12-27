@@ -5,6 +5,7 @@ import { Conductor } from "../../src/conductor";
 import { ListenHeldError } from "../../src/database-client";
 import { defineEvent } from "../../src/event-definition";
 import { Orchestrator } from "../../src/orchestrator";
+import { QueryBuilder, type EmitEventArgs } from "../../src/query-builder";
 import { TaskSchemas } from "../../src/schemas";
 import { defineTask } from "../../src/task-definition";
 import type { TaskContext } from "../../src/task-context";
@@ -14,6 +15,11 @@ import { waitForCondition } from "../test-utils";
 const message = defineEvent({
 	name: "chat.message",
 	payload: z.object({ thread: z.string(), text: z.string() }),
+	filterable: ["thread"],
+});
+const joined = defineEvent({
+	name: "chat.joined",
+	payload: z.object({ thread: z.string(), by: z.object({ name: z.string().nullable() }) }),
 	filterable: ["thread"],
 });
 const threadDefinition = defineTask({ name: "thread", payload: z.object({}) });
@@ -187,6 +193,141 @@ describe("Listens", () => {
 		await waitForCondition(() => routed.length === 1, 5000);
 		expect(routed).toEqual(["while it ends"]);
 		expect(received).toEqual([]);
+	});
+
+	/** Runs the two statements of an event dispatch one at a time, with an `unlistened` trigger. */
+	async function dispatchSetup() {
+		const db = await pool.child();
+		databases.push(db);
+		const conductor = Conductor.create({
+			sql: db.sql,
+			tasks: TaskSchemas.fromSchema([threadDefinition, routeDefinition]),
+			events: [message, joined],
+			context: {},
+		});
+		await conductor.ensureInstalled();
+		await db.client.registerWorker({
+			queueName: "default",
+			taskSpecs: [
+				{ key: "thread", queue: "default", maxAttempts: 3 },
+				{ key: "route", queue: "default", maxAttempts: 3 },
+			],
+			cronSchedules: [],
+			eventSubscriptions: [
+				{
+					task_key: "route",
+					event_key: "chat.message",
+					payload_fields: null,
+					unlistened: true,
+					required_field_count: 0,
+					terms: [],
+				},
+			],
+		});
+		const orchestratorId = await db.registerOrchestrator();
+		const builder = new QueryBuilder(db.sql);
+		const start = (
+			key: string,
+			listen: Parameters<typeof conductor.signalWithStart>[0]["listen"],
+		) =>
+			conductor
+				.signalWithStart({ task: "thread", key, signal: { name: "command", id: "start" }, listen })
+				.then(({ id }) => id);
+		/** Claims the events and runs the first statement */
+		const dispatch = async (eventIds: string[]) => {
+			await db.client.getExecutions({
+				orchestratorId,
+				queueName: "pgconductor.internal",
+				batchSize: 10,
+				taskKeys: ["pgconductor.event-dispatch"],
+			});
+			const events = await builder.buildDispatchCustomEvents({ eventIds, orchestratorId });
+			return {
+				listens: events.flatMap((event) => event.listens),
+				unlistened: events.flatMap((event) => event.unlistened),
+			};
+		};
+		return { db, builder, start, dispatch };
+	}
+
+	test("a delivery whose event is gone fails instead of counting its listener as ended", async () => {
+		const { db, builder, start, dispatch } = await dispatchSetup();
+		await start("t1", { thread: { event: message } });
+		const eventId = await db.client.emitEvent({
+			eventKey: "chat.message",
+			payload: { thread: "1", text: "gone" },
+		});
+		const { listens, unlistened } = await dispatch([eventId]);
+		expect(listens).toHaveLength(1);
+		expect(unlistened).toHaveLength(1);
+
+		await db.sql`delete from pgconductor._private_executions where id = ${eventId}`;
+		const error = await builder.buildDeliverListens(listens, unlistened).then(
+			() => null,
+			(error: unknown) => error,
+		);
+		const [stored] = await db.sql`
+			select
+				(select count(*)::int from pgconductor._private_execution_signals where id = ${eventId})
+					as signals,
+				(select count(*)::int from pgconductor._private_executions where task_key = 'route')
+					as routed
+		`;
+		expect(stored).toEqual({ signals: 0, routed: 0 });
+		// not_null_violation of the signal's name
+		expect(error).toMatchObject({ code: "23502", column_name: "name" });
+	});
+
+	test("each signal of a batch gets its own event, which the first statement does not return", async () => {
+		const { db, builder, start, dispatch } = await dispatchSetup();
+		const both = await start("t1", {
+			all: { event: message },
+			one: { event: message, filter: { thread: ["1"] } },
+			joined: { event: joined },
+		});
+		const single = await start("t2", { mine: { event: message } });
+		const trace = { traceparent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01" };
+		const events: EmitEventArgs[] = [
+			{ eventKey: "chat.message", payload: { thread: "1", text: "é" }, traceContext: trace },
+			{ eventKey: "chat.message", payload: { thread: "2", text: "b", more: [null, { a: null }] } },
+			{ eventKey: "chat.joined", payload: { thread: "1", by: { name: null } }, traceContext: null },
+		];
+		const ids: string[] = [];
+		for (const event of events) ids.push(await db.client.emitEvent(event));
+
+		const { listens, unlistened } = await dispatch(ids);
+		expect(listens).toHaveLength(5);
+		for (const delivery of listens)
+			expect(Object.keys(delivery).sort()).toEqual([
+				"event_id",
+				"execution_id",
+				"listens",
+				"queue",
+			]);
+		await builder.buildDeliverListens(listens, unlistened);
+
+		const signal = (execution_id: string, event: number, names: string[]) => ({
+			execution_id,
+			id: ids[event],
+			name: events[event]?.eventKey,
+			payload: events[event]?.payload,
+			trace_context: events[event]?.traceContext || null,
+			listens: names,
+		});
+		const signals = await db.sql`
+			select execution_id, id, name, payload, trace_context, listens
+			from pgconductor._private_execution_signals where name <> 'command'
+		`;
+		expect(signals).toHaveLength(5);
+		expect([...signals]).toEqual(
+			expect.arrayContaining([
+				signal(both, 0, ["all", "one"]),
+				signal(both, 1, ["all"]),
+				signal(both, 2, ["joined"]),
+				signal(single, 0, ["mine"]),
+				signal(single, 1, ["mine"]),
+			]),
+		);
 	});
 
 	test("a retried dispatch does not send an event delivered to a listener to unlistened triggers", async () => {
