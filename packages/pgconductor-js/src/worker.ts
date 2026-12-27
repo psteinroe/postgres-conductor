@@ -40,9 +40,9 @@ import { parseSchema } from "./lib/validate-schema.js";
  */
 export type WorkerConfig = {
 	concurrency: number;
-	/** Results settled per statement while claims find a backlog; defaults to `concurrency`, at least 10 */
+	/** Results settled per statement while claims find a backlog; defaults to `fetchBatchSize`'s default, at least 10 */
 	flushBatchSize: number;
-	/** Executions claimed per statement; defaults to `concurrency` */
+	/** Executions claimed per statement; defaults to `concurrency`, times the batch size (up to 1000) when every task is batched */
 	fetchBatchSize: number;
 	pollIntervalMs: number;
 	/** Poll interval of a worker that has been idle for 30s; defaults to `pollIntervalMs`, and is at least that */
@@ -51,9 +51,9 @@ export type WorkerConfig = {
 };
 
 /**
- * The default configuration for the Worker. `fetchBatchSize` defaults to the worker's
- * `concurrency` and `flushBatchSize` to `concurrency`, at least 10, so one statement claims or
- * settles what its slots run. `idlePollIntervalMs` defaults to `pollIntervalMs`.
+ * The default configuration for the Worker. `fetchBatchSize` and `flushBatchSize` default to what
+ * the worker's slots run (`defaultStatementSize()`), so one statement claims or settles it.
+ * `idlePollIntervalMs` defaults to `pollIntervalMs`.
  */
 export const DEFAULT_WORKER_CONFIG: Omit<
 	WorkerConfig,
@@ -70,6 +70,19 @@ const FINAL_FLUSH_TIMEOUT_MS = 10_000;
 // How long a worker finds and hears of no work before it polls every idlePollIntervalMs. Shorter, and
 // work that alternates between two processes would wait for the long interval at every hop.
 const IDLE_AFTER_MS = 30_000;
+
+// Bounds the default size of a statement: more saves few round trips and holds more in memory
+const MAX_DEFAULT_STATEMENT_SIZE = 1000;
+
+// program_limit_exceeded: the claimed payloads and signals do not fit in one jsonb value (256 MB)
+const PROGRAM_LIMIT_EXCEEDED = "54000";
+
+// A slot runs one execution, or a batch when every task is batched. The smallest batch counts, so a
+// slot never claims many batches of one task because another task has larger ones.
+function defaultStatementSize(concurrency: number, tasks: readonly AnyTask[]): number {
+	const perSlot = tasks.length > 0 ? Math.min(...tasks.map((task) => task.batch?.size || 1)) : 1;
+	return Math.max(concurrency, Math.min(concurrency * perSlot, MAX_DEFAULT_STATEMENT_SIZE));
+}
 
 function taskEventFor(execution: Execution): { name: string; payload?: unknown; id?: string } {
 	if (execution.cron_expression) {
@@ -200,8 +213,9 @@ export class Worker<
 		this.pollIntervalMs = fullConfig.pollIntervalMs;
 		this.idlePollIntervalMs = Math.max(config.idlePollIntervalMs || 0, this.pollIntervalMs);
 		this.flushIntervalMs = fullConfig.flushIntervalMs;
-		this.fetchBatchSize = config.fetchBatchSize || fullConfig.concurrency;
-		this.flushBatchSize = config.flushBatchSize || Math.max(fullConfig.concurrency, 10);
+		const statementSize = defaultStatementSize(fullConfig.concurrency, tasks);
+		this.fetchBatchSize = config.fetchBatchSize || statementSize;
+		this.flushBatchSize = config.flushBatchSize || Math.max(statementSize, 10);
 		this.clock = new Clock({
 			sampleDatabaseTime: (signal) => this.db.getDatabaseTime({ signal }),
 			logger: this.logger,
@@ -489,9 +503,12 @@ export class Worker<
 			return { executions, wakeAt: due_in_ms === undefined ? null : Date.now() + due_in_ms };
 		};
 
+		// Lowered while claims are too large for Postgres to return
+		let claimLimit = Number.POSITIVE_INFINITY;
 		// A drain stops claiming once a claim finds nothing, but keeps polling running executions
 		let intake = true;
 		while (!this.signal.aborted) {
+			let requested = 0;
 			try {
 				if (!intake) {
 					await claim(0, []);
@@ -521,12 +538,14 @@ export class Worker<
 					.map(({ name }) => name);
 
 				const settlementsBefore = this.settlements;
-				const requested = Math.min(this.fetchBatchSize, freeSlots * executionsPerSlot);
+				requested = Math.min(this.fetchBatchSize, freeSlots * executionsPerSlot, claimLimit);
 				const { executions, wakeAt } = await claim(
 					requested,
 					taskKeys,
 					mayWaitLong() ? this.idlePollIntervalMs : undefined,
 				);
+				// Grows back slowly, so few claims fail while the payloads stay large
+				if (requested === claimLimit) claimLimit += Math.ceil(claimLimit / 8);
 				this.eagerFlush = executions.length < requested;
 				if (this.eagerFlush) this.flushNow();
 
@@ -568,8 +587,17 @@ export class Worker<
 					await queue.push(exec); // waits if full
 					if (this.signal.aborted) break;
 				}
-			} catch {
+			} catch (err) {
 				quietSince = Date.now();
+				// The claim rolled back, so a smaller one can follow at once. One execution cannot be
+				// split and waits like after any error.
+				if (requested > 1 && (err as { code?: string }).code === PROGRAM_LIMIT_EXCEEDED) {
+					claimLimit = Math.floor(requested / 2);
+					this.logger.warn(
+						`Claiming ${requested} executions of queue ${this.queueName} exceeds a Postgres limit, claiming ${claimLimit}`,
+					);
+					continue;
+				}
 				await waitFor(2000, { signal: this.signal });
 			}
 		}

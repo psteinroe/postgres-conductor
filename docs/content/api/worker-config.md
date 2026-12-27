@@ -119,7 +119,7 @@ The longest a finished execution's result waits before it is written (default 20
 
 ### flushBatchSize
 
-Results written per statement while polls find a backlog (default: `concurrency`, at least 10):
+Results written per statement while polls find a backlog (default: like `fetchBatchSize`, at least 10):
 
 ```typescript
 {
@@ -129,13 +129,15 @@ Results written per statement while polls find a backlog (default: `concurrency`
 
 ### fetchBatchSize
 
-Maximum executions fetched per poll (default: `concurrency`). A worker never claims more executions than its free slots can run (a slot runs one execution, or one batch of a batched task), so the rest stays available to other workers. A poll takes a whole batch per free slot only when every task of the queue is batched; a queue that also has other tasks claims one execution per free slot, and its batches fill over several polls:
+Maximum executions fetched per poll. The default is `concurrency`, or, when every task of the worker is [batched](../task-execution/batching.md), `concurrency` times the smallest `batch.size`, up to 1000. A worker never claims more executions than its free slots can run (a slot runs one execution, or one batch of a batched task), so the rest stays available to other workers. A poll takes a whole batch per free slot only when every task of the queue is batched; a queue that also has other tasks claims one execution per free slot, and its batches fill over several polls:
 
 ```typescript
 {
   fetchBatchSize: 10  // Fetch up to 10 tasks
 }
 ```
+
+Postgres cannot return more than 256 MB of payloads and signals from one poll. When a poll exceeds that, the worker logs a warning and fetches fewer executions, then slowly more again.
 
 **Considerations:**
 
