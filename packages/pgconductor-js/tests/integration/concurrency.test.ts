@@ -474,4 +474,100 @@ describe("Task-Level Concurrency", () => {
 		expect(await completed()).toBe(1);
 		expect(claims.mock.calls.length).toBe(1);
 	}, 30000);
+
+	test.each<{ name: string; end: (ctx: { sleep: () => Promise<void> }) => Promise<void> }>([
+		{ name: "fails and will be retried", end: () => Promise.reject(new Error("boom")) },
+		{ name: "suspends", end: (ctx) => ctx.sleep() },
+	])(
+		"the next execution starts when the running one $name",
+		async ({ end }) => {
+			const db = await pool.child();
+			databases.push(db);
+			const conductor = Conductor.create({
+				sql: db.sql,
+				tasks: TaskSchemas.fromSchema([defineTask({ name: "limited-task" })]),
+				context: {},
+			});
+			await conductor.ensureInstalled();
+			const started = new Set<string>();
+			const task = conductor.createTask(
+				{ name: "limited-task", concurrency: 1 },
+				{ invocable: true },
+				async (_event, ctx) => {
+					started.add(ctx.executionId);
+					await end({ sleep: () => ctx.sleep("pause", "1h") });
+				},
+			);
+			const orchestrator = Orchestrator.create({
+				conductor,
+				tasks: [task],
+				defaultWorker: { pollIntervalMs: 60_000, concurrency: 10 },
+			});
+			await conductor.invoke(
+				{ name: "limited-task" },
+				Array.from({ length: 4 }, () => ({ payload: {} })),
+			);
+			await orchestrator.start();
+			try {
+				await waitForCondition(() => started.size === 4);
+			} finally {
+				await orchestrator.stop();
+			}
+		},
+		30000,
+	);
+
+	test("the next execution starts after a settlement that had to be repeated one by one", async () => {
+		let started = 0;
+		const { conductor, orchestrator, settlements, completed } = await setupSlowPoll(
+			{ limited: 1 },
+			async () => {
+				started++;
+			},
+		);
+		await conductor.invoke({ name: "limited-task" }, [{ payload: {} }, { payload: {} }]);
+		settlements.mockRejectedValueOnce(new Error("rejected batch"));
+		await orchestrator.start();
+		try {
+			await waitForCondition(async () => (await completed()) === 2);
+			expect(started).toBe(2);
+		} finally {
+			await orchestrator.stop();
+		}
+	}, 30000);
+
+	test("batches of a limited task follow each other", async () => {
+		const db = await pool.child();
+		databases.push(db);
+		const conductor = Conductor.create({
+			sql: db.sql,
+			tasks: TaskSchemas.fromSchema([defineTask({ name: "batched" })]),
+			context: {},
+		});
+		await conductor.ensureInstalled();
+		const sizes: number[] = [];
+		const task = conductor.createTask(
+			{ name: "batched", concurrency: 3, batch: { size: 3, timeoutMs: 50 } },
+			{ invocable: true },
+			async (events) => {
+				sizes.push(events.length);
+			},
+		);
+		const orchestrator = Orchestrator.create({
+			conductor,
+			tasks: [task],
+			defaultWorker: { pollIntervalMs: 60_000, concurrency: 4, fetchBatchSize: 12 },
+		});
+		await conductor.invoke(
+			{ name: "batched" },
+			Array.from({ length: 9 }, () => ({ payload: {} })),
+		);
+		await orchestrator.start();
+		try {
+			await waitForCondition(() => sizes.reduce((sum, size) => sum + size, 0) === 9);
+			expect(Math.max(...sizes)).toBeLessThanOrEqual(3);
+		} finally {
+			await orchestrator.stop();
+		}
+	}, 30000);
 });

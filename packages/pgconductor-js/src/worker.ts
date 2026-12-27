@@ -15,6 +15,7 @@ import { Deferred } from "./lib/deferred.js";
 import { BatchingAsyncQueue } from "./lib/batching-async-queue.js";
 import { MAX_SLOT_RETRIES, nextCronOccurrence } from "./lib/cron.js";
 import { Clock } from "./lib/clock.js";
+import { LimitWakes } from "./lib/limit-wakes.js";
 import { WindowChecker } from "./lib/window-checker.js";
 import {
 	TaskContext,
@@ -157,17 +158,13 @@ export class Worker<
 		string,
 		{ controller: TypedAbortController<TaskAbortReasons>; claimToken: string; inbox?: SignalInbox }
 	>();
-	// Claim token, and the concurrency limits it counts against (slotsOf), of each execution claimed
-	// and not yet settled, including results buffered for flush
-	private readonly held = new Map<string, { claimToken: string; slots: string[] }>();
+	// Claim token of each execution claimed and not yet settled, including results buffered for flush
+	private readonly held = new Map<string, string>();
 	// Counts the settlements of held executions, and wakes a drain waiting for one
 	private settlements = 0;
 	private settlementWaiter: Deferred<void> | null = null;
-	// Limits claimed against since they last ended a poll wait. The next settlement of an execution
-	// that counts against one ends it again; later ones do not, as the claim after it found no backlog
-	private readonly wakingSlots = new Set<string>();
-	// Aborts when a settlement ends the poll wait; replaced before every claim
-	private slotFreed = new AbortController();
+	// Set while a worker that has a task with a concurrency limit runs, except for a drain
+	private limitWakes: LimitWakes | null = null;
 	// Flushes buffered results at once; set while the pipeline runs
 	private flushNow: () => void = noop;
 	// Set while the last claim came back short: no backlog, so results settle as they arrive
@@ -491,22 +488,13 @@ export class Worker<
 			if (executions.length > 0) quietSince = Date.now();
 			for (const id of cancelled) this._running.get(id)?.controller.abort({ reason: "cancelled" });
 			for (const stored of signals) this._running.get(stored.execution_id)?.inbox?.push(stored);
-			for (const exec of executions) {
-				const slots = this.slotsOf(exec);
-				this.held.set(exec.id, { claimToken: exec.claim_token, slots });
-				for (const slot of slots) this.wakingSlots.add(slot);
-			}
+			for (const exec of executions) this.held.set(exec.id, exec.claim_token);
 			return { executions, wakeAt: due_in_ms === undefined ? null : Date.now() + due_in_ms };
 		};
 
-		const waitForSlot = (ms: number) =>
-			waitFor(ms, { signal: AbortSignal.any([this.signal, this.slotFreed.signal]) });
-		// Whether this worker alone holds as many executions as the task may run
-		const isFull = (taskKey: string) => {
-			const limit = this.tasks.get(taskKey)?.concurrency;
-			if (!limit) return false;
-			return [...this.held.values()].filter(({ slots }) => slots.includes(taskKey)).length >= limit;
-		};
+		// A drain waits for any settlement anyway
+		const limits = runOnce ? null : LimitWakes.create(allTasks, this.pollIntervalMs);
+		this.limitWakes = limits;
 
 		// A drain stops claiming once a claim finds nothing, but keeps polling running executions
 		let intake = true;
@@ -539,18 +527,19 @@ export class Worker<
 					.filter(({ window }) => !window || window.isWithinWindow(now))
 					.map(({ name }) => name);
 
-				this.slotFreed = new AbortController();
-				// With every task full (the daily maintenance task aside), a claim finds nothing before a
-				// settlement, so results settle at once and the claim waits for one
-				const untilPoll = lastPollAt + this.pollIntervalMs - Date.now();
-				const others = taskKeys.filter((key) => key !== MAINTENANCE_TASK_NAME);
-				if (untilPoll > 0 && others.length > 0 && others.every(isFull)) {
-					this.eagerFlush = true;
-					this.flushNow();
-					await waitForSlot(untilPoll);
-					continue;
+				// With every task full (the daily maintenance task aside), a claim before the next poll
+				// finds nothing until a result settles
+				if (limits?.allFull(taskKeys.filter((key) => key !== MAINTENANCE_TASK_NAME))) {
+					const untilPoll = lastPollAt + this.pollIntervalMs - Date.now();
+					if (untilPoll > 0) {
+						this.eagerFlush = true;
+						this.flushNow();
+						await limits.wait(untilPoll, this.signal);
+						continue;
+					}
 				}
 
+				limits?.claiming();
 				const settlementsBefore = this.settlements;
 				const requested = Math.min(this.fetchBatchSize, freeSlots * executionsPerSlot);
 				const { executions, wakeAt } = await claim(
@@ -558,6 +547,7 @@ export class Worker<
 					taskKeys,
 					mayWaitLong() ? this.idlePollIntervalMs : undefined,
 				);
+				limits?.claimed(executions);
 				this.eagerFlush = executions.length < requested;
 				if (this.eagerFlush) this.flushNow();
 
@@ -578,7 +568,8 @@ export class Worker<
 						intake = false;
 						continue;
 					}
-					await waitForSlot(this.pollIntervalMs);
+					if (limits) await limits.wait(this.pollIntervalMs, this.signal);
+					else await waitFor(this.pollIntervalMs, { signal: this.signal });
 					// Asked again, since a nudge may have come during the claim or the wait
 					if (wakeAt && mayWaitLong()) {
 						const openings = windows.flatMap(({ window }) =>
@@ -1322,24 +1313,12 @@ export class Worker<
 		}
 	}
 
-	// The concurrency limits an execution counts against: its task's, and its group's in the task
-	private slotsOf({ task_key, group }: Execution): string[] {
-		const task = this.tasks.get(task_key);
-		const slots: string[] = [];
-		if (task?.concurrency) slots.push(task_key);
-		if (task?.groupConcurrency && group) slots.push(JSON.stringify([task_key, group]));
-		return slots;
-	}
-
 	// A newer claim of the same execution stays held
 	private release(executionId: string, claimToken: string): void {
-		const held = this.held.get(executionId);
-		if (held?.claimToken !== claimToken) return;
+		if (this.held.get(executionId) !== claimToken) return;
 		this.held.delete(executionId);
-		for (const slot of held.slots) {
-			if (this.wakingSlots.delete(slot)) this.slotFreed.abort();
-		}
 		this.settlements++;
+		this.limitWakes?.settled(executionId);
 		this.settlementWaiter?.resolve();
 		this.settlementWaiter = null;
 	}

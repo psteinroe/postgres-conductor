@@ -371,7 +371,7 @@ describe("Group concurrency", () => {
 		}
 	}, 30000);
 
-	test("a settlement starts the next execution of its group after another group settled", async () => {
+	test("a settlement starts the next execution of its group while another group runs", async () => {
 		const db = await pool.child();
 		databases.push(db);
 		const definition = defineTask({ name: "grouped", payload: z.object({ id: z.string() }) });
@@ -407,8 +407,6 @@ describe("Group concurrency", () => {
 		await orchestrator.start();
 		try {
 			await waitForCondition(() => started.length === 2 && claims.mock.calls.length === 2);
-			blockers.get("b1")?.resolve();
-			await waitForCondition(() => claims.mock.calls.length === 3);
 			expect(started).not.toContain("a2");
 			blockers.get("a1")?.resolve();
 			await waitForCondition(() => started.includes("a2"));

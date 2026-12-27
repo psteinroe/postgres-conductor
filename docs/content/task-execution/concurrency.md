@@ -29,7 +29,7 @@ Postgres Conductor evaluates active executions when claiming work. Task and grou
 
 This happens entirely in Postgres - no external coordination needed.
 
-A worker that finishes an execution of a limited task looks for the next one right away. A slot freed by another process is found with the next poll, within about one `pollIntervalMs`.
+While executions wait for a limit, a worker that finishes one starts the next right away. A slot freed by another process is found with the next poll, within about one `pollIntervalMs`.
 
 ## Concurrency vs Worker Concurrency
 
