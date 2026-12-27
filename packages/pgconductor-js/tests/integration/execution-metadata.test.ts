@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
@@ -491,5 +491,87 @@ describe("execution metadata (Postgres integration)", () => {
 		expect(rows[0]).toMatchObject({ task_key: "bystander", completed: true });
 		expect(rows[1]?.task_key).toBe("parent");
 		expect(rows[1]?.last_error).toContain("Execution metadata must not exceed 8192 bytes");
+	});
+
+	test("oversized context overrides throw and write nothing, with a size check only where needed", async () => {
+		const db = await child();
+		const conductor = Conductor.create({
+			sql: db.sql,
+			tasks: TaskSchemas.fromSchema([
+				defineTask({ name: "sender" }),
+				defineTask({ name: "session" }),
+			]),
+			events: [defineEvent({ name: "ping", payload: z.object({}) })],
+			context: {},
+		});
+		await conductor.ensureInstalled();
+		const checkMetadata = vi.spyOn(conductor.db, "checkMetadata");
+		const oversized = { blob: "x".repeat(8192) };
+		const seen: Record<string, unknown> = {};
+		const count = async () =>
+			(
+				await db.sql`
+					select
+						(select count(*)::int from pgconductor._private_executions) as executions,
+						(select count(*)::int from pgconductor._private_execution_signals) as signals,
+						(select count(*)::int from pgconductor._private_steps) as steps
+				`
+			)[0];
+
+		const sender = conductor.createTask(
+			{ name: "sender", maxAttempts: 1 },
+			{ invocable: true },
+			async (_e, ctx) => {
+				const start = (step: string, key: string, metadata: Record<string, string>) =>
+					ctx.signalWithStart(step, {
+						task: "session",
+						key,
+						signal: { name: "more", id: step },
+						metadata,
+					});
+				const errorOf = (call: Promise<unknown>) =>
+					call.then(
+						() => "no error",
+						(err: Error) => err.message,
+					);
+
+				seen.first = await start("first", "a", { blob: "x" });
+				seen.before = await count();
+				seen.errors = [
+					await errorOf(ctx.emit("ping", {}, { metadata: oversized })),
+					await errorOf(start("new", "b", oversized)),
+					await errorOf(start("existing", "a", oversized)),
+				];
+				seen.stored = await start("first", "a", oversized).catch((err: Error) => err.message);
+				seen.checks = checkMetadata.mock.calls.length;
+				// Their SQL has no size check before it writes, so they keep the separate one
+				seen.checkedErrors = [
+					await errorOf(ctx.invoke("invoke", { name: "session" }, {}, { metadata: oversized })),
+					await errorOf(
+						ctx.schedule(
+							{ name: "session" },
+							"nightly",
+							{ cron: "0 0 * * *", metadata: oversized },
+							{},
+						),
+					),
+				];
+				seen.after = await count();
+			},
+		);
+		await conductor.invoke({ name: "sender" }, {});
+		await Orchestrator.create({ conductor, tasks: [sender] }).drain();
+
+		const tooLarge = expect.stringContaining("Execution metadata must not exceed 8192 bytes");
+		expect(seen).toEqual({
+			first: { id: expect.any(String), started: true },
+			before: { executions: expect.any(Number), signals: 1, steps: 1 },
+			errors: [tooLarge, tooLarge, tooLarge],
+			stored: seen.first,
+			checks: 0,
+			checkedErrors: [tooLarge, tooLarge],
+			after: seen.before,
+		});
+		expect(checkMetadata).toHaveBeenCalledTimes(2);
 	});
 });
