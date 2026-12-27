@@ -75,6 +75,9 @@ jobs:
     steps:
       - name: Checkout PR branch
         uses: actions/checkout@v4
+        with:
+          # the merge commit and its parents
+          fetch-depth: 2
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
@@ -88,8 +91,16 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # A PR checks the models it changes against its base, the merge's first parent (see
+      # formal-drift), and every model when verify.sh cannot tell or a file they share changed.
+      # Every other event, the release gate included, checks every model
       - name: Model check
-        run: bash ./formal/verify.sh
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && git rev-parse --quiet --verify 'HEAD^2' >/dev/null; then
+            bash ./formal/verify.sh --changed 'HEAD^1'
+          else
+            bash ./formal/verify.sh
+          fi
 
   formal-drift:
     name: Formal Model Drift

@@ -51,7 +51,7 @@ reset-git:
 
 
 
-# Model-check the TLA+ models in formal/ (pass a model directory to check one)
+# Model-check the TLA+ models in formal/ (pass a model directory to check one, --changed for those changed since main)
 verify *models:
     bash ./formal/verify.sh {{models}}
 

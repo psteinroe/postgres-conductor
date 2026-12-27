@@ -7,7 +7,18 @@ TLA+ models of the concurrency promises of Postgres Conductor, checked with
 ```sh
 just verify            # every model
 just verify signals    # one model
+just verify --changed  # the models changed since origin/main (or the base given after it)
 ```
+
+Checks run at the same time, `VERIFY_JOBS` of them (default: one per core), and those with
+`-workers auto` share the cores. On a busy machine, lower it: `VERIFY_JOBS=2 just verify signals`.
+
+A pull request's CI job (`Formal Models`) checks only the models whose directory the PR changes
+against its base. It checks every model when the PR changes a file they share (`verify.sh`,
+`drift.mjs`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`, the package's `package.json`, the workflow) or
+when the diff cannot be read. A release and a run by hand always check every model. So a model
+directory must stay self-contained: no `EXTENDS` or `INSTANCE` of a module in another directory, and
+no trace or configuration outside its own.
 
 A model checks every order of the steps in a small model of the design, at small bounds. It checks
 the design, not the code: a pass says the model keeps its promise at those bounds.
