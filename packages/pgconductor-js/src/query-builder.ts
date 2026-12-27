@@ -891,6 +891,11 @@ export class QueryBuilder {
 		// An update or delete that joins a CTE carries a copy of the CTE's whole row for its recheck, and
 		// building it reads every TOASTed column (payload, metadata, last error). Writes therefore join
 		// a subquery of the columns they use; "offset 0" keeps the planner from flattening it.
+		// Results are looked up by id. A plain locked_by comparison lets the planner read the locked_by
+		// index instead: every row the orchestrator holds in the queue, and every entry of rows it
+		// settled that vacuum could not remove yet, once per write. "is true" keeps the comparison
+		// (null never matches) out of reach of that index, and of the task_key index below.
+		const owned = this.sql`(e.locked_by = ${orchestratorId}::uuid) is true`;
 		const ctes: PendingQuery<any>[] = [];
 		ctes.push(this.sql`now_ts as (select pgconductor._private_current_time() as ts)`);
 		ctes.push(this.sql`result_data as (
@@ -917,35 +922,43 @@ export class QueryBuilder {
 				)
 			)
 			from result_data r
-			join pgconductor._private_executions e
-				on e.id = r.execution_id
-				and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
-				and e.claim_token = r.claim_token
-			where (e.parent_execution_id is not null and e.subscription_id is null)
-				or e.on_settled is not null
-				or jsonb_array_length(e.result_waiters) > 0
+			cross join lateral (
+				select e.id from pgconductor._private_executions e
+				where e.id = r.execution_id
+					and e.queue = ${queue}
+					and ${owned}
+					and e.claim_token = r.claim_token
+					and (
+						(e.parent_execution_id is not null and e.subscription_id is null)
+						or e.on_settled is not null
+						or jsonb_array_length(e.result_waiters) > 0
+					)
+				offset 0
+			) e
 			having count(*) > 0
 		)`);
 		// Lock the claimed rows for the whole statement. This prevents recovery or a
-		// new claim from racing the side effects below.
+		// new claim from racing the side effects below. The lateral lookups here and above are one
+		// per result: as a join, a plan cached while the partition was small scans all of it later.
 		ctes.push(this.sql`valid_results as materialized (
-			select r.*,
-				e.cancelled as execution_cancelled, e.last_error as execution_last_error,
-				e.subscription_id, e.parent_execution_id, e.cancel_with_parent,
-				e.signal_count as execution_signal_count, e.result_waiters,
-				e."group" as execution_group, e.payload as execution_payload,
-				e.attempts as execution_attempts, e.trace_context as execution_trace_context,
-				e.metadata as execution_metadata, e.on_settled
+			select r.*, e.*
 			from result_data r
-			join pgconductor._private_executions e
-				on e.id = r.execution_id
-				and e.queue = ${queue}
-				and e.task_key = r.task_key
-				and e.locked_by = ${orchestratorId}::uuid
-				and e.claim_token = r.claim_token
+			cross join lateral (
+				select e.cancelled as execution_cancelled, e.last_error as execution_last_error,
+					e.subscription_id, e.parent_execution_id, e.cancel_with_parent,
+					e.signal_count as execution_signal_count, e.result_waiters,
+					e."group" as execution_group, e.payload as execution_payload,
+					e.attempts as execution_attempts, e.trace_context as execution_trace_context,
+					e.metadata as execution_metadata, e.on_settled
+				from pgconductor._private_executions e
+				where e.id = r.execution_id
+					and e.queue = ${queue}
+					and (e.task_key = r.task_key) is true
+					and ${owned}
+					and e.claim_token = r.claim_token
+				for update
+			) e
 			where (select count(*) from notifying) >= 0
-			for update of e
 		)`);
 		ctes.push(this.sql`task_configs as materialized (
 			-- one row per task key of the results; maintenance settles executions of tasks with no row
@@ -971,12 +984,10 @@ export class QueryBuilder {
 		// execution that ended itself (ctx.complete(), a final result).
 		ctes.push(this.sql`signal_requeued as materialized (
 			select c.execution_id
-			from (
-				select * from completed_candidates
-				union all
-				select * from idle_candidates
-			) c
-			where c.execution_signal_count > 0
+			from valid_results c
+			where c.status in ('completed', 'idle')
+				and not c.execution_cancelled
+				and c.execution_signal_count > 0
 				and c.final is not true
 				and (
 					c.execution_signal_count > coalesce((
@@ -1007,7 +1018,7 @@ export class QueryBuilder {
 				locked_by = null, locked_at = null
 			from now_ts nt, signal_requeued q
 			where e.id = q.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 			returning e.id
 		)`);
 		// An idle actor sleeps until its alarm or its next delayed signal, and a signal wakes it
@@ -1026,15 +1037,18 @@ export class QueryBuilder {
 				locked_by = null, locked_at = null
 			from now_ts nt, (select execution_id, reschedule_in_ms from idle_candidates offset 0) r
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and not exists (
 					select 1 from signal_requeued q where q.execution_id = r.execution_id
 				)
 			returning e.id
 		)`);
+		// "status in (...) or execution_cancelled", written so that the planner expects few rows: it
+		// expects half of them for a boolean, and then prefers scanning a small partition to its key
 		ctes.push(this.sql`failed_results as (
 			select * from valid_results
-			where status in ('failed', 'permanently_failed') or execution_cancelled
+			where case when execution_cancelled then 'failed' else status end
+				in ('failed', 'permanently_failed')
 		)`);
 		ctes.push(this.sql`released_results as (
 			select * from valid_results where status = 'released' and not execution_cancelled
@@ -1063,16 +1077,20 @@ export class QueryBuilder {
 			set failed_at = nt.ts, completed_at = null,
 				last_error = 'Parent timed out before child completed',
 				locked_by = null, locked_at = null
-			from now_ts nt, orphan_ids o
-			where e.id = o.id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+			from now_ts nt,
+				(
+					select execution_id from completed_results
+					where execution_id in (select o.id from orphan_ids o) offset 0
+				) r
+			where e.id = r.execution_id and e.queue = ${queue}
+				and ${owned}
 			returning e.id
 		)`);
 		ctes.push(this.sql`deleted_completed as (
 			delete from pgconductor._private_executions e
 			using (select execution_id, task_key from completed_results offset 0) r, task_configs tc
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and tc.key = r.task_key and tc.remove_on_complete_days = 0
 				and not exists (select 1 from orphaned_children oc where oc.id = e.id)
 			returning e.id
@@ -1084,7 +1102,7 @@ export class QueryBuilder {
 				(select execution_id, task_key, result from completed_results offset 0) r,
 				task_configs tc
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and tc.key = r.task_key
 				and (tc.remove_on_complete_days is null or tc.remove_on_complete_days != 0)
 				and not exists (select 1 from orphaned_children oc where oc.id = e.id)
@@ -1159,7 +1177,7 @@ export class QueryBuilder {
 			delete from pgconductor._private_executions e
 			using (select execution_id, should_remove from permanently_failed_children offset 0) p
 			where e.id = p.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and p.should_remove is true
 			returning e.id
 		)`);
@@ -1258,7 +1276,7 @@ export class QueryBuilder {
 				) r,
 				task_configs tc
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and tc.key = r.task_key
 				and r.status <> 'permanently_failed'
 				and not r.execution_cancelled
@@ -1281,7 +1299,7 @@ export class QueryBuilder {
 				locked_by = null, locked_at = null
 			from now_ts nt, (select execution_id, reschedule_in_ms from released_results offset 0) r
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 			returning e.id
 		)`);
 
@@ -1301,7 +1319,7 @@ export class QueryBuilder {
 			join (select execution_id, step_key, timeout_ms from invoke_child_data offset 0) r
 				on r.execution_id = ic.parent_execution_id
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 			returning e.id
 		)`);
 
