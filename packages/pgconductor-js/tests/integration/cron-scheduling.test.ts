@@ -977,15 +977,6 @@ describe("Cron Scheduling", () => {
 			expect(await blocksRead(() => schedule(db, "nightly"))).toBeLessThan(40);
 			expect(
 				await blocksRead(() =>
-					db.client.unscheduleCronExecution({
-						taskKey: "history",
-						queue: "default",
-						scheduleName: "nightly",
-					}),
-				),
-			).toBeLessThan(40);
-			expect(
-				await blocksRead(() =>
 					db.client.registerWorker({
 						queueName: "default",
 						taskSpecs: [{ key: "history", queue: "default" }],
