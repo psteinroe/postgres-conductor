@@ -223,11 +223,18 @@ async function startWithFakeTimers(orch: Orchestrator): Promise<void> {
 }
 
 // Small steps keep the fake time a query takes close to the real time
-async function advance(db: TestDatabase, ms: number, until = () => false): Promise<void> {
-	for (let elapsed = 0; elapsed < ms && !until(); elapsed += 100) {
+async function advance(db: TestDatabase, ms: number): Promise<void> {
+	for (let elapsed = 0; elapsed < ms; elapsed += 100) {
 		vi.advanceTimersByTime(100);
 		await db.sql`select 1`;
 	}
+}
+
+// Advances until the condition holds, for at most 10 real seconds. A bound in fake time would pass
+// in a few real milliseconds, before the orchestrator's round trips on its own connection finish
+async function advanceUntil(db: TestDatabase, condition: () => boolean): Promise<void> {
+	const deadline = performance.now() + 10_000;
+	while (!condition() && performance.now() < deadline) await advance(db, 100);
 }
 
 async function claimAsCrashedOrchestrator(db: TestDatabase, taskKey: string): Promise<string> {
@@ -288,9 +295,8 @@ test("a starting orchestrator waits the stale age before recovering others", asy
 	`;
 	expect(crashed).toBeDefined();
 
-	// the first heartbeat after the stale age recovers it, and the next poll claims it. On a slow
-	// machine a heartbeat cycle can count as slow and start the stale age again, so allow for more
-	await advance(db, 120_000, () => runs > 0);
+	// the first heartbeat after the stale age recovers it, and the next poll claims it
+	await advanceUntil(db, () => runs > 0);
 	expect(runs).toBe(1);
 
 	await orch.stop();
@@ -327,7 +333,7 @@ test("a live orchestrator recovers a crashed one once it is stale", async () => 
 	// the next heartbeat recovers it, and the next poll claims it. A heartbeat that took longer than
 	// an interval of fake time (a slow CI database) restarts the outage guard, so allow one stale age
 	// more; the bound itself is tested by "a starting orchestrator waits the stale age"
-	await advance(db, 40_000, () => runs > 0);
+	await advanceUntil(db, () => runs > 0);
 	expect(runs).toBe(1);
 
 	await orch.stop();
@@ -374,7 +380,7 @@ test("the heartbeat interval and the stale age are options", async () => {
 	const crashedId = await claimAsCrashedOrchestrator(db, "orphaned-task");
 	await missHeartbeats(db, crashedId, 9);
 	// with the defaults this takes over 30 seconds
-	await advance(db, 15_000, () => runs > 0);
+	await advanceUntil(db, () => runs > 0);
 	expect(runs).toBe(1);
 
 	await orch.stop();
@@ -422,7 +428,7 @@ test("after missing heartbeats an orchestrator waits the stale age before recove
 	await advance(db, 25_000);
 	expect(runs).toBe(0);
 
-	await advance(db, 20_000, () => runs > 0);
+	await advanceUntil(db, () => runs > 0);
 	expect(runs).toBe(1);
 
 	await orch.stop();
@@ -466,7 +472,7 @@ test("a heartbeat cycle longer than a third of the stale age makes an orchestrat
 	// Each round trip is shorter than the interval, but the cycle from sending the first to the reply
 	// of the second takes 3s + 5s + 3s, more than a third of the stale age (10s)
 	slowHeartbeats = 2;
-	await advance(db, 20_000, () => slowHeartbeats === 0);
+	await advanceUntil(db, () => slowHeartbeats === 0);
 	await advance(db, 4000);
 
 	await conductor.invoke(taskDefinition, {});
@@ -475,7 +481,7 @@ test("a heartbeat cycle longer than a third of the stale age makes an orchestrat
 	await advance(db, 20_000);
 	expect(runs).toBe(0);
 
-	await advance(db, 20_000, () => runs > 0);
+	await advanceUntil(db, () => runs > 0);
 	expect(runs).toBe(1);
 
 	await orch.stop();
@@ -556,10 +562,7 @@ test("an orchestrator recovered as stale aborts its running handlers and stops",
 	await missHeartbeats(db, orch.info.id, 3600);
 	await db.client.recoverStaleOrchestrators({ maxAge: "30 seconds" });
 
-	for (let seconds = 0; !orch.isStopped && seconds < 60; seconds++) {
-		vi.advanceTimersByTime(1000);
-		await db.sql`select 1`;
-	}
+	await advanceUntil(db, () => orch.isStopped);
 	expect(handlerAborted.isSettled).toBe(true);
 	expect(orch.isStopped).toBe(true);
 	expect(orch.info.stopReason).toBe("recovered_as_stale");
@@ -638,8 +641,7 @@ test.each(["stop()", "a shutdown signal"])(
 		finishHandler.resolve();
 		// Stopping cancels a heartbeat in flight, and that cancel can land on the shutdown statement
 		// instead, which is retried after a backoff on the faked timers
-		const stopDeadline = performance.now() + 10_000;
-		while (!orch.isStopped && performance.now() < stopDeadline) await advance(db, 1000);
+		await advanceUntil(db, () => orch.isStopped);
 		await orch.stopped;
 		expect(orch.info.stopReason).toBe(
 			trigger === "stop()" ? "stop_requested" : "breaking_migration",

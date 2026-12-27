@@ -1,0 +1,90 @@
+name: TMP Flake Runs
+on:
+  push:
+    branches: [test/purge-slow-flaky-tests]
+    paths: [".github/workflows/tmp_flakes.yml"]
+jobs:
+  full-suite:
+    name: Full suite w${{ matrix.workers }} run ${{ matrix.run }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        workers: [4]
+        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Turn off Postgres durability
+        run: |
+          docker exec "${{ job.services.postgres.id }}" psql -U postgres -c "alter system set fsync = off" -c "alter system set full_page_writes = off" -c "alter system set synchronous_commit = off" -c "select pg_reload_conf()"
+      - name: Full suite
+        working-directory: packages/pgconductor-js
+        run: pnpm vitest run --maxWorkers=${{ matrix.workers }} --reporter=default --reporter=json --outputFile=/tmp/report.json
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-w${{ matrix.workers }}-${{ matrix.run }}
+          path: /tmp/report.json
+  stress:
+    name: Stress ${{ matrix.run }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        workers: [4]
+        run: [1, 2, 3]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Turn off Postgres durability
+        run: |
+          docker exec "${{ job.services.postgres.id }}" psql -U postgres -c "alter system set fsync = off" -c "alter system set full_page_writes = off" -c "alter system set synchronous_commit = off" -c "select pg_reload_conf()"
+      - name: Full suite
+        working-directory: packages/pgconductor-js
+        run: |
+          for _ in 1 2 3 4; do (while :; do :; done) & done
+          fail=0
+          for i in $(seq 1 10); do
+            pnpm vitest run --project integration tests/integration/orchestrator-cleanup.test.ts tests/integration/cron-scheduling.test.ts tests/integration/worker-lifecycle.test.ts tests/integration/shutdown-deadlines.test.ts > /tmp/o.log 2>&1 || { fail=1; grep -E "FAIL|Error:|❯ tests" /tmp/o.log | tail -12; }
+            grep -E "Tests  " /tmp/o.log
+          done
+          kill $(jobs -p); exit $fail
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
