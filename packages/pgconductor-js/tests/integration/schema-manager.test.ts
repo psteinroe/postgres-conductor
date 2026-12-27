@@ -193,6 +193,23 @@ describe("SchemaManager", () => {
 				select payload from pgconductor._private_executions where id = ${id}
 			`;
 			expect(kept?.payload).toEqual({ kept: true });
+
+			// its queues have the indexes a new queue gets
+			await db.sql`insert into pgconductor._private_queues (name) values ('created-after')`;
+			const indexes = await db.sql<{ queue: string; definitions: string[] }[]>`
+				select queue.name as queue,
+					array_agg(replace(pg_get_indexdef(i.indexrelid), c.relname, 'partition') order by
+						replace(pg_get_indexdef(i.indexrelid), c.relname, 'partition')) as definitions
+				from (values ('default'), ('created-after')) queue(name)
+				join pg_class c on c.relname like 'executions\\_%'
+					and pg_get_expr(c.relpartbound, c.oid) = format('FOR VALUES IN (%L)', queue.name)
+				join pg_index i on i.indrelid = c.oid
+				where pg_get_indexdef(i.indexrelid) like '%INDEX idx\\_%'
+				group by queue.name
+				order by queue.name
+			`;
+			expect(indexes.map(({ queue }) => queue)).toEqual(["created-after", "default"]);
+			expect(indexes[1]?.definitions).toEqual(indexes[0]?.definitions);
 		}
 	}, 60000);
 });

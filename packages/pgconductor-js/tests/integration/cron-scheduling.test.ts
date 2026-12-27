@@ -913,6 +913,127 @@ describe("Cron Scheduling", () => {
 		await db.destroy();
 	});
 
+	describe("a schedule with a long history", () => {
+		const slot = Date.parse("2030-01-01T00:00:00Z") / 1000;
+
+		async function ended(db: TestDatabase, dedupeKeys: string[], taskKey = "history") {
+			await db.sql`
+				insert into pgconductor._private_executions (
+					task_key, queue, dedupe_key, cron_expression, run_at, completed_at
+				)
+				select ${taskKey}, 'default', key, '* * * * *', now(), now()
+				from unnest(${dedupeKeys}::text[]) key
+			`;
+		}
+		const schedule = (db: TestDatabase, scheduleName: string, at = slot) =>
+			db.client.scheduleCronExecution({
+				spec: {
+					task_key: "history",
+					queue: "default",
+					run_at: new Date(at * 1000),
+					cron_expression: "* * * * *",
+				},
+				scheduleName,
+			});
+
+		// Table blocks are counted in the statement's transaction, so no other statement adds to them
+		test("scheduling and registration read none of the occurrences that ended", async () => {
+			const db = await pool.child();
+			await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+			const past = Array.from({ length: 10_000 }, (_, i) => slot - 60 * (i + 1));
+			await ended(
+				db,
+				past.map((at) => `dynamic::nightly::${at}`),
+			);
+			await ended(
+				db,
+				past.map((at) => `scheduled::tick::${at}`),
+			);
+			await db.sql`analyze pgconductor._private_executions`;
+
+			const blocksRead = async (run: () => Promise<unknown>) => {
+				const fetched = async () => {
+					const [row] = await db.sql<{ blocks: number; size: number }[]>`
+						select
+							pg_stat_get_xact_blocks_fetched(p.oid)::int as blocks,
+							(pg_relation_size(p.oid) / current_setting('block_size')::int)::int as size
+						from (
+							select tableoid as oid from pgconductor._private_executions
+							where queue = 'default' limit 1
+						) p
+					`;
+					if (!row) throw new Error("expected the partition of the default queue");
+					return row;
+				};
+				await db.sql`begin`;
+				const before = await fetched();
+				await run();
+				const after = await fetched();
+				await db.sql`rollback`;
+				expect(before.size).toBeGreaterThan(200);
+				return after.blocks - before.blocks;
+			};
+
+			expect(await blocksRead(() => schedule(db, "nightly"))).toBeLessThan(40);
+			expect(
+				await blocksRead(() =>
+					db.client.unscheduleCronExecution({
+						taskKey: "history",
+						queue: "default",
+						scheduleName: "nightly",
+					}),
+				),
+			).toBeLessThan(40);
+			expect(
+				await blocksRead(() =>
+					db.client.registerWorker({
+						queueName: "default",
+						taskSpecs: [{ key: "history", queue: "default" }],
+						cronSchedules: [
+							{
+								task_key: "history",
+								queue: "default",
+								run_at: new Date(slot * 1000),
+								dedupe_key: `scheduled::tick::${slot}`,
+								cron_expression: "* * * * *",
+							},
+						],
+						eventSubscriptions: [],
+					}),
+				),
+			).toBeLessThan(40);
+
+			await db.destroy();
+		});
+
+		test("only its own ended occurrences at the slot or later take the slot", async () => {
+			const db = await pool.child();
+			await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+			await ended(db, [
+				`dynamic::ended-before::${slot - 1}`,
+				`dynamic::ended-at::${slot}`,
+				`dynamic::ended-after::${slot + 86_400}`,
+				`dynamic::other-2::${slot + 60}`,
+				`dynamic::othe::${slot + 60}`,
+			]);
+			await ended(db, [`dynamic::other-task::${slot + 60}`], "another-task");
+
+			const placed: Record<string, boolean> = {};
+			for (const name of ["ended-before", "ended-at", "ended-after", "other", "other-task"]) {
+				placed[name] = await schedule(db, name);
+			}
+			expect(placed).toEqual({
+				"ended-before": true,
+				"ended-at": false,
+				"ended-after": false,
+				other: true,
+				"other-task": true,
+			});
+
+			await db.destroy();
+		});
+	});
+
 	test("worker registration keeps dynamic schedules", async () => {
 		const db = await pool.child();
 		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
