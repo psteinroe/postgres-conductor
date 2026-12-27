@@ -5,7 +5,7 @@ import { Orchestrator } from "../../src/orchestrator";
 import { TaskSchemas } from "../../src/schemas";
 import { defineTask } from "../../src/task-definition";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
-import { waitForCondition } from "../test-utils";
+import { incompressible, waitForCondition } from "../test-utils";
 
 describe("dead-letter queues (Postgres integration)", () => {
 	let pool: TestDatabasePool;
@@ -28,6 +28,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const payloadSchema = z.object({ value: z.string() });
+		const value = incompressible(10_000);
 		const sourceDefinition = defineTask({ name: "charge", payload: payloadSchema });
 		const destinationDefinition = defineTask({
 			name: "alternate-failure",
@@ -82,7 +83,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 			defaultWorker: { pollIntervalMs: 10, flushIntervalMs: 10 },
 		});
 		await sourceOrchestrator.start();
-		await conductor.invoke({ name: "charge" }, { value: "order-42" });
+		await conductor.invoke({ name: "charge" }, { value });
 		await waitForCondition(async () => {
 			const rows = await db.sql<{ attempts: number; released: boolean }[]>`
 				select attempts, locked_by is null as released
@@ -129,7 +130,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 		await destinationOrchestrator.stop();
 		expect(seen).toEqual([
 			{
-				value: "order-42",
+				value,
 				sourceQueue: "default",
 				sourceTask: "charge",
 				attempts: 2,
@@ -485,6 +486,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 	}, 15000);
 
 	test("fails the waiting ancestors of a failed child and delivers them to their DLQ", async () => {
+		const note = incompressible(10_000);
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({ sql: db.sql, context: {} });
@@ -539,7 +541,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 						step_key: "child",
 						child_task_name: child.key,
 						child_task_queue: child.queue,
-						child_payload: { from: parent.task_key },
+						child_payload: { from: parent.task_key, note },
 					},
 				],
 			});
@@ -582,7 +584,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 		expect(delivered).toEqual([
 			{
 				task_key: "step-parent-failed",
-				payload: { from: "root" },
+				payload: { from: "root", note },
 				dead_letter: expect.objectContaining({
 					sourceExecutionId: parent.id,
 					sourceQueue: "default",
