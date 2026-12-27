@@ -27,7 +27,8 @@ describe("Basic Task Execution", () => {
 	});
 
 	test("executes a simple task end-to-end", async () => {
-		const db = await pool.child();
+		// Starting the orchestrator installs the schema
+		const db = await pool.child({ installed: false });
 		databases.push(db);
 
 		const taskDefinitions = defineTask({

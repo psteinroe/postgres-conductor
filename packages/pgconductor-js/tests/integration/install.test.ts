@@ -33,7 +33,7 @@ afterAll(async () => {
 });
 
 async function child() {
-	const db = await pool.child();
+	const db = await pool.child({ installed: false });
 	databases.push(db);
 	return db;
 }
