@@ -146,7 +146,6 @@ test("cleanup runs when worker crashes during running phase", async () => {
 	const db = await pool.child();
 	databases.push(db);
 
-	// Define task that throws error
 	const taskDefinition = defineTask({
 		name: "crash-task",
 		payload: z.object({}),
@@ -160,42 +159,46 @@ test("cleanup runs when worker crashes during running phase", async () => {
 
 	await conductor.ensureInstalled();
 
-	// Create task handler
-	conductor.createTask(taskDefinition, { invocable: true }, async (event, _ctx) => {
-		if (event.name === "pgconductor.invoke") {
-			throw new Error("Task failed");
-		}
+	const handler = vi.fn(async () => {});
+	const task = conductor.createTask(taskDefinition, { invocable: true }, handler);
+	const orch = Orchestrator.create({
+		conductor,
+		tasks: [task],
+		defaultWorker: { pollIntervalMs: 50 },
 	});
 
-	const orch = Orchestrator.create({ conductor });
-
 	await orch.start();
+	const stopped = expect(orch.stopped).rejects.toThrow("unregistered task unknown-task");
 
-	// Verify orchestrator registered
-	let rows = await db.sql`
-		SELECT * FROM pgconductor._private_orchestrators
-		WHERE id = ${orch.info.id}
+	const registered = () => db.sql`
+		select id from pgconductor._private_orchestrators where id = ${orch.info.id}
 	`;
-	expect(rows.length).toBe(1);
+	expect(await registered()).toHaveLength(1);
 
-	// Invoke task (will cause worker to crash)
-	await conductor.invoke(taskDefinition, {});
+	// A handler that throws only fails its attempt. A claimed execution of a task the worker does not
+	// know breaks its pipeline
+	const getExecutions = conductor.db.getExecutions.bind(conductor.db);
+	vi.spyOn(conductor.db, "getExecutions").mockImplementation(async (...args) => {
+		const claimed = await getExecutions(...args);
+		return {
+			...claimed,
+			executions: claimed.executions.map((exec) => ({ ...exec, task_key: "unknown-task" })),
+		};
+	});
+	const id = await conductor.invoke(taskDefinition, {});
 
-	// Wait for task to fail and be retried
-	await new Promise((r) => setTimeout(r, 2000));
-
-	// Stop orchestrator
-	await orch.stop();
-
-	// Cleanup should still run - orchestrator removed
-	rows = await db.sql`
-		SELECT * FROM pgconductor._private_orchestrators
-		WHERE id = ${orch.info.id}
-	`;
-	expect(rows.length).toBe(0);
-
+	// Nobody calls stop(): the crash ends the orchestrator, which reports it and cleans up
+	await stopped;
 	expect(orch.isStopped).toBe(true);
-});
+	expect(handler).not.toHaveBeenCalled();
+	expect(await registered()).toHaveLength(0);
+
+	// The execution it had claimed is free for another orchestrator
+	const [execution] = await db.sql`
+		select locked_by, failed_at from pgconductor._private_executions where id = ${id}::uuid
+	`;
+	expect(execution).toMatchObject({ locked_by: null, failed_at: null });
+}, 20_000);
 
 test("multiple orchestrators cleanup independently", async () => {
 	const db = await pool.child();
