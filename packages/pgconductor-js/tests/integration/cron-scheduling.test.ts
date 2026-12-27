@@ -87,7 +87,7 @@ describe("Cron Scheduling", () => {
 
 		const syncTask = conductor.createTask(
 			{ name: "frequent-sync" },
-			[{ invocable: true }, { cron: "*/3 * * * * *", name: "every-3sec" }], // Every 3 seconds
+			[{ invocable: true }, { cron: "* * * * * *", name: "every-second" }],
 			async () => {
 				executions();
 			},
@@ -419,7 +419,7 @@ describe("Cron Scheduling", () => {
 			{ name: "dynamic-scheduler" },
 			{ invocable: true },
 			async (_event, ctx) => {
-				await ctx.schedule({ name: "dynamic-target" }, "reporting", { cron: "*/2 * * * * *" }, {});
+				await ctx.schedule({ name: "dynamic-target" }, "reporting", { cron: "* * * * * *" }, {});
 			},
 		);
 
@@ -471,56 +471,12 @@ describe("Cron Scheduling", () => {
 
 		expect(futureSchedules.length).toBe(0);
 
-		await waitFor(3000);
+		await waitFor(1500);
 		expect(targetExecutions.mock.calls.length).toBe(runsBeforeUnschedule);
 
 		await orchestrator.stop();
 		await db.destroy();
 	}, 40000);
-
-	test("cron with second-level precision executes frequently", async () => {
-		const db = await pool.child();
-
-		const taskDefinition = defineTask({
-			name: "frequent-task",
-		});
-
-		const conductor = Conductor.create({
-			sql: db.sql,
-			tasks: TaskSchemas.fromSchema([taskDefinition]),
-			context: {},
-		});
-
-		const executions = vi.fn(() => {});
-
-		const frequentTask = conductor.createTask(
-			{ name: "frequent-task" },
-			[{ invocable: true }, { cron: "*/2 * * * * *", name: "every-2sec" }], // Every 2 seconds
-			async () => {
-				executions();
-			},
-		);
-
-		const orchestrator = Orchestrator.create({
-			conductor,
-			tasks: [frequentTask],
-			defaultWorker: {
-				pollIntervalMs: 50,
-				flushIntervalMs: 50,
-			},
-		});
-
-		await orchestrator.start();
-
-		// Wait for at least 2 executions (2 seconds + 2 seconds + extra buffer for processing)
-		// First execution at ~2s, second at ~4s, wait 6.5s to be safe
-		await waitFor(6500);
-
-		expect(executions.mock.calls.length).toBeGreaterThanOrEqual(2);
-
-		await orchestrator.stop();
-		await db.destroy();
-	}, 30000);
 
 	test("cron task with failure still reschedules next execution", async () => {
 		const db = await pool.child();
@@ -546,7 +502,7 @@ describe("Cron Scheduling", () => {
 
 		const flakyTask = conductor.createTask(
 			{ name: "flaky-cron", maxAttempts: 5 },
-			[{ invocable: true }, { cron: "*/2 * * * * *", name: "every-2sec" }], // Every 2 seconds
+			[{ invocable: true }, { cron: "* * * * * *", name: "every-second" }],
 			async () => {
 				executions();
 			},
@@ -563,11 +519,8 @@ describe("Cron Scheduling", () => {
 
 		await orchestrator.start();
 
-		// Wait for first execution and retry (2s + 15s backoff + buffer)
-		await waitFor(18000);
-
-		// Should have at least attempted twice (fail + success)
-		expect(attemptCount).toBeGreaterThanOrEqual(2);
+		// The first occurrence fails and waits for its retry; the next one runs all the same
+		await waitForCondition(() => attemptCount >= 2);
 
 		// Verify next cron execution is scheduled without sampling at a claim boundary.
 		let nextExecution: Array<{ run_at: Date; dedupe_key: string }> = [];

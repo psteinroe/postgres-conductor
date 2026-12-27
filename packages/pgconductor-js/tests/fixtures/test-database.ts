@@ -70,7 +70,13 @@ export async function startPostgres(): Promise<{ url: string; stop: () => Promis
 	}
 
 	const container = await new PostgreSqlContainer("postgres:15")
-		.withCommand(["postgres", "-c", "wal_level=logical"])
+		// Nothing in it has to survive a crash
+		.withCommand(
+			["wal_level=logical", "fsync=off", "full_page_writes=off", "synchronous_commit=off"].reduce(
+				(command, setting) => [...command, "-c", setting],
+				["postgres"],
+			),
+		)
 		.start();
 	return { url: container.getConnectionUri(), stop: () => container.stop() };
 }

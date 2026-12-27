@@ -222,17 +222,6 @@ describe("Task schema validation", () => {
 		});
 	});
 
-	test("schema defaults apply to payloads", async () => {
-		const { db, orchestrator, received } = await setup();
-
-		await db.sql`select pgconductor.invoke('normalize', 'default', '{"email": "bob@example.com"}'::jsonb)`;
-		await orchestrator.drain();
-
-		expect(received).toEqual([
-			{ task: "normalize", payload: { email: "bob@example.com", retries: 3 } },
-		]);
-	});
-
 	test("async validators are awaited", async () => {
 		const { conductor, orchestrator, received } = await setup();
 

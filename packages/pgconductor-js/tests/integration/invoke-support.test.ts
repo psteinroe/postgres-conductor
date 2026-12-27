@@ -295,7 +295,7 @@ describe("Invoke Support", () => {
 			{ name: "eventual-child" },
 			{ invocable: true },
 			async (_event, ctx) => {
-				await ctx.sleep("moderate-sleep", 2000);
+				await ctx.sleep("moderate-sleep", 200);
 				const result = childFn();
 				childCompleted.resolve();
 				return { result };

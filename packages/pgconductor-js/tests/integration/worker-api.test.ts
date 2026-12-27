@@ -57,7 +57,7 @@ describe("Worker API", () => {
 		const notificationWorker = conductor.createWorker({
 			queue: "notifications",
 			tasks: [emailTask],
-			config: { concurrency: 2 },
+			config: { concurrency: 2, pollIntervalMs: 50, flushIntervalMs: 50 },
 		});
 
 		const orchestrator = Orchestrator.create({
@@ -74,7 +74,7 @@ describe("Worker API", () => {
 		);
 
 		// Wait for execution to complete
-		await waitFor(2000);
+		await waitForCondition(() => emailResults.length > 0);
 
 		expect(emailResults).toHaveLength(1);
 		expect(emailResults[0]).toBe("user@example.com");
@@ -113,13 +113,14 @@ describe("Worker API", () => {
 		const orchestrator = Orchestrator.create({
 			conductor,
 			tasks: [testTask],
+			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
 		});
 
 		await orchestrator.start();
 
 		await conductor.invoke({ name: "test-task" }, { value: "test" });
 
-		await waitFor(2000);
+		await waitForCondition(() => results.length > 0);
 
 		expect(results).toHaveLength(1);
 		expect(results[0]).toBe("test");

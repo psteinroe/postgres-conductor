@@ -5,12 +5,13 @@ on:
     paths: [".github/workflows/tmp_flakes.yml"]
 jobs:
   full-suite:
-    name: Full suite run ${{ matrix.run }}
+    name: Full suite w${{ matrix.workers }} run ${{ matrix.run }}
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
-        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        workers: [2, 3, 4]
+        run: [1, 2, 3, 4]
     services:
       postgres:
         image: postgres:17
@@ -31,13 +32,16 @@ jobs:
           node-version: lts/*
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - name: Turn off Postgres durability
+        run: |
+          docker exec "${{ job.services.postgres.id }}" psql -U postgres -c "alter system set fsync = off" -c "alter system set full_page_writes = off" -c "alter system set synchronous_commit = off" -c "select pg_reload_conf()"
       - name: Full suite
         working-directory: packages/pgconductor-js
-        run: pnpm vitest run --reporter=default --reporter=json --outputFile=/tmp/report.json
+        run: pnpm vitest run --maxWorkers=${{ matrix.workers }} --reporter=default --reporter=json --outputFile=/tmp/report.json
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: report-${{ matrix.run }}
+          name: report-w${{ matrix.workers }}-${{ matrix.run }}
           path: /tmp/report.json

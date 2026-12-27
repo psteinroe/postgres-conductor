@@ -70,8 +70,19 @@ jobs:
         run: pnpm exec oxfmt --check
 
   formal:
-    name: Formal Models
+    name: Formal Models (${{ matrix.name }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The three slow models get their own jobs; a new model runs in "others"
+        include:
+          - { name: cancellation 1/2, args: --shard 1/2 cancellation }
+          - { name: cancellation 2/2, args: --shard 2/2 cancellation }
+          - { name: claims 1/2, args: --shard 1/2 claims }
+          - { name: claims 2/2, args: --shard 2/2 claims }
+          - { name: orchestrators, args: orchestrators }
+          - { name: others, args: "--except cancellation,claims,orchestrators" }
     steps:
       - name: Checkout PR branch
         uses: actions/checkout@v4
@@ -89,7 +100,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Model check
-        run: bash ./formal/verify.sh
+        run: bash ./formal/verify.sh ${{ matrix.args }}
 
   formal-drift:
     name: Formal Model Drift
@@ -187,9 +198,9 @@ jobs:
           POSTGRES_DB: postgres
         options: >-
           --health-cmd pg_isready
-          --health-interval 10s
+          --health-interval 2s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 30
         ports:
           - 5432:5432
 
@@ -255,9 +266,9 @@ jobs:
           POSTGRES_DB: postgres
         options: >-
           --health-cmd pg_isready
-          --health-interval 10s
+          --health-interval 2s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 30
         ports:
           - 5432:5432
 
@@ -276,6 +287,15 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      # The tests create and drop hundreds of databases; none of them needs to survive a crash
+      - name: Turn off Postgres durability
+        run: |
+          docker exec "${{ job.services.postgres.id }}" psql -U postgres \
+            -c "alter system set fsync = off" \
+            -c "alter system set full_page_writes = off" \
+            -c "alter system set synchronous_commit = off" \
+            -c "select pg_reload_conf()"
 
       - name: Integration Tests
         working-directory: packages/pgconductor-js

@@ -14,6 +14,17 @@ export async function waitForCondition(
 	}
 }
 
+// Waits until the executions completed or failed for good
+export async function waitForSettled(sql: Sql, ids: (string | null)[]): Promise<void> {
+	await waitForCondition(async () => {
+		const [row] = await sql<{ open: number }[]>`
+			select count(*)::integer as open from pgconductor._private_executions
+			where id = any(${ids}::uuid[]) and completed_at is null and failed_at is null
+		`;
+		return row?.open === 0;
+	});
+}
+
 // Runs the first statement whose text or parameters contain `marker`, waits for `beforeLoss`,
 // then fails it as if the connection dropped after the commit but before the response arrived.
 // Another `code` fails it with an error the client does not retry.

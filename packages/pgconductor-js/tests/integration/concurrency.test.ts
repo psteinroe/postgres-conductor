@@ -2,6 +2,7 @@ import { test, expect, describe, beforeAll, afterAll, afterEach } from "vitest";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
 import { defineTask } from "../../src/task-definition";
+import { waitForCondition } from "../test-utils";
 import { TestDatabasePool } from "../fixtures/test-database";
 import type { TestDatabase } from "../fixtures/test-database";
 import { TaskSchemas } from "../../src/schemas";
@@ -150,10 +151,10 @@ describe("Task-Level Concurrency", () => {
 			await conductor.invoke({ name: "parallel-task" }, {});
 		}
 
-		// wait for tasks to start (should be 4 max)
-		await new Promise((r) => setTimeout(r, 500));
-		expect(maxRunningCount).toBeGreaterThan(0);
-		expect(maxRunningCount).toBeLessThanOrEqual(4);
+		await waitForCondition(() => runningCount === 4);
+		// a few polls more would start a fifth if the limit did not hold
+		await new Promise((r) => setTimeout(r, 150));
+		expect(maxRunningCount).toBe(4);
 
 		// release all tasks
 		blocker.resolve();
@@ -209,10 +210,8 @@ describe("Task-Level Concurrency", () => {
 			await conductor.invoke({ name: "unlimited-task" }, {});
 		}
 
-		// wait for tasks to start (should be limited by worker concurrency=10)
-		await new Promise((r) => setTimeout(r, 500));
-		expect(maxRunningCount).toBeGreaterThan(0);
-		expect(maxRunningCount).toBeLessThanOrEqual(10);
+		// limited only by the worker's concurrency
+		await waitForCondition(() => runningCount === 10);
 
 		blocker.resolve();
 
@@ -277,12 +276,11 @@ describe("Task-Level Concurrency", () => {
 			await conductor.invoke({ name: "unlimited-task" }, {});
 		}
 
-		// wait for tasks to start
-		await new Promise((r) => setTimeout(r, 500));
+		await waitForCondition(() => limitedRunning === 2 && unlimitedRunning === 5);
+		await new Promise((r) => setTimeout(r, 150));
 
 		// limited should have max 2, unlimited can use remaining worker slots
-		expect(limitedMaxRunning).toBeGreaterThan(0);
-		expect(limitedMaxRunning).toBeLessThanOrEqual(2);
+		expect(limitedMaxRunning).toBe(2);
 		expect(unlimitedMaxRunning).toBeGreaterThan(0);
 
 		limitedBlocker.resolve();
@@ -333,11 +331,13 @@ describe("Task-Level Concurrency", () => {
 		);
 
 		// give the busy worker time to prefetch
-		await new Promise((r) => setTimeout(r, 500));
+		await waitForCondition(() => started === 1);
+		await new Promise((r) => setTimeout(r, 150));
 
 		const second = create();
 		await second.start();
-		await new Promise((r) => setTimeout(r, 500));
+		await waitForCondition(() => started === 2);
+		await new Promise((r) => setTimeout(r, 150));
 
 		const locks = await db.sql<{ locked_by: string; count: number }[]>`
 			select locked_by::text, count(*)::int as count

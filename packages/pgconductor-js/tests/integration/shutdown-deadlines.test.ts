@@ -128,10 +128,14 @@ test("a final flush waiting on a lock does not hold up stop()", async () => {
 	const id = await conductor.invoke(definition, {});
 	await started.promise;
 	const unlock = await lockRow(db, "_private_executions", id);
+	// The final flush gives up after 10 seconds; here after half a second
+	const realSetTimeout = globalThis.setTimeout;
+	vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number) =>
+		realSetTimeout(fn, ms === 10_000 ? 500 : ms)) as typeof setTimeout);
 	try {
 		finish.resolve();
 		await finished.promise;
-		// The final flush is cancelled after 10 seconds, then cleanup releases the lock
+		// The final flush is cancelled at its deadline, then cleanup releases the lock
 		expect(await within(orch.stop(), 15_000)).toBe("done");
 	} finally {
 		await unlock();

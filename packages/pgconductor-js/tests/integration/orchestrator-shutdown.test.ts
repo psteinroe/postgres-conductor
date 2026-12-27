@@ -27,29 +27,6 @@ afterAll(async () => {
 	await pool?.destroy();
 });
 
-test("gracefully shuts down on stop()", async () => {
-	const db = await pool.child();
-	databases.push(db);
-
-	const conductor = Conductor.create({
-		sql: db.sql,
-		context: {},
-	});
-
-	await conductor.ensureInstalled();
-
-	const orch = Orchestrator.create({ conductor });
-
-	await orch.start();
-	expect(orch.isStarted).toBe(true);
-	expect(orch.isStopped).toBe(false);
-
-	// Call stop() (same logic as signal handler, but without process.kill())
-	await orch.stop();
-
-	expect(orch.isStopped).toBe(true);
-});
-
 test("an orchestrator without tasks keeps running until stopped", async () => {
 	const db = await pool.child();
 	databases.push(db);

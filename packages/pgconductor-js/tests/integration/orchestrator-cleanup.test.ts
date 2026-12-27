@@ -9,6 +9,7 @@ import { defineTask } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
 import { z } from "zod";
 import postgres from "postgres";
+import { waitForCondition } from "../test-utils";
 
 let pool: TestDatabasePool;
 const databases: TestDatabase[] = [];
@@ -109,7 +110,12 @@ test("cleanup releases locked executions", async () => {
 	await conductor.invoke(taskDefinition, {});
 
 	// Wait for worker to claim the execution
-	await new Promise((r) => setTimeout(r, 2000));
+	await waitForCondition(async () => {
+		const [row] = await db.sql`
+			select 1 from pgconductor._private_executions where locked_by = ${orch.info.id}
+		`;
+		return row !== undefined;
+	});
 
 	// Verify execution is locked by our orchestrator
 	let locked = await db.sql`
@@ -359,8 +365,9 @@ test("a starting orchestrator waits the stale age before recovering others", asy
 	`;
 	expect(crashed).toBeDefined();
 
-	// the first heartbeat after the stale age recovers it, and the next poll claims it
-	await advance(db, 12_000, () => runs > 0);
+	// the first heartbeat after the stale age recovers it, and the next poll claims it. On a slow
+	// machine a heartbeat cycle can count as slow and start the stale age again, so allow for more
+	await advance(db, 120_000, () => runs > 0);
 	expect(runs).toBe(1);
 
 	await orch.stop();

@@ -9,7 +9,7 @@ import { TaskSchemas } from "../../src/schemas";
 import { createMaintenanceTask } from "../../src/maintenance-task";
 import { nextCronOccurrence } from "../../src/lib/cron";
 import { defineEvent } from "../../src/event-definition";
-import { waitForCondition } from "../test-utils";
+import { waitForCondition, waitForSettled } from "../test-utils";
 
 describe("Maintenance Task", () => {
 	let pool: TestDatabasePool;
@@ -189,10 +189,10 @@ describe("Maintenance Task", () => {
 
 		// Manually invoke maintenance task (internal task created by Worker)
 		// @ts-expect-error - maintenance task is not in conductor's task registry
-		await conductor.invoke({ name: "pgconductor.maintenance" }, {});
+		const maintenanceId = await conductor.invoke({ name: "pgconductor.maintenance" }, {});
 
 		// Wait for execution
-		await new Promise((r) => setTimeout(r, 3000));
+		await waitForSettled(db.sql, [maintenanceId]);
 
 		await orchestrator.stop();
 		await db.client.clearFakeTime();
@@ -261,7 +261,7 @@ describe("Maintenance Task", () => {
 		const oldExecId = await conductor.invoke({ name: "failing-task" }, {});
 
 		// Wait for first execution to fail with old timestamp
-		await new Promise((r) => setTimeout(r, 1000));
+		await waitForSettled(db.sql, [oldExecId]);
 
 		// Set fake time to 10 days ago
 		const tenDaysAgo = new Date();
@@ -272,7 +272,7 @@ describe("Maintenance Task", () => {
 		const recentExecId = await conductor.invoke({ name: "failing-task" }, {});
 
 		// Wait for second execution to fail
-		await new Promise((r) => setTimeout(r, 1000));
+		await waitForSettled(db.sql, [recentExecId]);
 
 		// Return to current time
 		await db.client.clearFakeTime();
@@ -288,10 +288,10 @@ describe("Maintenance Task", () => {
 
 		// Manually invoke maintenance task (internal task created by Worker)
 		// @ts-expect-error - maintenance task is not in conductor's task registry
-		await conductor.invoke({ name: "pgconductor.maintenance" }, {});
+		const maintenanceId = await conductor.invoke({ name: "pgconductor.maintenance" }, {});
 
 		// Wait for execution
-		await new Promise((r) => setTimeout(r, 1000));
+		await waitForSettled(db.sql, [maintenanceId]);
 
 		await orchestrator.stop();
 
@@ -355,6 +355,7 @@ describe("Maintenance Task", () => {
 		const orchestrator = Orchestrator.create({
 			conductor,
 			tasks: [shortTask, longTask],
+			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
 		});
 
 		await orchestrator.start();
@@ -382,10 +383,10 @@ describe("Maintenance Task", () => {
 
 		// Manually invoke maintenance task (internal task created by Worker)
 		// @ts-expect-error - maintenance task is not in conductor's task registry
-		await conductor.invoke({ name: "pgconductor.maintenance" }, {});
+		const maintenanceId = await conductor.invoke({ name: "pgconductor.maintenance" }, {});
 
 		// Wait for execution
-		await new Promise((r) => setTimeout(r, 3000));
+		await waitForSettled(db.sql, [maintenanceId]);
 
 		await orchestrator.stop();
 
@@ -462,10 +463,10 @@ describe("Maintenance Task", () => {
 
 		// Manually invoke maintenance task (internal task created by Worker)
 		// @ts-expect-error - maintenance task is not in conductor's task registry
-		await conductor.invoke({ name: "pgconductor.maintenance" }, {});
+		const maintenanceId = await conductor.invoke({ name: "pgconductor.maintenance" }, {});
 
 		// Wait for execution (may need multiple cycles for batching)
-		await new Promise((r) => setTimeout(r, 2000));
+		await waitForSettled(db.sql, [maintenanceId]);
 
 		await orchestrator.stop();
 
@@ -505,6 +506,7 @@ describe("Maintenance Task", () => {
 		const orchestrator = Orchestrator.create({
 			conductor,
 			tasks: [keepTask],
+			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
 		});
 
 		await orchestrator.start();
@@ -530,10 +532,10 @@ describe("Maintenance Task", () => {
 
 		// Manually invoke maintenance task (internal task created by Worker)
 		// @ts-expect-error - maintenance task is not in conductor's task registry
-		await conductor.invoke({ name: "pgconductor.maintenance" }, {});
+		const maintenanceId = await conductor.invoke({ name: "pgconductor.maintenance" }, {});
 
 		// Wait for execution
-		await new Promise((r) => setTimeout(r, 1000));
+		await waitForSettled(db.sql, [maintenanceId]);
 
 		await orchestrator.stop();
 

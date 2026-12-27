@@ -89,7 +89,7 @@ describe("SchemaManager", () => {
 
 			const state = await Promise.race([
 				migrating.then(() => "migrated"),
-				waitFor(3000).then(() => "waiting"),
+				waitFor(300).then(() => "waiting"),
 			]);
 			expect(state).toBe("waiting");
 

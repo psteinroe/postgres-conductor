@@ -7,7 +7,7 @@ import { defineTask } from "../../src/task-definition";
 import { TestDatabasePool } from "../fixtures/test-database";
 import type { TestDatabase } from "../fixtures/test-database";
 import { TaskSchemas } from "../../src/schemas";
-import { waitForCondition } from "../test-utils";
+import { waitForCondition, waitForSettled } from "../test-utils";
 
 describe("Basic Task Execution", () => {
 	let pool: TestDatabasePool;
@@ -69,14 +69,14 @@ describe("Basic Task Execution", () => {
 
 		const stoppedPromise = orchestrator.stopped;
 
-		await conductor.invoke(
+		const id = await conductor.invoke(
 			{ name: "hello-task" },
 			{
 				name: "World",
 			},
 		);
 
-		await new Promise((r) => setTimeout(r, 2000));
+		await waitForSettled(db.sql, [id]);
 
 		await orchestrator.stop();
 

@@ -107,9 +107,9 @@ describe("Cancellation Support", () => {
 		const longRunningTask = conductor.createTask(
 			{ name: "long-running-task" },
 			{ invocable: true },
-			async (event, _ctx) => {
+			async (event, ctx) => {
 				if (event.name === "pgconductor.invoke") {
-					await new Promise((r) => setTimeout(r, 10000));
+					await new Promise((r) => ctx.signal.addEventListener("abort", r));
 					return { completed: true };
 				}
 				throw new Error("Unexpected event type");
@@ -612,9 +612,9 @@ describe("Cancellation Support", () => {
 		const longTask = conductor.createTask(
 			{ name: "long-task" },
 			{ invocable: true },
-			async (event, _ctx) => {
+			async (event, ctx) => {
 				if (event.name === "pgconductor.invoke") {
-					await new Promise((r) => setTimeout(r, 10000));
+					await new Promise((r) => ctx.signal.addEventListener("abort", r));
 					return { result: "done" };
 				}
 				throw new Error("Unexpected event");
