@@ -27,11 +27,10 @@ The Conductor manages task definitions and the database connection:
 ```typescript
 import { Conductor } from "pgconductor-js";
 
-const sql = postgres();
-
 const conductor = Conductor.create({
   connectionString: "postgres://localhost:5432/mydb",
-  tasks: [greetTask]
+  tasks: [greetTask],
+  context: {},
 });
 ```
 
@@ -42,7 +41,11 @@ Create a task handler that defines what happens when the task runs:
 
 ```typescript
 const greet = conductor.createTask(
-  { name: "greet" },
+  {
+    name: "greet",
+    removeOnComplete: { days: 7 },
+    removeOnFail: { days: 30 },
+  },
   { invocable: true }, // Allow invocation
   async (event, ctx) => {
     const { name } = event.payload;
@@ -50,6 +53,8 @@ const greet = conductor.createTask(
   }
 );
 ```
+
+Without `removeOnComplete` and `removeOnFail`, finished executions are kept forever (see [Retention Policies](../crafting-tasks/retention.md)).
 
 ## Set Up the Orchestrator
 
@@ -108,11 +113,16 @@ import { greetTask } from './tasks';
 
 const conductor = Conductor.create({
   connectionString: "postgres://localhost:5432/mydb",
-  tasks: [greetTask]
+  tasks: [greetTask],
+  context: {},
 });
 
 const greet = conductor.createTask(
-  { name: "greet" },
+  {
+    name: "greet",
+    removeOnComplete: { days: 7 },
+    removeOnFail: { days: 30 },
+  },
   { invocable: true },
   async (event, ctx) => {
     ctx.logger.info(`Hello, ${event.payload.name}!`);
@@ -138,7 +148,8 @@ import { greetTask } from './tasks';
 
 const conductor = Conductor.create({
   connectionString: "postgres://localhost:5432/mydb",
-  tasks: [greetTask]
+  tasks: [greetTask],
+  context: {},
 });
 
 await conductor.invoke({ name: "greet" }, { name: "World" });
