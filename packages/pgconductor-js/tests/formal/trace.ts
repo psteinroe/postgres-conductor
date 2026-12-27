@@ -135,8 +135,8 @@ export type ConformOptions<S> = {
 export type ConformResult = {
 	/** 0 conforms, 20 does not, 12 the run breaks an invariant (see everystate conform -help) */
 	status: number;
-	/** the human report */
-	output: string;
+	/** the human report; reading it runs the check again, so only a failure should */
+	readonly output: string;
 	/** the -json result, null when everystate printed none */
 	json: ConformJson | null;
 	tracePath: string;
@@ -176,21 +176,29 @@ export function conform<S>(options: ConformOptions<S>): ConformResult {
 		...(options.behavior ? ["-behavior"] : []),
 	];
 	const json = everystate(options.model, [...args, "-json", options.spec]);
-	const text = everystate(options.model, [...args, options.spec]);
 	return {
 		status: json.status,
-		output: `${text.stdout}${text.stderr}`,
+		// a check can take 30s, and everystate prints either the JSON or the report
+		get output() {
+			const text = everystate(options.model, [...args, options.spec]);
+			return `${text.stdout}${text.stderr}`;
+		},
 		json: lastJson(json.stdout),
 		tracePath,
 	};
 }
 
+function expectStatus(result: ConformResult, status: number): void {
+	const report = result.status === status ? "" : `${result.tracePath}\n${result.output}`;
+	expect(result.status, report).toBe(status);
+}
+
 /** Asserts that a trace conforms, printing everystate's report and the trace path otherwise */
 export function expectConforms(result: ConformResult): void {
-	expect(result.status, `${result.tracePath}\n${result.output}`).toBe(0);
+	expectStatus(result, 0);
 }
 
 /** Asserts that a trace is no behaviour of the model (exit 20), e.g. of a mutation */
 export function expectDoesNotConform(result: ConformResult): void {
-	expect(result.status, `${result.tracePath}\n${result.output}`).toBe(20);
+	expectStatus(result, 20);
 }
