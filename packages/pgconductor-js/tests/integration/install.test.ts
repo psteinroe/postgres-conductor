@@ -172,8 +172,9 @@ test("breaking migration waits for an orchestrator that registers after the othe
 		return remaining;
 	});
 
-	// Connected before the timers are faked: opening a connection takes some
+	// Connections open on a timer, so open them before the timers are faked
 	await registrar.getInstalledMigrationNumber();
+	await db.sql`select 1`;
 	// The wait between two exit checks runs on fake timers
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 	const pollUntil = (condition: () => boolean | Promise<boolean>) =>
