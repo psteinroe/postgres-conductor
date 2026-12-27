@@ -41,7 +41,9 @@ export type TaskConfiguration<
 	maxAttempts?: number;
 	timeoutMs?: number;
 	window?: [string, string];
+	/** When to remove completed executions, with their result and steps (default: `false`, kept forever) */
 	removeOnComplete?: RetentionSettings;
+	/** When to remove permanently failed executions, with their steps (default: `false`, kept forever) */
 	removeOnFail?: RetentionSettings;
 	concurrency?: number;
 	groupConcurrency?: number;
