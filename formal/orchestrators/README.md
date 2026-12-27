@@ -49,7 +49,9 @@ Passes with 14,275 distinct states.
 
 Left out: the 4h timeout of the wait, after which `ensureLatest()` applies the migration without the
 fence (by design); several migrations and several newer orchestrators (the advisory lock makes them
-take turns); heartbeat responses that are lost (`shutdown_reason` stays on the row, so the next
+take turns: one that found it busy waits, reads the installed version without the lock and goes on
+from there, which only skips committed migrations, because a migration commits with its
+`schema_migrations` row; the length of the waits is not modelled either); heartbeat responses that are lost (`shutdown_reason` stays on the row, so the next
 heartbeat reports it again: a lost one is a step without effect). An older orchestrator whose row
 stale recovery deleted while it runs no longer claims, but its handlers may still finish after the
 commit (their writes are fenced by `locked_by` and the claim token).
