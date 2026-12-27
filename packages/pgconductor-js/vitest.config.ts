@@ -16,8 +16,9 @@ export default defineConfig({
 		],
 	},
 	test: {
-		// Integration test files share one Postgres; each test creates its own database
-		maxWorkers: 2,
+		// Integration test files share one Postgres; each test creates its own database. They mostly wait,
+		// so CI runs one per core of its runners
+		maxWorkers: process.env.CI ? 4 : 2,
 		// postgres.js writes queries in setImmediate, so faking it would stall every query
 		fakeTimers: { toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] },
 		projects: [
