@@ -79,8 +79,8 @@ const task = conductor.createTask(
   timeoutMs?: number;                     // Fail an attempt that runs longer (default: none)
   concurrency?: number;                   // Max concurrent executions (default: unlimited)
   window?: [string, string];              // Time window (e.g., ["09:00", "17:00"])
-  removeOnComplete?: boolean | { days: number };  // Retention policy (true: at the next maintenance run)
-  removeOnFail?: boolean | { days: number };      // Retention policy
+  removeOnComplete?: boolean | { days: number };  // Remove completed executions (default: false, kept forever; true: as soon as they complete)
+  removeOnFail?: boolean | { days: number };      // Remove failed executions (default: false, kept forever; true: as soon as they fail)
   batch?: { size: number; timeoutMs: number };  // Batch processing config
   deadLetter?: { queue: string; task?: Task };    // Final-failure destination
 }
