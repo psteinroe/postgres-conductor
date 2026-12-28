@@ -27,6 +27,10 @@ import {
 	type GetStepsArgs,
 	type StepsInfo,
 	type LoadStepArgs,
+	type ListStepsArgs,
+	type SavedStep,
+	type LoadStepsArgs,
+	type LoadedStep,
 	type CountStepsArgs,
 	type SaveStepArgs,
 	type StartExecutionArgs,
@@ -280,6 +284,8 @@ export type ExecutionPermamentlyFailed = {
 
 export type ExecutionInvokeChild = {
 	group?: string | null;
+	/** The child's own priority; without one it gets its parent's */
+	priority?: number;
 	execution_id: string;
 	task_key: string;
 	claim_token: string;
@@ -439,23 +445,9 @@ const RETRYABLE_SYSTEM_ERROR_CODES = new Set([
 ]);
 
 const MIN_RETRY_DELAY_MS = 100;
-const MAX_RETRY_DELAY_MS = 60_000;
-
-// From about this many results, planning costs less than settling with the cached plan
-const SETTLE_BY_ID_BATCH_SIZE = 200;
-// Execution time in Postgres, without planning and the network
-const SLOW_SETTLEMENT_MS = 20;
-const SETTLE_BY_ID_AFTER_SLOW = 500;
-
-/** Plans the query for the tables as they are now, instead of caching a plan on the connection */
-function unprepared<T extends object>(query: T): T {
-	// postgres.js reads it per query, but offers no other way to set it on a tagged one. Without
-	// effect, the statement still runs, with a cached plan
-	if ("options" in query && typeof query.options === "object" && query.options) {
-		Object.assign(query.options, { prepare: false });
-	}
-	return query;
-}
+// Work waits for the next retry after an outage (a flush holds up its worker), so it stays short.
+// Claims and heartbeats of every replica come at least as often, and jitter spreads the retries
+const MAX_RETRY_DELAY_MS = 5_000;
 const BACKOFF_MULTIPLIER = 2;
 
 type DatabaseClientOptions =
@@ -467,6 +459,8 @@ type QueryOptions = {
 	expectError?: boolean;
 	signal?: AbortSignal;
 	deadline?: AbortSignal;
+	/** Cancels the statement only when it still runs this long after the deadline; the caller never waits */
+	cancelAfterMs?: number;
 	/** The statement can make executions claimable, so its success calls the `onWork` listeners */
 	makesWork?: boolean;
 };
@@ -481,20 +475,31 @@ type ErrorWithOptionalCode = Error & { code?: string; detail?: string };
 
 // Rejects with the deadline's reason when it aborts, and cancels the statement if it is a
 // postgres.js query; a transaction or a callback composing several is only abandoned
-function untilDeadline<T>(pending: Promise<T>, deadline: AbortSignal | undefined): Promise<T> {
+function untilDeadline<T>(
+	pending: Promise<T>,
+	deadline: AbortSignal | undefined,
+	cancelAfterMs = 0,
+): Promise<T> {
 	if (!deadline) return pending;
 	return new Promise<T>((resolve, reject) => {
-		const abort = () => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const cancel = () => {
 			if ("cancel" in pending && typeof pending.cancel === "function") pending.cancel();
+		};
+		const abort = () => {
+			if (cancelAfterMs > 0) timer = setTimeout(cancel, cancelAfterMs);
+			else cancel();
 			reject(deadline.reason);
 		};
 		deadline.addEventListener("abort", abort, { once: true });
 		pending.then(
 			(value) => {
+				clearTimeout(timer);
 				deadline.removeEventListener("abort", abort);
 				resolve(value);
 			},
 			(error: unknown) => {
+				clearTimeout(timer);
 				deadline.removeEventListener("abort", abort);
 				reject(error);
 			},
@@ -507,6 +512,16 @@ function isParsedOptions(options: object): options is postgres.Options<{}> {
 	return "shared" in options;
 }
 
+// postgres.js 3 keeps `max` from the URL or PGMAX a string, which gives one connection
+function openPool(connectionString: string): Sql {
+	const sql = postgres(connectionString);
+	const options: object = sql.options;
+	assert.ok(isParsedOptions(options));
+	const max = Number(options.max);
+	// No connection is open yet, so the first instance needs no end(). A size of 0 would hang
+	return Number.isInteger(max) && max > 0 ? postgres({ ...options, max }) : sql;
+}
+
 export type SetFakeTimeArgs = {
 	date: Date;
 };
@@ -517,15 +532,13 @@ export class DatabaseClient {
 	private readonly ownsSql: boolean;
 	private readonly logger: Logger;
 	private readonly workListeners = new Set<() => void>();
-	/** By queue: how many more settlements look their results up by id, after a slow one */
-	private readonly settleById = new Map<string, number>();
 
 	constructor(options: DatabaseClientOptions) {
 		if ("sql" in options && options.sql) {
 			this.sql = options.sql;
 			this.ownsSql = options.ownsSql || false;
 		} else if ("connectionString" in options && options.connectionString) {
-			this.sql = postgres(options.connectionString);
+			this.sql = openPool(options.connectionString);
 			this.ownsSql = true;
 		} else {
 			throw new Error(
@@ -576,7 +589,11 @@ export class DatabaseClient {
 		while (true) {
 			try {
 				options?.deadline?.throwIfAborted();
-				const result = await untilDeadline(callback(this.sql), options?.deadline);
+				const result = await untilDeadline(
+					callback(this.sql),
+					options?.deadline,
+					options?.cancelAfterMs,
+				);
 				if (options?.makesWork) for (const listener of this.workListeners) listener();
 				return result;
 			} catch (error) {
@@ -869,9 +886,14 @@ export class DatabaseClient {
 
 	// Without a signal a claim is never retried: one whose response was lost may have committed.
 	// The next poll claims again, and the heartbeat releases the orphaned claim.
-	async getExecutions(args: GetExecutionsArgs): Promise<ClaimResult> {
+	/** Never retried: a failed claim is followed by the next one */
+	async getExecutions(
+		args: GetExecutionsArgs,
+		opts?: Pick<QueryMethodOptions, "deadline">,
+	): Promise<ClaimResult> {
 		const [result] = await this.query(() => this.builder.buildGetExecutions(args), {
 			label: "getExecutions",
+			...opts,
 		});
 		return result;
 	}
@@ -897,6 +919,8 @@ export class DatabaseClient {
 		const rows = await this.query(() => this.builder.buildGetExecutionResult(args), {
 			label: "getExecutionResult",
 			deadline: opts?.signal,
+			// A cancel that arrives after this short read ended would hit the connection's next statement
+			cancelAfterMs: 1000,
 			...opts,
 		});
 		return rows[0] || null;
@@ -943,39 +967,27 @@ export class DatabaseClient {
 		return row?.count || 0;
 	}
 
-	/**
-	 * Settles with a cached plan, which reads the rows of the orchestrator through an index. That
-	 * takes quadratic time for a large batch, and any batch is slow while an old snapshot keeps the
-	 * index entries of settled rows, or when the plan was cached while the queue was (nearly) empty.
-	 * Large batches, and the settlements after a slow one, look results up by id with a new plan,
-	 * which costs a few milliseconds of planning.
-	 */
 	async returnExecutions(args: ReturnExecutionsArgs, opts?: QueryMethodOptions): Promise<void> {
-		const remaining = this.settleById.get(args.queueName) || 0;
-		const byId = remaining > 0 || args.results.length >= SETTLE_BY_ID_BATCH_SIZE;
 		// A query runs once, so every attempt builds a new one; returned as is, so a deadline cancels it
-		const rows = await this.query<{ ms: number }[] | void>(
-			() => {
-				const query = this.builder.buildReturnExecutions({ ...args, byId });
-				if (!query) return Promise.resolve();
-				return byId ? unprepared(query) : query;
-			},
-			{ label: "returnExecutions", makesWork: true, ...opts },
-		);
-		if (remaining > 0) this.settleById.set(args.queueName, remaining - 1);
-		else if (!byId && (rows?.[0]?.ms || 0) > SLOW_SETTLEMENT_MS) {
-			this.settleById.set(args.queueName, SETTLE_BY_ID_AFTER_SLOW);
-		}
+		await this.query(() => this.builder.buildReturnExecutions(args) || Promise.resolve(), {
+			label: "returnExecutions",
+			makesWork: true,
+			...opts,
+		});
 	}
 
-	async removeExecutions(args: RemoveExecutionsArgs, opts?: QueryMethodOptions): Promise<boolean> {
+	/** Removes one batch; while `hasMore`, pass its `upTo` as `from` of the next */
+	async removeExecutions(
+		args: RemoveExecutionsArgs,
+		opts?: QueryMethodOptions,
+	): Promise<{ hasMore: boolean; upTo: string | null }> {
 		const result = await this.query(() => this.builder.buildRemoveExecutions(args), {
 			label: "removeExecutions",
 			...opts,
 		});
 
-		const deletedCount = result[0]?.deleted_count ?? 0;
-		return deletedCount >= args.batchSize;
+		const deletedCount = result[0]?.deleted_count || 0;
+		return { hasMore: deletedCount >= args.batchSize, upTo: result[0]?.up_to || null };
 	}
 
 	// Fails the claimed executions through settlement, like a worker would, so they dead-letter,
@@ -1085,6 +1097,20 @@ export class DatabaseClient {
 			return undefined;
 		}
 		return rows[0].result;
+	}
+
+	/** The steps saved after one, in saved order; null when the execution has too many to scan */
+	async listSteps(args: ListStepsArgs, opts?: QueryMethodOptions): Promise<SavedStep[] | null> {
+		const [row] = await this.query(() => this.builder.buildListSteps(args), {
+			label: "listSteps",
+			...opts,
+		});
+		return row.steps;
+	}
+
+	/** Those of `keys` that exist, in their order */
+	async loadSteps(args: LoadStepsArgs, opts?: QueryMethodOptions): Promise<LoadedStep[]> {
+		return this.query(() => this.builder.buildLoadSteps(args), { label: "loadSteps", ...opts });
 	}
 
 	async countSteps(args: CountStepsArgs, opts?: QueryMethodOptions): Promise<number> {

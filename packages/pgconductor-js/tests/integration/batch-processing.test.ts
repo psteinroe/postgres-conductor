@@ -26,6 +26,16 @@ describe("Batch Processing", () => {
 		await pool?.destroy();
 	});
 
+	// Once every execution of the task ended, no attempt can follow
+	const allEnded = (db: TestDatabase, taskKeys: string[], count: number) =>
+		waitForCondition(async () => {
+			const [row] = await db.sql<{ ended: number }[]>`
+				select count(*)::int as ended from pgconductor._private_executions
+				where task_key = any(${taskKeys}) and (completed_at is not null or failed_at is not null)
+			`;
+			return row?.ended === count;
+		});
+
 	test("executes void batch task - all succeed together", async () => {
 		const db = await pool.child();
 		databases.push(db);
@@ -74,7 +84,7 @@ describe("Batch Processing", () => {
 			conductor.invoke({ name: "batch-void" }, { value: 5 }),
 		]);
 
-		await new Promise((r) => setTimeout(r, 3000));
+		await allEnded(db, ["batch-void"], 5);
 
 		await orchestrator.stop();
 
@@ -132,7 +142,7 @@ describe("Batch Processing", () => {
 			conductor.invoke({ name: "batch-returns" }, { value: 10 }),
 		]);
 
-		await new Promise((r) => setTimeout(r, 2000));
+		await allEnded(db, ["batch-returns"], 2);
 
 		await orchestrator.stop();
 
@@ -185,7 +195,7 @@ describe("Batch Processing", () => {
 			conductor.invoke({ name: "batch-sleep" }, { value: 2 }),
 		]);
 
-		await new Promise((r) => setTimeout(r, 3000));
+		await allEnded(db, ["batch-sleep"], 2);
 
 		await orchestrator.stop();
 
@@ -219,7 +229,8 @@ describe("Batch Processing", () => {
 		const batchTask = conductor.createTask(
 			{
 				name: "batch-sleep-mixed",
-				batch: { size: 2, timeoutMs: 10 },
+				// The two executions arrive in separate claims, which can be far apart on a slow machine
+				batch: { size: 2, timeoutMs: 1000 },
 			},
 			{ invocable: true },
 			async (events, ctx) => {
@@ -303,7 +314,7 @@ describe("Batch Processing", () => {
 			conductor.invoke({ name: "batch-fail" }, { value: 2 }),
 		]);
 
-		await new Promise((r) => setTimeout(r, 2000));
+		await allEnded(db, ["batch-fail"], 2);
 
 		await orchestrator.stop();
 
@@ -375,7 +386,7 @@ describe("Batch Processing", () => {
 			conductor.invoke({ name: "normal" }, { value: 4 }),
 		]);
 
-		await new Promise((r) => setTimeout(r, 3000));
+		await allEnded(db, ["batched", "normal"], 4);
 
 		await orchestrator.stop();
 
@@ -451,7 +462,7 @@ describe("Batch Processing", () => {
 		const batchTask = conductor.createTask(
 			{
 				name: "batch-single",
-				batch: { size: 10, timeoutMs: 10000 }, // Large batch size and timeout
+				batch: { size: 10, timeoutMs: 100 }, // Large batch size, which only the timeout ends
 			},
 			{ invocable: true },
 			async (events, ctx) => {
@@ -476,6 +487,53 @@ describe("Batch Processing", () => {
 
 		expect(executed).toBe(true);
 	}, 30000);
+
+	test("a drain does not wait out the timeout of a batch nothing can fill", async () => {
+		const db = await pool.child();
+		databases.push(db);
+
+		const fill = defineTask({ name: "batch-fill", payload: z.object({ value: z.number() }) });
+		const feeder = defineTask({ name: "feeder", payload: z.object({}) });
+
+		const conductor = Conductor.create({
+			sql: db.sql,
+			tasks: TaskSchemas.fromSchema([fill, feeder]),
+			context: {},
+		});
+
+		const batches: number[][] = [];
+		const fillTask = conductor.createTask(
+			{ name: "batch-fill", batch: { size: 10, timeoutMs: 60_000 } },
+			{ invocable: true },
+			async (events) => {
+				batches.push(events.map((event) => event.payload.value).sort());
+			},
+		);
+		// Runs while the first member waits, and adds the second one
+		const feederTask = conductor.createTask(
+			{ name: "feeder" },
+			{ invocable: true },
+			async (_event, ctx) => {
+				await new Promise((resolve) => setTimeout(resolve, 300));
+				await ctx.invoke("second", { name: "batch-fill" }, { value: 2 });
+			},
+		);
+
+		const orchestrator = Orchestrator.create({
+			conductor,
+			tasks: [fillTask, feederTask],
+			defaultWorker: { concurrency: 2, pollIntervalMs: 50, flushIntervalMs: 50 },
+		});
+
+		await conductor.ensureInstalled();
+		await conductor.invoke({ name: "batch-fill" }, { value: 1 });
+		await conductor.invoke({ name: "feeder" }, {});
+
+		await orchestrator.drain();
+
+		// One batch: the drain waited for the feeder, which could still add a member
+		expect(batches).toEqual([[1, 2]]);
+	}, 20_000);
 
 	test("fails cancelled executions claimed alongside active ones", async () => {
 		const db = await pool.child();

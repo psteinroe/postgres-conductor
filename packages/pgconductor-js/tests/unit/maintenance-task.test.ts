@@ -11,12 +11,19 @@ test.each(["failUnregisteredExecutions", "removeExecutions"] as const)(
 		const db = new MockDatabaseClient();
 		const controller = new AbortController();
 		let batches = 0;
-		db[method].mockImplementation(async () => {
+		const nextBatch = () => {
 			batches++;
 			if (batches === 3) controller.abort();
 			// Without the check the loop would never end
 			if (batches > 10) throw new Error("kept going after the abort");
+		};
+		db.failUnregisteredExecutions.mockImplementation(async () => {
+			nextBatch();
 			return true;
+		});
+		db.removeExecutions.mockImplementation(async () => {
+			nextBatch();
+			return { hasMore: true, upTo: null };
 		});
 		const task = createMaintenanceTask("default");
 		const tasks = new Map<string, AnyTask>([

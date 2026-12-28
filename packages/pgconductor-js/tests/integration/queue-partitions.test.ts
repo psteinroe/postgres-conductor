@@ -3,6 +3,7 @@ import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { defineEvent } from "../../src/event-definition";
 import { Orchestrator } from "../../src/orchestrator";
+import { QueryBuilder } from "../../src/query-builder";
 import { TaskSchemas } from "../../src/schemas";
 import { defineTask } from "../../src/task-definition";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
@@ -70,8 +71,8 @@ describe("queue partitions", () => {
 		await executeOnEachQueue(db, [`${prefix}-first`, `${prefix}-second`]);
 	}, 30_000);
 
-	// settlement inlines the queue name as a literal
-	test("settles executions of queues whose names need quoting", async () => {
+	// claims and settlement inline the queue name as a literal
+	test("claims and settles executions of queues whose names need quoting", async () => {
 		const db = await pool.child();
 		databases.push(db);
 		const queues = ["it's", "back\\'slash"];
@@ -82,6 +83,35 @@ describe("queue partitions", () => {
 			select queue from pgconductor._private_executions where completed_at is not null
 		`;
 		expect(rows.map((row) => row.queue).toSorted()).toEqual(queues.toSorted());
+	}, 30_000);
+
+	test("a cached claim plan covers only the partition of its queue", async () => {
+		const db = await pool.child();
+		databases.push(db);
+		await executeOnEachQueue(db, ["first", "second"]);
+		const orchestratorId = await db.registerOrchestrator();
+
+		// A plan locks every partition it covers, also those it prunes when it runs
+		const locked = await db.sql.begin(async (tx) => {
+			await tx`set local plan_cache_mode = force_generic_plan`;
+			await new QueryBuilder(tx).buildGetExecutions({
+				orchestratorId,
+				queueName: "first",
+				batchSize: 1,
+				taskKeys: ["work"],
+				held: { ids: [], generation: 1 },
+			});
+			return await tx<{ partition: string }[]>`
+				select distinct c.relname as partition
+				from pg_locks l
+				join pg_class c on c.oid = l.relation
+				where l.pid = pg_backend_pid() and c.relkind = 'r' and c.relname like 'executions\\_%'
+			`;
+		});
+
+		expect(locked.map((row) => row.partition)).toEqual([
+			expect.stringMatching(/^executions_first_/),
+		]);
 	}, 30_000);
 
 	test("drop_queue drops only the partition of the given queue", async () => {
