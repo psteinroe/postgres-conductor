@@ -171,7 +171,10 @@ export type ScheduleNextCronExecutionArgs = {
 };
 
 /** What a poll for an execution's result reads; `error` only once the execution failed */
-export type ExecutionResultInfo = Pick<ExecutionInfo, "status" | "result" | "error">;
+export type ExecutionResultInfo = Pick<
+	ExecutionInfo,
+	"taskKey" | "queue" | "status" | "result" | "error"
+>;
 
 /** An execution by id (of `task` when given), the open one holding `key`, or the one with `dedupeKey` */
 export type GetExecutionArgs =
@@ -1650,7 +1653,7 @@ export class QueryBuilder {
 	 */
 	buildGetExecutionResult(args: GetExecutionArgs): PendingQuery<ExecutionResultInfo[]> {
 		return this.sql<ExecutionResultInfo[]>`
-			select ${this.executionStatus()}, result,
+			select task_key as "taskKey", queue, ${this.executionStatus()}, result,
 				case when failed_at is not null then last_error end as error
 			from pgconductor._private_executions
 			where ${this.executionLookup(args)}

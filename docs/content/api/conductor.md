@@ -450,13 +450,15 @@ const result = await conductor.waitForResult(
   executionId,
   {
     timeout?: DurationInput,  // milliseconds or a string such as "30s"; rejects with a TimeoutError
-    pollIntervalMs?: number,  // default: 1000
+    pollIntervalMs?: number,  // fixed delay between reads; default: grows from 20 to 1000
     signal?: AbortSignal,     // rejects with the abort reason
   },
 );
 ```
 
-Resolves with the return value of a completed execution. The timeout also cancels a read in flight, so a blocked database cannot delay the rejection, and `timeout: 0` rejects at once. Rejects with the error message if the execution failed or was cancelled, and rejects if the execution does not exist. The result is only available while the execution exists: with `removeOnComplete: true` the execution is removed when it completes, so `waitForResult` rejects with a not found error.
+Resolves with the return value of a completed execution. The timeout does not wait for a read in flight, so a blocked database cannot delay the rejection (a read still running a second later is cancelled), and `timeout: 0` rejects at once. Rejects with the error message if the execution failed or was cancelled, and rejects if the execution does not exist. The result is only available while the execution exists: with `removeOnComplete: true` the execution is removed when it completes, so `waitForResult` rejects with a not found error.
+
+By default the delay between reads starts at 20 ms and grows with the time already waited, up to one second, so a short task's result arrives soon after it finished and a long task costs about one read per second. The task still starts only when its worker polls (`pollIntervalMs` of the worker, one second by default). Set `pollIntervalMs` here to read at a fixed interval instead.
 
 Inside a task, use [`ctx.waitForResult()`](task-context.md#ctxwaitforresult) instead: it suspends the task rather than polling and returns failures and cancellations as values.
 
