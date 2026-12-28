@@ -9,7 +9,7 @@ import { TaskSchemas } from "../../src/schemas";
 import { Deferred } from "../../src/lib/deferred";
 import { DefaultLogger } from "../../src/lib/logger";
 import { MigrationStore } from "../../src/migration-store";
-import type { GetExecutionsArgs } from "../../src/query-builder";
+import { QueryBuilder, type GetExecutionsArgs } from "../../src/query-builder";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { waitForCondition } from "../test-utils";
 

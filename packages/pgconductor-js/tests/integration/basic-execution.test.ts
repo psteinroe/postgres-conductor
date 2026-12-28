@@ -27,7 +27,8 @@ describe("Basic Task Execution", () => {
 	});
 
 	test("executes a simple task end-to-end", async () => {
-		const db = await pool.child();
+		// Starting the orchestrator installs the schema
+		const db = await pool.child({ installed: false });
 		databases.push(db);
 
 		const taskDefinitions = defineTask({
@@ -76,7 +77,13 @@ describe("Basic Task Execution", () => {
 			},
 		);
 
-		await waitForSettled(db.sql, [id]);
+		await waitForCondition(async () => {
+			const rows = await db.sql`
+				select id from pgconductor._private_executions
+				where id = ${id}::uuid and completed_at is not null
+			`;
+			return rows.length === 1;
+		});
 
 		await orchestrator.stop();
 

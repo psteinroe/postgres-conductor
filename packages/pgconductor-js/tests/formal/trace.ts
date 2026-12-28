@@ -2,7 +2,7 @@
 // `everystate conform` that it is a behaviour of the model (formal/README.md, "Conformance and
 // replay").
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +11,32 @@ import type { JsonValue } from "./values";
 
 const FORMAL_ROOT = fileURLToPath(new URL("../../../../formal/", import.meta.url));
 const INSTALLED = fileURLToPath(new URL("../../node_modules/.bin/everystate", import.meta.url));
+
+const NATIVE = fileURLToPath(
+	new URL(
+		`../../node_modules/everystate/native/${process.platform}-${process.arch}/everystate`,
+		import.meta.url,
+	),
+);
+
+function isExecutable(path: string): boolean {
+	try {
+		accessSync(path, constants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The installed everystate and the arguments before its own. Its bin starts Node only to run the
+ * platform's native binary, which takes longer than most checks, so that binary runs directly
+ */
+function command(): [string, string[]] {
+	if (!process.env.EVERYSTATE_BINARY && isExecutable(NATIVE)) return [NATIVE, []];
+	if (existsSync(INSTALLED)) return [INSTALLED, []];
+	return ["npx", ["-y", `everystate@${process.env.EVERYSTATE_VERSION || "0.4.6"}`]];
+}
 
 /** The directory of a model in formal/, e.g. `formal/signals` for "signals" */
 export function modelDir(model: string): string {
@@ -24,10 +50,8 @@ export type EverystateRun = { status: number; stdout: string; stderr: string };
  * else npx with EVERYSTATE_VERSION (like formal/verify.sh)
  */
 export function everystate(model: string, args: string[]): EverystateRun {
-	const [command, prefix] = existsSync(INSTALLED)
-		? [INSTALLED, []]
-		: ["npx", ["-y", `everystate@${process.env.EVERYSTATE_VERSION || "0.4.6"}`]];
-	const result = spawnSync(command, [...prefix, ...args], {
+	const [file, prefix] = command();
+	const result = spawnSync(file, [...prefix, ...args], {
 		cwd: modelDir(model),
 		encoding: "utf8",
 		maxBuffer: 64 * 1024 * 1024,
@@ -135,7 +159,7 @@ export type ConformOptions<S> = {
 export type ConformResult = {
 	/** 0 conforms, 20 does not, 12 the run breaks an invariant (see everystate conform -help) */
 	status: number;
-	/** the human report; reading it runs everystate again, so only a failure should */
+	/** the human report; reading it runs the check again, so only a failure should */
 	readonly output: string;
 	/** the -json result, null when everystate printed none */
 	json: ConformJson | null;
@@ -178,6 +202,7 @@ export function conform<S>(options: ConformOptions<S>): ConformResult {
 	const json = everystate(options.model, [...args, "-json", options.spec]);
 	return {
 		status: json.status,
+		// a check can take 30s, and everystate prints either the JSON or the report
 		get output() {
 			const text = everystate(options.model, [...args, options.spec]);
 			return `${text.stdout}${text.stderr}`;
@@ -188,9 +213,8 @@ export function conform<S>(options: ConformOptions<S>): ConformResult {
 }
 
 function expectStatus(result: ConformResult, status: number): void {
-	const message =
-		result.status === status ? result.tracePath : `${result.tracePath}\n${result.output}`;
-	expect(result.status, message).toBe(status);
+	const report = result.status === status ? "" : `${result.tracePath}\n${result.output}`;
+	expect(result.status, report).toBe(status);
 }
 
 /** Asserts that a trace conforms, printing everystate's report and the trace path otherwise */

@@ -7,6 +7,7 @@ import { TestDatabasePool } from "../fixtures/test-database";
 import type { TestDatabase } from "../fixtures/test-database";
 import { TaskSchemas } from "../../src/schemas";
 import { Deferred } from "../../src/lib/deferred";
+import { waitForCondition } from "../test-utils";
 
 describe("Step Support", () => {
 	let pool: TestDatabasePool;

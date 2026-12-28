@@ -512,7 +512,9 @@ describe("ctx.waitForResult and execution branches (Postgres integration)", () =
 			orchestratorCount: 2,
 		});
 
-		const ids = Array.from({ length: 10 }, (_, index) => String(index));
+		// Fewer than the 2 * 4 slots: work holds its slot until release, so with a work handler in every
+		// slot a waiter invoked late would never start
+		const ids = Array.from({ length: 7 }, (_, index) => String(index));
 		const waiters = new Map<string, string>();
 		for (const id of ids) {
 			waiters.set(id, await conductor.invoke({ name: "waiter" }, { id }));

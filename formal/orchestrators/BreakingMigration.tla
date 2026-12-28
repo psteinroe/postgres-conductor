@@ -150,7 +150,8 @@ LoseRegisterReply(o) ==
   /\ UNCHANGED <<row, shut, regReply, deadRows, restarts, mphase, locked, migrated, lateClaim>>
 
 \* buildGetExecutions: claim_clock locks the owner row (for key share), which
-\* does not conflict with the share lock; no row, no claim.
+\* does not conflict with the share lock; no row, no claim. A poll with nothing to claim
+\* or release takes no lock and changes nothing, so it is no step.
 Claim(o) ==
   /\ phase[o] \in {"running", "draining"} /\ row[o]
   /\ lateClaim' = (lateClaim \/ migrated)

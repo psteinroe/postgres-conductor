@@ -32,7 +32,7 @@ const conductor = Conductor.create({
 - `middleware`: (optional) Functions that run around every attempt of a non-batch task and can add to `ctx` (see [Middleware](../crafting-tasks/custom-context.md#middleware))
 - `logger`: (optional) Custom logger implementation
 - `events`: (optional) Array of event definitions from `defineEvent()` for typed custom events
-- `eventRetention`: (optional) How long emitted events are kept after dispatch, as a [retention policy](../crafting-tasks/retention.md); default `{ days: 1 }`. It bounds what [`conductor.listEvents()`](#conductorlistevents) reads and how long `dedupe_key`s are remembered
+- `eventRetention`: (optional) How long emitted events are kept after dispatch, as a [retention policy](../crafting-tasks/retention.md); default `{ days: 1 }`. It bounds what [`conductor.listEvents()`](#conductorlistevents) reads and how long `dedupe_key`s are remembered. `true` removes an event when its dispatch completes, and the next daily maintenance permanently removes the ones dispatched before
 - `metadata`: (optional) Standard Schema that types and validates execution metadata (see [Execution Metadata](../crafting-tasks/execution-metadata.md))
 - `clock`: (optional) Object with `now(): Date` that workers use instead of the system clock for cron schedules and time windows, still corrected to database time. Tests pass `createTestClock(sql)` (see [Testing](../crafting-tasks/testing.md))
 - `telemetry`: (optional) `false` disables OpenTelemetry spans and trace context propagation. Enabled by default, using the globally registered provider
@@ -57,6 +57,8 @@ const conductor = Conductor.create({
 
 With `connectionString`, the Conductor owns the connection pool. Call [`conductor.close()`](#conductorclose) when you are done with it. A `sql` instance you pass in stays yours to close.
 
+If your app opens transactions on a `sql` instance it shares with Postgres Conductor, read [Invoking in a Transaction](#invoking-in-a-transaction): calling the conductor inside them can hang under load.
+
 ## conductor.createTask()
 
 Register a task handler:
@@ -79,8 +81,8 @@ const task = conductor.createTask(
   timeoutMs?: number;                     // Fail an attempt that runs longer (default: none)
   concurrency?: number;                   // Max concurrent executions (default: unlimited)
   window?: [string, string];              // Time window (e.g., ["09:00", "17:00"])
-  removeOnComplete?: boolean | { days: number };  // Retention policy (true: at the next maintenance run)
-  removeOnFail?: boolean | { days: number };      // Retention policy
+  removeOnComplete?: boolean | { days: number };  // Remove completed executions (default: false, kept forever; true: when they complete, older ones by maintenance)
+  removeOnFail?: boolean | { days: number };      // Remove failed executions (default: false, kept forever; true: when they fail, older ones and orphaned children by maintenance)
   batch?: { size: number; timeoutMs: number };  // Batch processing config
   deadLetter?: { queue: string; task?: Task };    // Final-failure destination
 }
@@ -169,6 +171,39 @@ const ids = await conductor.invoke(
 
 Returns one ID per item, in the order of the items: `ids[i]` belongs to the `i`th item, and is `null` for an item whose `throttle` found its slot taken.
 
+### Invoking in a Transaction
+
+To invoke a task only if your transaction commits, create a conductor on the transaction's own `sql`:
+
+```typescript
+await sql.begin(async (tx) => {
+  await tx`insert into orders ${tx(order)}`;
+
+  const txConductor = Conductor.create({ sql: tx, tasks, context: {} });
+  await txConductor.invoke({ name: "send-receipt" }, { orderId: order.id });
+});
+```
+
+The invocation commits and rolls back with the transaction. [`emit()`](#conductoremit) (pass `events` too) and [`signalWithStart()`](#conductorsignalwithstart) work the same way. Use such a conductor only inside its transaction, and not for an orchestrator. Keep the transaction short: another `signalWithStart()` for the same key waits until it ends.
+
+**Don't call a conductor that shares the pool inside `sql.begin()`.** The call is not part of the transaction, and it needs a second connection from the pool:
+
+```typescript
+// ❌ Can hang for good
+await sql.begin(async (tx) => {
+  await tx`insert into orders ${tx(order)}`;
+  await conductor.invoke({ name: "send-receipt" }, { orderId: order.id });
+});
+```
+
+Once as many transactions are open as the pool has connections (10 by default), each waits for a connection that only another can free. The same happens in a handler that calls `ctx.step()` or another `ctx` method inside `sql.begin()`, and then `orchestrator.stop()` hangs too. To avoid it:
+
+- **In requests**, use a conductor on `tx`, as above, or invoke after the transaction.
+- **In handlers**, put the transaction inside the step: `ctx.step("save", () => sql.begin((tx) => saveAll(tx, data)))`.
+- **If you must nest them**, give Postgres Conductor its own pool through `connectionString`, or make the shared pool larger than the worker's `concurrency` plus all other transactions open at once.
+
+An own pool also keeps `invoke()` from waiting behind your app's slow queries. With it, a call inside `sql.begin()` does not hang, but it still commits on its own.
+
 ## conductor.createWorker()
 
 Create a custom worker for a queue:
@@ -178,8 +213,9 @@ const worker = conductor.createWorker({
   queue: "queue-name",
   tasks: [task1, task2],
   config: {
-    concurrency?: number,
+    concurrency?: number,       // default: 1
     pollIntervalMs?: number,
+    idlePollIntervalMs?: number,
     flushIntervalMs?: number,
     fetchBatchSize?: number,
   },
@@ -414,13 +450,15 @@ const result = await conductor.waitForResult(
   executionId,
   {
     timeout?: DurationInput,  // milliseconds or a string such as "30s"; rejects with a TimeoutError
-    pollIntervalMs?: number,  // default: 1000
+    pollIntervalMs?: number,  // fixed delay between reads; default: grows from 20 to 1000
     signal?: AbortSignal,     // rejects with the abort reason
   },
 );
 ```
 
-Resolves with the return value of a completed execution. The timeout also cancels a read in flight, so a blocked database cannot delay the rejection, and `timeout: 0` rejects at once. Rejects with the error message if the execution failed or was cancelled, and rejects if the execution does not exist. The result is only available while the execution exists: with `removeOnComplete: true` the execution is removed when it completes, so `waitForResult` rejects with a not found error.
+Resolves with the return value of a completed execution. The timeout does not wait for a read in flight, so a blocked database cannot delay the rejection (a read still running a second later is cancelled), and `timeout: 0` rejects at once. Rejects with the error message if the execution failed or was cancelled, and rejects if the execution does not exist. The result is only available while the execution exists: with `removeOnComplete: true` the execution is removed when it completes, so `waitForResult` rejects with a not found error.
+
+By default the delay between reads starts at 20 ms and grows with the time already waited, up to one second, so a short task's result arrives soon after it finished and a long task costs about one read per second. The task still starts only when its worker polls (`pollIntervalMs` of the worker, one second by default). Set `pollIntervalMs` here to read at a fixed interval instead.
 
 Inside a task, use [`ctx.waitForResult()`](task-context.md#ctxwaitforresult) instead: it suspends the task rather than polling and returns failures and cancellations as values.
 

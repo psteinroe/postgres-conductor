@@ -304,10 +304,10 @@ describe("event triggers", () => {
 
 	test("filterable event fields must contain scalar values", () => {
 		if (false) {
-			// @ts-expect-error Object-valued payload fields cannot be filterable.
 			defineEvent({
 				name: "user.metadata",
 				payload: z.object({ userId: z.string(), metadata: z.object({ source: z.string() }) }),
+				// @ts-expect-error Object-valued payload fields cannot be filterable.
 				filterable: ["metadata"],
 			});
 		}
