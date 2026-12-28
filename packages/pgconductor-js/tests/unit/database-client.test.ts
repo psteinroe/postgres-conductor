@@ -1,4 +1,4 @@
-import { test, expect, describe, vi } from "vitest";
+import { afterEach, test, expect, describe, vi } from "vitest";
 import { DatabaseClient } from "../../src/database-client";
 import type { Sql } from "postgres";
 
@@ -65,6 +65,34 @@ describe("DatabaseClient retry behavior", () => {
 		expect(result).toEqual({ id: "test-id", started: false });
 		expect(attemptCount).toBe(3);
 	}, 10000);
+
+	test("keeps retrying every few seconds however long an outage lasts", async () => {
+		vi.useFakeTimers();
+		const random = vi.spyOn(Math, "random").mockReturnValue(1);
+		try {
+			const attempts: number[] = [];
+			const db = new DatabaseClient({
+				sql: createMockSql(() => {
+					attempts.push(Date.now());
+					throw Object.assign(new Error("Connection refused"), { code: "ECONNREFUSED" });
+				}),
+				logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+			});
+			const controller = new AbortController();
+			const result = db.startExecution(start, { signal: controller.signal }).catch(() => {});
+			await vi.advanceTimersByTimeAsync(10 * 60_000);
+			controller.abort();
+			await result;
+
+			const waits = attempts.slice(1).map((at, i) => at - (attempts[i] || 0));
+			// The first retries come fast, the later ones at most 5 s apart plus jitter
+			expect(waits[0]).toBe(150);
+			expect(Math.max(...waits)).toBe(7_500);
+		} finally {
+			random.mockRestore();
+			vi.useRealTimers();
+		}
+	});
 
 	test("fails fast on retryable errors when no signal provided", async () => {
 		let attemptCount = 0;
@@ -308,6 +336,41 @@ describe("DatabaseClient retry behavior", () => {
 		expect(attemptCount).toBe(1);
 	});
 
+	test.each([
+		{ endsAfterMs: 5, cancels: 0 },
+		{ endsAfterMs: 60_000, cancels: 1 },
+	])(
+		"a timed-out result read that takes $endsAfterMs ms is cancelled $cancels times",
+		async ({ endsAfterMs, cancels }) => {
+			vi.useFakeTimers();
+			try {
+				const cancel = vi.fn();
+				const mockSql = createMockSql(() =>
+					Object.assign(new Promise<object[]>((resolve) => setTimeout(resolve, endsAfterMs, [])), {
+						cancel,
+					}),
+				);
+				const db = new DatabaseClient({
+					sql: mockSql,
+					logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+				});
+				const deadline = new AbortController();
+				const read = db.getExecutionResult(
+					{ executionId: crypto.randomUUID() },
+					{ signal: deadline.signal },
+				);
+				deadline.abort(new Error("deadline"));
+
+				await expect(read).rejects.toThrow("deadline");
+				expect(cancel).not.toHaveBeenCalled();
+				await vi.advanceTimersByTimeAsync(2000);
+				expect(cancel).toHaveBeenCalledTimes(cancels);
+			} finally {
+				vi.useRealTimers();
+			}
+		},
+	);
+
 	test("retries on lock not available", async () => {
 		let attemptCount = 0;
 		const mockSql = createMockSql(() => {
@@ -336,4 +399,50 @@ describe("DatabaseClient retry behavior", () => {
 		expect(result).toEqual({ id: "success-after-lock", started: false });
 		expect(attemptCount).toBe(2);
 	}, 10000);
+});
+
+describe("DatabaseClient pool size", () => {
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	function optionsOf(query: string, pgmax?: string) {
+		vi.stubEnv("PGMAX", pgmax);
+		const db = new DatabaseClient({
+			connectionString: `postgres://user:secret@first:5433,second:5434/app${query}`,
+			logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+		});
+		return db["sql"].options;
+	}
+
+	test.each([
+		{ query: "?max=5", pgmax: undefined, max: 5 },
+		{ query: "", pgmax: "5", max: 5 },
+		{ query: "?max=5", pgmax: "7", max: 5 },
+		{ query: "", pgmax: undefined, max: 10 },
+	])("'$query' with PGMAX=$pgmax gives $max connections", ({ query, pgmax, max }) => {
+		expect(optionsOf(query, pgmax).max).toBe(max);
+	});
+
+	// postgres.js opens Array(max).length connections; none would hang every query
+	test.each(["?max=0", "?max=", "?max=abc"])("'%s' gives one connection", (query) => {
+		expect(Array(optionsOf(query).max)).toHaveLength(1);
+	});
+
+	test("keeps the other options of the URL", () => {
+		expect(
+			optionsOf("?max=5&prepare=false&idle_timeout=20&application_name=app&sslmode=require"),
+		).toMatchObject({
+			host: ["first", "second"],
+			port: [5433, 5434],
+			database: "app",
+			user: "user",
+			pass: "secret",
+			max: 5,
+			prepare: false,
+			idle_timeout: 20,
+			ssl: "require",
+			connection: { application_name: "app" },
+		});
+	});
 });

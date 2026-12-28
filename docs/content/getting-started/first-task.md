@@ -66,6 +66,7 @@ import { Orchestrator } from "pgconductor-js";
 const orchestrator = Orchestrator.create({
   conductor,
   tasks: [greet],
+  defaultWorker: { concurrency: 10 }, // Run up to 10 executions at once (default: 1)
 });
 
 await orchestrator.start();
@@ -73,6 +74,8 @@ console.log(" Worker running. Press Ctrl+C to stop.");
 await orchestrator.stopped;
 await conductor.close();
 ```
+
+Without `concurrency`, the worker runs one execution at a time. See [how to choose it](../api/worker-config.md#concurrency).
 
 ## Invoke the Task
 
@@ -132,6 +135,7 @@ const greet = conductor.createTask(
 const orchestrator = Orchestrator.create({
   conductor,
   tasks: [greet],
+  defaultWorker: { concurrency: 10 }, // Run up to 10 executions at once (default: 1)
 });
 
 await orchestrator.start();
