@@ -234,6 +234,12 @@ export class Task<
 		}
 
 		this.triggers = Array.isArray(triggers) ? triggers : [triggers];
+		for (const trigger of this.triggers) {
+			// It separates the parts of an occurrence's dedupe key
+			if ("cron" in trigger && trigger.name?.includes("::")) {
+				throw new Error("cron trigger name cannot contain '::'");
+			}
+		}
 		this.eventTriggers = compileEventTriggers(this.triggers, eventDefinitions);
 	}
 
