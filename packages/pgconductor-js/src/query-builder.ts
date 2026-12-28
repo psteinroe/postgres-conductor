@@ -188,6 +188,43 @@ export type LoadStepArgs = {
 	key: string;
 };
 
+export type ListStepsArgs = {
+	executionId: string;
+	queue: string;
+	/** Lists the steps saved after this one */
+	after: string;
+	limit: number;
+	/** Lists nothing when the execution has more steps than this */
+	maxScanned: number;
+};
+
+export type SavedStep = {
+	key: string;
+	/** Stored size of the result */
+	bytes: number;
+	compressed: boolean;
+};
+
+export type LoadStepsArgs = {
+	executionId: string;
+	queue: string;
+	/** The first one is always returned, the others while they fit */
+	keys: string[];
+	/** Limit of the json text of the others */
+	maxBytes: number;
+	maxResultBytes: number;
+};
+
+export type LoadedStep = {
+	key: string;
+	/** Null when it is not included */
+	result: Payload | null;
+	/** Stored size, or the size of the json text of a compressed result */
+	bytes: number;
+	/** False when the result did not fit */
+	included: boolean;
+};
+
 export type CountStepsArgs = {
 	executionIds: string[];
 	key: string;
@@ -1810,6 +1847,90 @@ export class QueryBuilder {
 		return this.sql<[{ result: Payload | null }]>`
 			select result from pgconductor._private_steps
 			where execution_id = ${executionId}::uuid and queue = ${queue}::text and key = ${key}::text
+		`;
+	}
+
+	/**
+	 * Keys and stored sizes of the steps saved after `after`, in the order they were saved; null when
+	 * the execution has more than `maxScanned` steps. It reads all of the execution's steps through
+	 * their primary key, but no results.
+	 */
+	buildListSteps({
+		executionId,
+		queue,
+		after,
+		limit,
+		maxScanned,
+	}: ListStepsArgs): PendingQuery<[{ steps: SavedStep[] | null }]> {
+		return this.sql<[{ steps: SavedStep[] | null }]>`
+			with history as materialized (
+				select count(*) as steps from (
+					select 1 from pgconductor._private_steps
+					where execution_id = ${executionId}::uuid
+					limit ${maxScanned}::int + 1
+				) s
+			), listed as (
+				select s.key, s.created_at,
+					coalesce(pg_column_size(s.result), 0) as bytes,
+					pg_column_compression(s.result) is not null as compressed
+				from pgconductor._private_steps s
+				where (select h.steps from history h) <= ${maxScanned}::int
+					and s.execution_id = ${executionId}::uuid and s.queue = ${queue}::text
+					and s.created_at > (
+						select a.created_at from pgconductor._private_steps a
+						where a.execution_id = ${executionId}::uuid and a.key = ${after}::text
+					)
+				order by s.created_at, s.key
+				limit ${limit}::int
+			)
+			select case when (select h.steps from history h) <= ${maxScanned}::int then coalesce((
+				select jsonb_agg(
+					jsonb_build_object('key', l.key, 'bytes', l.bytes, 'compressed', l.compressed)
+					order by l.created_at, l.key
+				)
+				from listed l
+			), '[]'::jsonb) end as steps
+		`;
+	}
+
+	/**
+	 * Several steps in the order of `keys`, each looked up by its primary key. The first one is
+	 * always returned; the others while the json text of them fits in `maxBytes`. The stored size
+	 * stands for it unless the result is compressed: that can hide any size, so it is measured.
+	 */
+	buildLoadSteps({
+		executionId,
+		queue,
+		keys,
+		maxBytes,
+		maxResultBytes,
+	}: LoadStepsArgs): PendingQuery<LoadedStep[]> {
+		return this.sql<LoadedStep[]>`
+			with steps as materialized (
+				select w.n, w.key, s.result,
+					case
+						when w.n = 1 then 0
+						when pg_column_compression(s.result) is null
+							then coalesce(pg_column_size(s.result), 0)
+						else octet_length(s.result::text)
+					end as bytes
+				from unnest(${this.sql.array(keys, 1009)}::text[]) with ordinality w(key, n)
+				-- The limit keeps the planner from joining all steps of the execution
+				cross join lateral (
+					select s.result from pgconductor._private_steps s
+					where s.execution_id = ${executionId}::uuid and s.queue = ${queue}::text
+						and s.key = w.key
+					limit 1
+				) s
+			), sized as (
+				select s.*, s.bytes <= ${maxResultBytes}::int and ${maxBytes}::int >= sum(
+					case when s.bytes <= ${maxResultBytes}::int then s.bytes else 0 end
+				) over (order by s.n) as included
+				from steps s
+			)
+			select key, case when included then result end as result, bytes, included
+			from sized
+			order by n
 		`;
 	}
 

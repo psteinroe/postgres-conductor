@@ -26,6 +26,7 @@ pgconductor/
         │   ├── task-definition.ts    # Standard Schema / type-only task definitions (payload, returns, state, signals)
         │   ├── reads.ts              # Execution, listener and event reads of Conductor and TaskContext
         │   ├── task-context.ts       # Context API (step, sleep, invoke, invokeAndWait, waitForResult, waitForEvent, waitForAny, onSignal)
+        │   ├── step-reader.ts        # Reads an attempt's saved steps, ahead while it replays
         │   ├── signal-inbox.ts       # In-process delivery of signals to ctx.onSignal handlers
         │   ├── permanent-error.ts    # PermanentError: fails an execution without retries
         │   ├── middleware.ts         # Per-attempt middleware types
@@ -233,6 +234,8 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 - If exists, returns cached result
 - If not, executes fn and saves result
 - Claims return `has_steps` (whether the execution has any saved step). Without any, `ctx.step()` skips the read for keys the attempt has not saved yet; a key another writer stored meanwhile still wins, because `saveStep` returns the stored result on conflict. `ctx.invoke()` skips it too, because `startExecution` reads the step again under the row lock. `has_steps` comes from the claim's snapshot and can be stale, so a method whose write does not recheck the step (`invokeAndWait()`, `sleep()`) must read it
+- `TaskContext` reads steps through `StepReader.load()` (`step-reader.ts`), one per attempt. The first 10 steps an attempt finds are read one by one. Then it lists the keys and stored sizes of the steps saved after the last one (`buildListSteps`, up to 2000) and reads those in pages by primary key (`buildLoadSteps`) as the handler asks for them. Listing scans the execution's whole history, so it is refused for more than 500 steps per step found since the last list. A page grows to 4 times what was used of the last one; at most 256 KB of json text is held for steps not asked for, and results over 64 KB are read when asked for. If listing or a page fails, the attempt reads its steps one by one
+- The reader answers from memory only with results it read. A key it does not have is always read from the database, never answered from `has_steps` or the list: other writers store steps during an attempt, and `invokeAndWait()` and `sleep()` do not recheck. A key whose stored value can change must not be read through it
 - A saved result is never recomputed. A step is at least once around `fn`: an attempt that ends after `fn`'s side effect but before the save runs `fn` again, so docs recommend idempotency keys for external side effects
 - Handlers replay from the start on every retry and resume; only memoized operations are skipped
 
