@@ -15,6 +15,7 @@ pgconductor/
 │   ├── 0000000000_migrations.sql     # The migrations ledger
 │   ├── 0000000001_setup.sql          # Core schema, tables, SQL functions, as first released
 │   └── 0000000002_*.sql …            # Each change since: append-only
+├── tools/devenv/                    # Shared Postgres for the integration tests of all checkouts
 └── packages/
     └── pgconductor-js/
         ├── cli/                      # pgconductor CLI (database type generation)
@@ -71,9 +72,17 @@ pnpm test:integration                          # Integration tests only
 pnpm vitest run tests/integration/<file>       # One file
 ```
 
-`vitest.config.ts` has a `unit` and an `integration` project. The integration project's global setup starts one Postgres container (or uses `DATABASE_URL`) and provides its URL to every test file; `TestDatabasePool.create()` reads it with `inject("databaseUrl")`. Files run in parallel on 2 workers, each test in its own database.
+`vitest.config.ts` has a `unit` and an `integration` project. The integration project's global setup finds or starts a Postgres and provides its URL to every test file; `TestDatabasePool.create()` reads it with `inject("databaseUrl")`. Files run in parallel on 2 workers, each test in its own database.
 
-The global setup also installs the schema once into a template database, which `pool.child()` clones, so a test's database has the latest schema from the start and `ensureInstalled()` finds nothing to do. Tests of installing or migrating, or that need a database without the schema, use `pool.child({ installed: false })`. The container runs without durability (`fsync=off`); a server given by `DATABASE_URL` keeps its settings, and the template is dropped from it at the end.
+**Which Postgres** (`tests/global-setup.ts`), the first that applies:
+
+1. `DATABASE_URL`, as in CI
+2. With `devenv` on the PATH: one server per machine and Postgres version, shared by every checkout. `tools/devenv/postgres.sh` starts it on first use, in `~/.local/state/pgconductor/postgres`, and it stops after 15 minutes without a client. `PGCONDUCTOR_POSTGRES=16` (or 17) picks another version than 15, `PGCONDUCTOR_SHARED_POSTGRES=0` turns it off. `psql "$(tools/devenv/postgres.sh)"` connects to it
+3. A `postgres:15` container for this run alone
+
+Each run claims an id (`claimRun()`): its databases are named `pgc_run_<id>_…`, and a session advisory lock shows that the run is alive. A new run drops the databases of runs whose lock is gone, so a killed run leaves nothing behind for long. Tests may share the server with other runs, so they never change server settings or roles and never restart it. They filter `pg_stat_activity` and `pg_locks` by the current database or a pid; a table oid is not enough, because databases cloned from one template have the same ones.
+
+The global setup also installs the schema once into a template database, which `pool.child()` clones, so a test's database has the latest schema from the start and `ensureInstalled()` finds nothing to do. Tests of installing or migrating, or that need a database without the schema, use `pool.child({ installed: false })`. The shared server and the container run without durability (`fsync=off`); a server given by `DATABASE_URL` keeps its settings. Benchmarks (`perf/`) always start a container of their own.
 
 `tests/integration/testing.test.ts` imports `pgconductor-js` and `pgconductor-js/testing` like a consumer (aliased to `src/` in `vitest.config.ts` and `tsconfig.json`) and reads `DATABASE_URL`, which the global setup also sets. `scripts/check-package.sh` runs it against the packed tarball, so it may only use the public API.
 
@@ -84,7 +93,7 @@ CI splits the integration tests of each Postgres version into 3 shards (`--shard
 - Examples: `lib/deferred.test.ts`, `lib/map-concurrent.test.ts`, `clock.test.ts`, `task-event-types.test.ts`
 
 **Integration Tests** (`tests/integration/`)
-- Test end-to-end workflows against a real Postgres (testcontainers, or `DATABASE_URL` if set)
+- Test end-to-end workflows against a real Postgres (see "Which Postgres")
 - Use the `TestDatabasePool` fixture for isolated databases
 - Prefer integration tests over mocks for anything that touches SQL behavior
 
