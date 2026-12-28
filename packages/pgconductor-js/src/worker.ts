@@ -30,6 +30,7 @@ import { coerceError } from "./lib/coerce-error.js";
 import { TypedAbortController } from "./lib/typed-abort-controller.js";
 import { Telemetry } from "./telemetry.js";
 import { noop } from "./lib/noop.js";
+import { StatisticsRefresher } from "./lib/statistics-refresher.js";
 import type { Middleware, MiddlewareResult } from "./middleware.js";
 import { SignalInbox } from "./signal-inbox.js";
 import { isPermanentError } from "./permanent-error.js";
@@ -76,9 +77,6 @@ const MIN_FLUSH_QUIET_MS = 200;
 // How long a worker finds and hears of no work before it polls every idlePollIntervalMs. Shorter, and
 // work that alternates between two processes would wait for the long interval at every hop.
 const IDLE_AFTER_MS = 30_000;
-
-// Least time between two refreshes of a partition's statistics by one worker
-const STATISTICS_REFRESH_INTERVAL_MS = 1000;
 
 function taskEventFor(execution: Execution): { name: string; payload?: unknown; id?: string } {
 	if (execution.cron_expression) {
@@ -471,30 +469,7 @@ export class Worker<
 			this.held.size === 0 &&
 			Date.now() - quietSince >= IDLE_AFTER_MS;
 
-		// A burst into a small queue leaves every connection with plans made for a tiny table, which
-		// scan all of it, until autovacuum analyzes it about a minute later. The worker does so at once,
-		// next to its claims. A burst analyzed before it committed counts no rows ("sparse"), so a full
-		// claim afterwards repeats it once.
-		let refreshing = Promise.resolve();
-		let isRefreshing = false;
-		let refreshedAt = 0;
-		let mayRepeat = false;
-		const refreshStatistics = (
-			{ partition, reason }: { partition: string; reason: "grown" | "sparse" },
-			claimWasFull: boolean,
-		) => {
-			if (isRefreshing || Date.now() - refreshedAt < STATISTICS_REFRESH_INTERVAL_MS) return;
-			if (reason === "sparse" && !(mayRepeat && claimWasFull)) return;
-			mayRepeat = reason === "grown";
-			isRefreshing = true;
-			refreshing = this.db
-				.analyzePartition(partition, { deadline: this.signal })
-				.catch(noop) // logged by the client; claims work without it
-				.finally(() => {
-					isRefreshing = false;
-					refreshedAt = Date.now();
-				});
-		};
+		const statistics = new StatisticsRefresher(this.db, this.signal);
 
 		// When the last claim statement went out; every claim also polls the running executions
 		let lastPollAt = 0;
@@ -516,10 +491,8 @@ export class Worker<
 				held: { ids: [...this.held.keys()], generation: ++this.claimGeneration },
 				dueWithinMs,
 			});
-			const { executions, signals, cancelled, due_in_ms, stale_statistics } = claimed;
-			if (stale_statistics) {
-				refreshStatistics(stale_statistics, batchSize > 0 && executions.length >= batchSize);
-			}
+			statistics.afterClaim(claimed, batchSize);
+			const { executions, signals, cancelled, due_in_ms } = claimed;
 			if (executions.length > 0) quietSince = Date.now();
 			for (const id of cancelled) this._running.get(id)?.controller.abort({ reason: "cancelled" });
 			for (const stored of signals) this._running.get(stored.execution_id)?.inbox?.push(stored);
@@ -614,7 +587,7 @@ export class Worker<
 
 		removeListener();
 		queue.close();
-		await refreshing;
+		await statistics.finished();
 	}
 
 	// --- Stage 2: Execute tasks concurrently ---
