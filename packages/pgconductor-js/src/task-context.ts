@@ -52,6 +52,7 @@ import {
 } from "./event-definition.js";
 import { compileEventFilter, compileListens, type Listen } from "./event-trigger-validation.js";
 import type { StartedExecution, StepsInfo } from "./query-builder.js";
+import { StepReader } from "./step-reader.js";
 import { validateSchema } from "./lib/validate-schema.js";
 import {
 	hangUpSignalHandler,
@@ -100,6 +101,7 @@ export type TaskAbortReasons =
 			task: TaskIdentifier<string, string>;
 			payload: Payload | null;
 			group?: string | null;
+			priority?: number;
 			trace_context: TraceContextCarrier | null;
 			metadata: Payload | null;
 	  };
@@ -379,12 +381,14 @@ export class TaskContext<
 	readonly #windowChecker?: WindowChecker;
 	// Step keys this attempt saved or is saving; only these can be stored when the claim found no steps
 	readonly #stepKeys = new Set<string>();
+	readonly #steps: StepReader;
 	/** The last state write of this attempt: writes run one after another */
 	#stateWrites: Promise<unknown> = Promise.resolve();
 	#listensWrite: Promise<unknown> = Promise.resolve();
 
 	constructor(opts: TaskContextOptions) {
 		this.#opts = opts;
+		this.#steps = new StepReader(opts.db, opts.execution, opts.signal);
 		if (opts.window) {
 			this.#windowChecker = new WindowChecker(opts.window);
 		}
@@ -460,16 +464,7 @@ export class TaskContext<
 		// key. A key another writer stored meanwhile still wins: saving returns the stored result.
 		const unsaved = this.#opts.execution.has_steps === false && !this.#stepKeys.has(name);
 		this.#stepKeys.add(name);
-		const cached = unsaved
-			? undefined
-			: await this.#opts.db.loadStep(
-					{
-						executionId: this.#opts.execution.id,
-						queue: this.#opts.execution.queue,
-						key: name,
-					},
-					{ signal: this.signal },
-				);
+		const cached = unsaved ? undefined : await this.#steps.load(name);
 
 		if (cached !== undefined) {
 			return (cached as { result: T }).result;
@@ -542,14 +537,7 @@ export class TaskContext<
 	/** Suspend for `duration`; numbers are milliseconds. Memoized by `id`. */
 	async sleep(id: string, duration: DurationInput): Promise<void> {
 		// Check if we already slept
-		const cached = await this.#opts.db.loadStep(
-			{
-				executionId: this.#opts.execution.id,
-				queue: this.#opts.execution.queue,
-				key: id,
-			},
-			{ signal: this.signal },
-		);
+		const cached = await this.#steps.load(id);
 
 		if (cached !== undefined) {
 			return; // Already slept, continue
@@ -573,14 +561,7 @@ export class TaskContext<
 			timeout?: DurationInput;
 		},
 	): Promise<{ name: TDef["name"]; payload: InferEventPayload<TDef> }> {
-		const cached = (await this.#opts.db.loadStep(
-			{
-				executionId: this.#opts.execution.id,
-				queue: this.#opts.execution.queue,
-				key: stepKey,
-			},
-			{ signal: this.signal },
-		)) as EventWaitResult | undefined;
+		const cached = (await this.#steps.load(stepKey)) as EventWaitResult | undefined;
 		const result = cached || (await this.registerEventWait(stepKey, options, true));
 		if (!result) return this.abortAndHangup({ reason: "suspended" });
 		if (result.status === "timed_out") throw new WaitForEventTimeoutError(stepKey);
@@ -634,14 +615,7 @@ export class TaskContext<
 		// From the call on, no signal handler starts, and the one running is passed along: a signal
 		// handled before the wait registers would neither win nor wake it
 		const result = await this.#opts.signals.hold(async (delivering) => {
-			const cached = await this.#opts.db.loadStep(
-				{
-					executionId: this.#opts.execution.id,
-					queue: this.#opts.execution.queue,
-					key: stepKey,
-				},
-				{ signal: this.signal },
-			);
+			const cached = await this.#steps.load(stepKey);
 			if (cached !== undefined) return cached;
 			return this.#opts.db.registerEventRace(
 				{
@@ -741,24 +715,23 @@ export class TaskContext<
 		{
 			timeout,
 			group,
+			priority,
 			metadata,
 		}: {
 			/** Throw and cancel the child when it has not completed after this long; numbers are milliseconds */
 			timeout?: DurationInput;
 			group?: string;
+			/** Priority of the child. Defaults to the priority of this execution. */
+			priority?: number;
 			/** Metadata for this child only. Defaults to the metadata of this execution. */
 			metadata?: Metadata | ((metadata: Readonly<Metadata> | undefined) => Metadata);
 		} = {},
 	): Promise<InferReturns<TDef>> {
 		const timeoutMs = timeout === undefined ? undefined : parseDuration(timeout);
-		const cached = (await this.#opts.db.loadStep(
-			{
-				executionId: this.#opts.execution.id,
-				queue: this.#opts.execution.queue,
-				key,
-			},
-			{ signal: this.signal },
-		)) as { status: "completed"; result: InferReturns<TDef> } | { status: "timed_out" } | undefined;
+		const cached = (await this.#steps.load(key)) as
+			| { status: "completed"; result: InferReturns<TDef> }
+			| { status: "timed_out" }
+			| undefined;
 
 		if (cached?.status === "completed") {
 			return cached.result;
@@ -775,6 +748,7 @@ export class TaskContext<
 				step_key: key,
 				payload,
 				group,
+				priority,
 				trace_context: this.#opts.telemetry.traceContext(),
 				metadata: childMetadata,
 			});
@@ -853,14 +827,11 @@ export class TaskContext<
 			onSettled?: OnSettled;
 		} = {},
 	): Promise<StartedExecution> {
-		const cached = await this.#opts.db.loadStep(
-			{
-				executionId: this.#opts.execution.id,
-				queue: this.#opts.execution.queue,
-				key,
-			},
-			{ signal: this.signal },
-		);
+		// Skips the read like ctx.step(). `has_steps` can be stale, which is safe only because
+		// startExecution reads the step again under the row lock and returns a stored one.
+		const unsaved = this.#opts.execution.has_steps === false && !this.#stepKeys.has(key);
+		this.#stepKeys.add(key);
+		const cached = unsaved ? undefined : await this.#steps.load(key);
 
 		if (cached !== undefined) {
 			const stored = cached as { id: string; started?: boolean };

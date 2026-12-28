@@ -104,10 +104,14 @@ import {
 export type WaitForResultOptions = {
 	/** Reject with a `TimeoutError` after this long; numbers are milliseconds */
 	timeout?: DurationInput;
-	/** Delay between polls (default: 1000) */
+	/** Fixed delay between polls (default: starts at 20 and grows with the time waited, up to 1000) */
 	pollIntervalMs?: number;
 	signal?: AbortSignal;
 };
+
+// Without a pollIntervalMs, waitForResult() waits about a quarter of the time already waited before
+// it reads again, so a short task returns soon and a long one costs one read per second
+const RESULT_POLL = { startMs: 20, factor: 1.25, maxMs: 1000 };
 
 type MetadataSchema = StandardSchemaV1<unknown, object>;
 
@@ -843,7 +847,7 @@ export class Conductor<
 		idOrOptions?: string | WaitForResultOptions,
 		options?: WaitForResultOptions,
 	): Promise<unknown> {
-		const [task, executionId, { timeout, pollIntervalMs = 1000, signal } = {}] =
+		const [task, executionId, { timeout, pollIntervalMs, signal } = {}] =
 			typeof taskOrId === "string"
 				? [undefined, taskOrId, idOrOptions as WaitForResultOptions | undefined]
 				: [taskOrId, idOrOptions as string, options];
@@ -851,18 +855,14 @@ export class Conductor<
 			...(signal ? [signal] : []),
 			...(timeout === undefined ? [] : [AbortSignal.timeout(parseDuration(timeout))]),
 		]);
+		let lookup = task && { key: task.name, queue: task.queue || "default" };
+		let delay = RESULT_POLL.startMs;
 
 		while (true) {
 			stop.throwIfAborted();
-			// The read is cancelled when stop fires, and a result read after that is not returned
+			// Rejects as soon as stop fires, and a result read after that is not returned
 			const execution = await this.db
-				.getExecutionResult(
-					{
-						executionId,
-						task: task && { key: task.name, queue: task.queue || "default" },
-					},
-					{ signal: stop },
-				)
+				.getExecutionResult({ executionId, task: lookup }, { signal: stop })
 				.catch((error: unknown) => {
 					stop.throwIfAborted();
 					throw error;
@@ -877,7 +877,10 @@ export class Conductor<
 			if (execution.status === "failed" || execution.status === "cancelled") {
 				throw new Error(execution.error || `Execution ${execution.status}`);
 			}
-			await waitFor(pollIntervalMs, { signal: stop });
+			// Without a task, the first read probes every queue's partition; later ones only its own
+			lookup = { key: execution.taskKey, queue: execution.queue };
+			await waitFor(pollIntervalMs ?? delay, { signal: stop });
+			delay = Math.min(delay * RESULT_POLL.factor, RESULT_POLL.maxMs);
 		}
 	}
 

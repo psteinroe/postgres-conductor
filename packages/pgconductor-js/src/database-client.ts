@@ -27,6 +27,10 @@ import {
 	type GetStepsArgs,
 	type StepsInfo,
 	type LoadStepArgs,
+	type ListStepsArgs,
+	type SavedStep,
+	type LoadStepsArgs,
+	type LoadedStep,
 	type CountStepsArgs,
 	type SaveStepArgs,
 	type StartExecutionArgs,
@@ -206,9 +210,9 @@ export interface Execution {
 	/** When the execution was created, as an ISO timestamp */
 	created_at: string;
 	/**
-	 * Whether it had saved steps when it was claimed. Without any, `ctx.step()` skips reading a
-	 * key it has not saved in this attempt; a key another writer stored meanwhile still wins, since
-	 * saving returns the stored result. Unset means unknown.
+	 * Whether it had saved steps in the snapshot of the claim. Without any, `ctx.step()` and
+	 * `ctx.invoke()` skip reading a key they have not saved in this attempt; a key another writer
+	 * stored meanwhile still wins, since saving returns the stored result. Unset means unknown.
 	 */
 	has_steps?: boolean;
 }
@@ -280,6 +284,8 @@ export type ExecutionPermamentlyFailed = {
 
 export type ExecutionInvokeChild = {
 	group?: string | null;
+	/** The child's own priority; without one it gets its parent's */
+	priority?: number;
 	execution_id: string;
 	task_key: string;
 	claim_token: string;
@@ -362,6 +368,8 @@ export type ClaimResult = {
 	signals: (StoredSignal & { execution_id: string })[];
 	/** Running executions that were cancelled */
 	cancelled: string[];
+	/** Milliseconds until the next execution is due, at most `dueWithinMs`; set only with it */
+	due_in_ms?: number;
 };
 
 export type EventWaitResult =
@@ -437,7 +445,9 @@ const RETRYABLE_SYSTEM_ERROR_CODES = new Set([
 ]);
 
 const MIN_RETRY_DELAY_MS = 100;
-const MAX_RETRY_DELAY_MS = 60_000;
+// Work waits for the next retry after an outage (a flush holds up its worker), so it stays short.
+// Claims and heartbeats of every replica come at least as often, and jitter spreads the retries
+const MAX_RETRY_DELAY_MS = 5_000;
 const BACKOFF_MULTIPLIER = 2;
 
 type DatabaseClientOptions =
@@ -449,6 +459,10 @@ type QueryOptions = {
 	expectError?: boolean;
 	signal?: AbortSignal;
 	deadline?: AbortSignal;
+	/** Cancels the statement only when it still runs this long after the deadline; the caller never waits */
+	cancelAfterMs?: number;
+	/** The statement can make executions claimable, so its success calls the `onWork` listeners */
+	makesWork?: boolean;
 };
 
 // A connection error is ambiguous: the statement may have committed. Only methods whose
@@ -461,20 +475,31 @@ type ErrorWithOptionalCode = Error & { code?: string; detail?: string };
 
 // Rejects with the deadline's reason when it aborts, and cancels the statement if it is a
 // postgres.js query; a transaction or a callback composing several is only abandoned
-function untilDeadline<T>(pending: Promise<T>, deadline: AbortSignal | undefined): Promise<T> {
+function untilDeadline<T>(
+	pending: Promise<T>,
+	deadline: AbortSignal | undefined,
+	cancelAfterMs = 0,
+): Promise<T> {
 	if (!deadline) return pending;
 	return new Promise<T>((resolve, reject) => {
-		const abort = () => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const cancel = () => {
 			if ("cancel" in pending && typeof pending.cancel === "function") pending.cancel();
+		};
+		const abort = () => {
+			if (cancelAfterMs > 0) timer = setTimeout(cancel, cancelAfterMs);
+			else cancel();
 			reject(deadline.reason);
 		};
 		deadline.addEventListener("abort", abort, { once: true });
 		pending.then(
 			(value) => {
+				clearTimeout(timer);
 				deadline.removeEventListener("abort", abort);
 				resolve(value);
 			},
 			(error: unknown) => {
+				clearTimeout(timer);
 				deadline.removeEventListener("abort", abort);
 				reject(error);
 			},
@@ -487,6 +512,16 @@ function isParsedOptions(options: object): options is postgres.Options<{}> {
 	return "shared" in options;
 }
 
+// postgres.js 3 keeps `max` from the URL or PGMAX a string, which gives one connection
+function openPool(connectionString: string): Sql {
+	const sql = postgres(connectionString);
+	const options: object = sql.options;
+	assert.ok(isParsedOptions(options));
+	const max = Number(options.max);
+	// No connection is open yet, so the first instance needs no end(). A size of 0 would hang
+	return Number.isInteger(max) && max > 0 ? postgres({ ...options, max }) : sql;
+}
+
 export type SetFakeTimeArgs = {
 	date: Date;
 };
@@ -496,13 +531,14 @@ export class DatabaseClient {
 	private readonly builder: QueryBuilder;
 	private readonly ownsSql: boolean;
 	private readonly logger: Logger;
+	private readonly workListeners = new Set<() => void>();
 
 	constructor(options: DatabaseClientOptions) {
 		if ("sql" in options && options.sql) {
 			this.sql = options.sql;
 			this.ownsSql = options.ownsSql || false;
 		} else if ("connectionString" in options && options.connectionString) {
-			this.sql = postgres(options.connectionString);
+			this.sql = openPool(options.connectionString);
 			this.ownsSql = true;
 		} else {
 			throw new Error(
@@ -536,6 +572,15 @@ export class DatabaseClient {
 		await this.sql.end({ timeout: 0 });
 	}
 
+	/**
+	 * Calls the listener after each write of this client that can make executions claimable.
+	 * Returns a function that removes it.
+	 */
+	onWork(listener: () => void): () => void {
+		this.workListeners.add(listener);
+		return () => this.workListeners.delete(listener);
+	}
+
 	private async query<T>(callback: (sql: Sql) => Promise<T>, options?: QueryOptions): Promise<T> {
 		const logger = makeChildLogger(this.logger, { label: options?.label });
 
@@ -544,7 +589,13 @@ export class DatabaseClient {
 		while (true) {
 			try {
 				options?.deadline?.throwIfAborted();
-				return await untilDeadline(callback(this.sql), options?.deadline);
+				const result = await untilDeadline(
+					callback(this.sql),
+					options?.deadline,
+					options?.cancelAfterMs,
+				);
+				if (options?.makesWork) for (const listener of this.workListeners) listener();
+				return result;
 			} catch (error) {
 				// The caller gave up on the statement
 				if (options?.deadline?.aborted) throw error;
@@ -628,6 +679,7 @@ export class DatabaseClient {
 	async signalExecution(args: SignalExecutionArgs, opts?: QueryMethodOptions): Promise<boolean> {
 		const [row] = await this.query(() => this.builder.buildSignalExecution(args), {
 			label: "signalExecution",
+			makesWork: true,
 			...opts,
 		});
 		return row.stored;
@@ -636,6 +688,7 @@ export class DatabaseClient {
 	async signalWithStart(args: SignalWithStartArgs): Promise<StartedExecution> {
 		const [row] = await this.query(() => this.builder.buildSignalWithStart(args), {
 			label: "signalWithStart",
+			makesWork: true,
 		});
 		return { id: row.id, started: row.started };
 	}
@@ -647,6 +700,7 @@ export class DatabaseClient {
 	): Promise<StartedExecution | null> {
 		const rows = await this.query(() => this.builder.buildSignalWithStartStep(args), {
 			label: "signalWithStartStep",
+			makesWork: true,
 			...opts,
 		});
 		const row = rows[0];
@@ -665,7 +719,7 @@ export class DatabaseClient {
 					${options?.reason || "Cancelled by user"}::text
 				) as cancel_execution
 			`,
-			{ label: "cancelExecution", ...options },
+			{ label: "cancelExecution", makesWork: true, ...options },
 		);
 		return result[0]?.cancel_execution || false;
 	}
@@ -865,6 +919,8 @@ export class DatabaseClient {
 		const rows = await this.query(() => this.builder.buildGetExecutionResult(args), {
 			label: "getExecutionResult",
 			deadline: opts?.signal,
+			// A cancel that arrives after this short read ended would hit the connection's next statement
+			cancelAfterMs: 1000,
 			...opts,
 		});
 		return rows[0] || null;
@@ -915,6 +971,7 @@ export class DatabaseClient {
 		// A query runs once, so every attempt builds a new one; returned as is, so a deadline cancels it
 		await this.query(() => this.builder.buildReturnExecutions(args) || Promise.resolve(), {
 			label: "returnExecutions",
+			makesWork: true,
 			...opts,
 		});
 	}
@@ -954,7 +1011,7 @@ export class DatabaseClient {
 					});
 					return executions.length;
 				}),
-			{ label: "failUnregisteredExecutions", ...opts },
+			{ label: "failUnregisteredExecutions", makesWork: true, ...opts },
 		);
 		return claimed >= args.batchSize;
 	}
@@ -979,6 +1036,7 @@ export class DatabaseClient {
 	async scheduleCronExecution(args: ScheduleCronExecutionArgs): Promise<boolean> {
 		const rows = await this.query(() => this.builder.buildScheduleCronExecution(args), {
 			label: "scheduleCronExecution",
+			makesWork: true,
 		});
 		return rows[0]?.placed === true;
 	}
@@ -989,6 +1047,7 @@ export class DatabaseClient {
 	): Promise<void> {
 		await this.query(() => this.builder.buildUnscheduleCronExecution(args), {
 			label: "unscheduleCronExecution",
+			makesWork: true,
 			...opts,
 		});
 	}
@@ -999,12 +1058,16 @@ export class DatabaseClient {
 	): Promise<void> {
 		await this.query(() => this.builder.buildScheduleNextCronExecution(args), {
 			label: "scheduleNextCronExecution",
+			makesWork: true,
 			...opts,
 		});
 	}
 
 	async invoke(spec: ExecutionSpec): Promise<string | null> {
-		const result = await this.query(() => this.builder.buildInvoke(spec), { label: "invoke" });
+		const result = await this.query(() => this.builder.buildInvoke(spec), {
+			label: "invoke",
+			makesWork: true,
+		});
 		return result[0]?.id || null;
 	}
 
@@ -1012,6 +1075,7 @@ export class DatabaseClient {
 	async invokeBatch(specs: ExecutionSpec[]): Promise<(string | null)[]> {
 		const result = await this.query(() => this.builder.buildInvokeBatch(specs), {
 			label: "invokeBatch",
+			makesWork: true,
 		});
 		return result.map((r) => r.id);
 	}
@@ -1029,6 +1093,20 @@ export class DatabaseClient {
 			return undefined;
 		}
 		return rows[0].result;
+	}
+
+	/** The steps saved after one, in saved order; null when the execution has too many to scan */
+	async listSteps(args: ListStepsArgs, opts?: QueryMethodOptions): Promise<SavedStep[] | null> {
+		const [row] = await this.query(() => this.builder.buildListSteps(args), {
+			label: "listSteps",
+			...opts,
+		});
+		return row.steps;
+	}
+
+	/** Those of `keys` that exist, in their order */
+	async loadSteps(args: LoadStepsArgs, opts?: QueryMethodOptions): Promise<LoadedStep[]> {
+		return this.query(() => this.builder.buildLoadSteps(args), { label: "loadSteps", ...opts });
 	}
 
 	async countSteps(args: CountStepsArgs, opts?: QueryMethodOptions): Promise<number> {
@@ -1071,6 +1149,7 @@ export class DatabaseClient {
 	): Promise<StartedExecution | null> {
 		const rows = await this.query(() => this.builder.buildStartExecution(args), {
 			label: "startExecution",
+			makesWork: true,
 			...opts,
 		});
 		const row = rows[0];
@@ -1091,6 +1170,7 @@ export class DatabaseClient {
 	): Promise<boolean> {
 		const rows = await this.query(() => this.builder.buildClearWaitingState(args), {
 			label: "clearWaitingState",
+			makesWork: true,
 			...opts,
 		});
 		return rows.length > 0;
@@ -1102,6 +1182,7 @@ export class DatabaseClient {
 	): Promise<EventWaitResult | null> {
 		const rows = await this.query(() => this.builder.buildRegisterEventWait(args), {
 			label: "registerEventWait",
+			makesWork: true,
 			...opts,
 		});
 		return rows[0]?.result || null;
@@ -1113,6 +1194,7 @@ export class DatabaseClient {
 	): Promise<EventRaceResult | null> {
 		const rows = await this.query(() => this.builder.buildRegisterEventRace(args), {
 			label: "registerEventRace",
+			makesWork: true,
 			...opts,
 		});
 		return rows[0]?.result || null;
@@ -1130,6 +1212,7 @@ export class DatabaseClient {
 	): Promise<string[]> {
 		const sources = await this.query(() => this.builder.buildDispatchCustomEvents(args), {
 			label: "dispatchCustomEvents",
+			makesWork: true,
 			...opts,
 		});
 		const listens = sources.flatMap((source) => source.listens);
@@ -1137,6 +1220,7 @@ export class DatabaseClient {
 		if (listens.length > 0)
 			await this.query(() => this.builder.buildDeliverListens(listens, unlistened), {
 				label: "deliverListens",
+				makesWork: true,
 				...opts,
 			});
 		return sources.map((source) => source.event_id);
@@ -1165,6 +1249,7 @@ export class DatabaseClient {
 		const id = uuidv7();
 		const result = await this.query(() => this.builder.buildEmitEvent({ ...args, id }), {
 			label: "emitEvent",
+			makesWork: true,
 			...opts,
 		});
 		return result[0]?.id || id;

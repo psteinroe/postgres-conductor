@@ -289,13 +289,14 @@ describe("Invoke Support", () => {
 			sql: db.sql,
 			tasks: TaskSchemas.fromSchema([parentDefinition, childDefinition]),
 			context: {},
+			clock: db.clock,
 		});
 
 		const eventualChildTask = conductor.createTask(
 			{ name: "eventual-child" },
 			{ invocable: true },
 			async (_event, ctx) => {
-				await ctx.sleep("moderate-sleep", 2000);
+				await ctx.sleep("moderate-sleep", "1h");
 				const result = childFn();
 				childCompleted.resolve();
 				return { result };
@@ -324,6 +325,15 @@ describe("Invoke Support", () => {
 		await orchestrator.start();
 
 		await conductor.invoke({ name: "patient-parent" }, {});
+		await waitForCondition(async () => {
+			const sleeping = await db.sql`
+				select id from pgconductor._private_executions
+				where task_key = 'eventual-child' and locked_by is null
+					and run_at > pgconductor._private_current_time()
+			`;
+			return sleeping.length === 1;
+		});
+		await db.clock.advance("1h");
 		await childCompleted.promise;
 		await orchestrator.stop();
 
@@ -512,6 +522,69 @@ describe("Invoke Support", () => {
 		expect(childFn).toHaveBeenCalledTimes(1);
 		expect(childFn).toHaveBeenCalledWith(5);
 	}, 30000);
+
+	test("a child runs at its parent's priority unless it gets one of its own", async () => {
+		const db = await pool.child();
+		databases.push(db);
+
+		const conductor = Conductor.create({
+			sql: db.sql,
+			tasks: TaskSchemas.fromSchema([
+				defineTask({ name: "workflow" }),
+				defineTask({ name: "child" }),
+				defineTask({ name: "leaf", queue: "other" }),
+			]),
+			context: {},
+		});
+
+		const leafTask = { name: "leaf", queue: "other" } as const;
+		const workflow = conductor.createTask(
+			{ name: "workflow" },
+			{ invocable: true },
+			async (_event, ctx) => {
+				await ctx.invokeAndWait("inherited", { name: "child" }, {});
+				await ctx.invokeAndWait("own", leafTask, {}, { priority: 0 });
+			},
+		);
+		const child = conductor.createTask(
+			{ name: "child" },
+			{ invocable: true },
+			async (_event, ctx) => {
+				await ctx.invokeAndWait("nested", leafTask, {});
+			},
+		);
+		const leaf = conductor.createTask(leafTask, { invocable: true }, async () => {});
+
+		await conductor.ensureInstalled();
+		await conductor.invoke({ name: "workflow" }, {}, { priority: -10 });
+
+		const orchestrator = Orchestrator.create({
+			conductor,
+			tasks: [workflow, child],
+			workers: [conductor.createWorker({ queue: "other", tasks: [leaf] })],
+			defaultWorker: { pollIntervalMs: 20 },
+		});
+		await orchestrator.start();
+		await waitForCondition(async () => {
+			const [row] = await db.sql<{ done: boolean }[]>`
+				select bool_and(completed_at is not null) as done from pgconductor._private_executions
+				where task_key in ('workflow', 'child', 'leaf')
+			`;
+			return row?.done === true;
+		});
+		await orchestrator.stop();
+
+		const children = await db.sql<{ task_key: string; queue: string; priority: number }[]>`
+			select task_key, queue, priority from pgconductor._private_executions
+			where parent_execution_id is not null
+			order by created_at
+		`;
+		expect([...children]).toEqual([
+			{ task_key: "child", queue: "default", priority: -10 },
+			{ task_key: "leaf", queue: "other", priority: -10 },
+			{ task_key: "leaf", queue: "other", priority: 0 },
+		]);
+	});
 
 	test("invoke() timeout fails pending child immediately", async () => {
 		const db = await pool.child();
@@ -885,6 +958,107 @@ describe("Invoke Support", () => {
 		expect(executionCount).toBe(1);
 		expect(lastValue).toBe(3);
 	}, 10000);
+
+	// The claim reports no saved steps although the child's result is stored: its snapshot is older
+	// than the settlement. invokeAndWait() must read its step all the same.
+	test("a child settling after the snapshot of its timed-out parent's claim is not started again", async () => {
+		const db = await pool.child();
+		databases.push(db);
+		const conductor = Conductor.create({
+			sql: db.sql,
+			tasks: TaskSchemas.fromSchema([
+				defineTask({ name: "parent", returns: z.object({ n: z.number() }) }),
+				defineTask({ name: "kid", queue: "kids", returns: z.object({ n: z.number() }) }),
+			]),
+			context: {},
+		});
+		const parent = conductor.createTask(
+			{ name: "parent" },
+			{ invocable: true },
+			async (_event, ctx) =>
+				ctx.invokeAndWait("kid", { name: "kid", queue: "kids" }, {}, { timeout: "1h" }),
+		);
+		await conductor.ensureInstalled();
+		await db.sql`insert into pgconductor._private_queues (name) values ('kids')`;
+		const parentId = await conductor.invoke({ name: "parent" }, {});
+		await Orchestrator.create({ conductor, tasks: [parent] }).drain();
+
+		const orchestratorId = await db.registerOrchestrator();
+		const { executions } = await db.client.getExecutions({
+			orchestratorId,
+			queueName: "kids",
+			batchSize: 1,
+			taskKeys: ["kid"],
+		});
+		const [kid] = executions;
+		if (!kid) throw new Error("the child was not claimed");
+		// The parent's timeout is due
+		await db.sql`
+			update pgconductor._private_executions set run_at = now() - interval '1 minute'
+			where id = ${parentId}
+		`;
+
+		const settling = postgres(db.url, { max: 1 });
+		const owner = postgres(db.url, { max: 1 });
+		const observer = postgres(db.url, { max: 1 });
+		const hasSteps: (boolean | undefined)[] = [];
+		try {
+			await settling`begin`;
+			await new DatabaseClient({
+				sql: settling,
+				logger: new DefaultLogger(),
+			}).returnExecutions({
+				orchestratorId,
+				queueName: "kids",
+				results: [
+					{
+						execution_id: kid.id,
+						claim_token: kid.claim_token,
+						task_key: "kid",
+						status: "completed",
+						result: { n: 7 },
+					},
+				],
+			});
+
+			// The first claim takes its snapshot, then waits for its owner row until the child settled
+			const getExecutions = conductor.db.getExecutions.bind(conductor.db);
+			conductor.db.getExecutions = async (args) => {
+				conductor.db.getExecutions = getExecutions;
+				await owner`begin`;
+				await owner`
+					select 1 from pgconductor._private_orchestrators
+					where id = ${args.orchestratorId} for update
+				`;
+				const claim = getExecutions(args);
+				await waitForCondition(async () => {
+					const blocked = await observer`
+						select 1 from pg_stat_activity
+						where datname = current_database() and wait_event_type = 'Lock'
+							and query like '%task_limits%'
+					`;
+					return blocked.length === 1;
+				});
+				await settling`commit`;
+				await owner`commit`;
+				const result = await claim;
+				hasSteps.push(result.executions.find(({ id }) => id === parentId)?.has_steps);
+				return result;
+			};
+			await Orchestrator.create({ conductor, tasks: [parent] }).drain();
+		} finally {
+			await Promise.all([settling, owner, observer].map((sql) => sql.end({ timeout: 1 })));
+		}
+
+		expect(hasSteps).toEqual([false]);
+		const kids =
+			await db.sql`select id from pgconductor._private_executions where task_key = 'kid'`;
+		expect([...kids]).toEqual([{ id: kid.id }]);
+		expect(await conductor.getExecution({ name: "parent" }, parentId)).toMatchObject({
+			status: "completed",
+			result: { n: 7 },
+		});
+	});
 
 	test.each(["invoke", "invokeBatch"] as const)(
 		"%s returns an execution claimed while it waits as it is",
