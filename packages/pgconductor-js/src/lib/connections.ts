@@ -164,6 +164,8 @@ export class Connections {
 			cancelStatement(client);
 			discard();
 			release();
+			// With pg's `pipeline` option, a connection given back would first wait for the statement
+			client.connection.stream.destroy();
 		};
 		client.on("error", onError);
 		let timer: ReturnType<typeof setTimeout> | undefined;

@@ -103,6 +103,21 @@ test("a database that refuses connections fails with a code retries go by", asyn
 });
 
 describe("a deadline", () => {
+	test("also closes a connection of a pool with pg's pipeline option", async () => {
+		const pipelined = new pg.Pool({ connectionString: db.url, max: 1, pipeline: true });
+		const client = await pipelined.connect();
+		client.release();
+		const closed = new Promise((resolve) => client.connection.stream.once("close", resolve));
+		const running = Connections.of(pipelined, { prepare: true, onIdleError: () => {} }).run(
+			sql`select pg_sleep(30)`,
+			{ deadline: AbortSignal.timeout(50) },
+		);
+		await expect(running).rejects.toThrow();
+		await closed;
+		await waitForCondition(async () => (await activity()).length === 0, 5_000);
+		await pipelined.end();
+	});
+
 	test("rejects at once and cancels the statement on the server", async () => {
 		const deadline = new AbortController();
 		const running = connections.run(sql`select pg_sleep(30)`, { deadline: deadline.signal });
