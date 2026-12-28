@@ -626,4 +626,37 @@ describe("Listens", () => {
 			[winner],
 		);
 	});
+
+	test("cancelling a waiting parent frees the exclusive names of the running child", async () => {
+		const { db, conductor, idle } = await setup(async () => {});
+		const start = (key: string) =>
+			conductor.signalWithStart({
+				task: "thread",
+				key,
+				signal: { name: "command", id: "start" },
+				listen: { conversation: { event: message, filter: { thread: ["1"] }, exclusive: true } },
+			});
+		const child = await start("t1");
+		await idle(child.id);
+		// Not due, so the worker of this test leaves it alone
+		const parent = await conductor.invoke(
+			{ name: "route" },
+			{},
+			{ run_at: new Date(Date.now() + 60 * 60 * 1000) },
+		);
+		await db.sql`
+			update pgconductor._private_executions
+			set locked_by = gen_random_uuid(), locked_at = now()
+			where id = ${child.id}
+		`;
+		await db.sql`
+			update pgconductor._private_executions
+			set waiting_on_execution_id = ${child.id}, waiting_step_key = 'child', run_at = 'infinity'
+			where id = ${parent}
+		`;
+		await expect(start("t2")).rejects.toBeInstanceOf(ListenHeldError);
+
+		expect(await conductor.cancel(parent)).toBe(true);
+		expect(await start("t2")).toMatchObject({ started: true });
+	});
 });
