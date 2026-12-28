@@ -77,6 +77,9 @@ const MIN_FLUSH_QUIET_MS = 200;
 // work that alternates between two processes would wait for the long interval at every hop.
 const IDLE_AFTER_MS = 30_000;
 
+// program_limit_exceeded: the claimed payloads and signals do not fit in one jsonb value (256 MB)
+const PROGRAM_LIMIT_EXCEEDED = "54000";
+
 function taskEventFor(execution: Execution): { name: string; payload?: unknown; id?: string } {
 	if (execution.cron_expression) {
 		const [prefix, scheduleName] = execution.dedupe_key?.split("::") || [];
@@ -495,9 +498,12 @@ export class Worker<
 			return { executions, wakeAt: due_in_ms === undefined ? null : Date.now() + due_in_ms };
 		};
 
+		// Lowered while claims are too large for Postgres to return
+		let claimLimit = Number.POSITIVE_INFINITY;
 		// A drain stops claiming once a claim finds nothing, but keeps polling running executions
 		let intake = true;
 		while (!this.signal.aborted) {
+			let requested = 0;
 			try {
 				if (!intake) {
 					await claim(0, []);
@@ -527,12 +533,14 @@ export class Worker<
 					.map(({ name }) => name);
 
 				const settlementsBefore = this.settlements;
-				const requested = Math.min(this.fetchBatchSize, freeSlots * executionsPerSlot);
+				requested = Math.min(this.fetchBatchSize, freeSlots * executionsPerSlot, claimLimit);
 				const { executions, wakeAt } = await claim(
 					requested,
 					taskKeys,
 					mayWaitLong() ? this.idlePollIntervalMs : undefined,
 				);
+				// Grows back slowly, so few claims fail while the payloads stay large
+				if (requested === claimLimit) claimLimit += Math.ceil(claimLimit / 8);
 				this.eagerFlush = executions.length < requested;
 				if (this.eagerFlush) this.flushNow();
 
@@ -574,8 +582,17 @@ export class Worker<
 					await queue.push(exec); // waits if full
 					if (this.signal.aborted) break;
 				}
-			} catch {
+			} catch (err) {
 				quietSince = Date.now();
+				// The claim rolled back, so a smaller one can follow at once. One execution cannot be
+				// split and waits like after any error.
+				if (requested > 1 && (err as { code?: string }).code === PROGRAM_LIMIT_EXCEEDED) {
+					claimLimit = Math.floor(requested / 2);
+					this.logger.warn(
+						`Claiming ${requested} executions of queue ${this.queueName} exceeds a Postgres limit, claiming ${claimLimit}`,
+					);
+					continue;
+				}
 				await waitFor(2000, { signal: this.signal });
 			}
 		}
