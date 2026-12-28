@@ -1,6 +1,18 @@
 # Upgrading to node-postgres
 
-Postgres Conductor now connects through [node-postgres](https://node-postgres.com) (`pg`) instead of postgres.js. The change brings no migration of its own, and old and new versions can run side by side during a deploy.
+Postgres Conductor now connects through [node-postgres](https://node-postgres.com) (`pg`) instead of postgres.js.
+
+## Deploying 0.4
+
+0.4 installs migrations 4 to 10 when its first orchestrator starts. Deploy as usual; you do not have to stop 0.3 first:
+
+1. The new orchestrator migrates while 0.3 orchestrators still run.
+2. A 0.3 orchestrator notices this at its next heartbeat (5 seconds by default), takes no new work, finishes what it runs and stops.
+3. From then on, 0.3 refuses to start on this database, so only 0.4 processes tasks. Start enough of them early in the deploy.
+
+**You cannot go back to 0.3** once the migrations are installed. If something goes wrong, fix it in a newer version.
+
+**On a large installation, build one index before you deploy.** Migration 10 replaces an index on the executions table, and reads and writes wait while it is built. See [Migrations that Lock the Executions Table](../scaling/live-migrations.md#migrations-that-lock-the-executions-table).
 
 ## Passing connections
 
