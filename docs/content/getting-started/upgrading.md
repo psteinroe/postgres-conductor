@@ -4,7 +4,7 @@ Postgres Conductor now connects through [node-postgres](https://node-postgres.co
 
 ## Deploying 0.4
 
-0.4 installs migrations 4 to 10 when its first orchestrator starts. Deploy as usual; you do not have to stop 0.3 first:
+0.4 installs migrations 4 to 13 when its first orchestrator starts. Deploy as usual; you do not have to stop 0.3 first:
 
 1. The new orchestrator migrates while 0.3 orchestrators still run.
 2. A 0.3 orchestrator notices this at its next heartbeat (5 seconds by default), takes no new work, finishes what it runs and stops.
@@ -13,6 +13,10 @@ Postgres Conductor now connects through [node-postgres](https://node-postgres.co
 **You cannot go back to 0.3** once the migrations are installed. If something goes wrong, fix it in a newer version.
 
 **On a large installation, build one index before you deploy.** Migration 10 replaces an index on the executions table, and reads and writes wait while it is built. See [Migrations that Lock the Executions Table](../scaling/live-migrations.md#migrations-that-lock-the-executions-table).
+
+## Cron trigger names
+
+A cron trigger name can no longer contain `::`. Such a trigger never ran, and `createTask()` now throws for it. Rename it before you deploy.
 
 ## Passing connections
 
