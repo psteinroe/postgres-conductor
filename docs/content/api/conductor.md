@@ -57,6 +57,8 @@ const conductor = Conductor.create({
 
 With `connectionString`, the Conductor owns the connection pool. Call [`conductor.close()`](#conductorclose) when you are done with it. A `sql` instance you pass in stays yours to close.
 
+If your app opens transactions on a `sql` instance it shares with Postgres Conductor, read [Invoking in a Transaction](#invoking-in-a-transaction): calling the conductor inside them can hang under load.
+
 ## conductor.createTask()
 
 Register a task handler:
@@ -168,6 +170,39 @@ const ids = await conductor.invoke(
 ```
 
 Returns one ID per item, in the order of the items: `ids[i]` belongs to the `i`th item, and is `null` for an item whose `throttle` found its slot taken.
+
+### Invoking in a Transaction
+
+To invoke a task only if your transaction commits, create a conductor on the transaction's own `sql`:
+
+```typescript
+await sql.begin(async (tx) => {
+  await tx`insert into orders ${tx(order)}`;
+
+  const txConductor = Conductor.create({ sql: tx, tasks, context: {} });
+  await txConductor.invoke({ name: "send-receipt" }, { orderId: order.id });
+});
+```
+
+The invocation commits and rolls back with the transaction. [`emit()`](#conductoremit) (pass `events` too) and [`signalWithStart()`](#conductorsignalwithstart) work the same way. Use such a conductor only inside its transaction, and not for an orchestrator. Keep the transaction short: another `signalWithStart()` for the same key waits until it ends.
+
+**Don't call a conductor that shares the pool inside `sql.begin()`.** The call is not part of the transaction, and it needs a second connection from the pool:
+
+```typescript
+// ❌ Can hang for good
+await sql.begin(async (tx) => {
+  await tx`insert into orders ${tx(order)}`;
+  await conductor.invoke({ name: "send-receipt" }, { orderId: order.id });
+});
+```
+
+Once as many transactions are open as the pool has connections (10 by default), each waits for a connection that only another can free. The same happens in a handler that calls `ctx.step()` or another `ctx` method inside `sql.begin()`, and then `orchestrator.stop()` hangs too. To avoid it:
+
+- **In requests**, use a conductor on `tx`, as above, or invoke after the transaction.
+- **In handlers**, put the transaction inside the step: `ctx.step("save", () => sql.begin((tx) => saveAll(tx, data)))`.
+- **If you must nest them**, give Postgres Conductor its own pool through `connectionString`, or make the shared pool larger than the worker's `concurrency` plus all other transactions open at once.
+
+An own pool also keeps `invoke()` from waiting behind your app's slow queries. With it, a call inside `sql.begin()` does not hang, but it still commits on its own.
 
 ## conductor.createWorker()
 
