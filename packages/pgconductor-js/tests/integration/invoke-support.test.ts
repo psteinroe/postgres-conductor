@@ -1025,7 +1025,7 @@ describe("Invoke Support", () => {
 					const blocked = await observer`
 						select 1 from pg_stat_activity
 						where datname = current_database() and wait_event_type = 'Lock'
-							and query like '%unconstrained_candidates%'
+							and query like '%task_limits%'
 					`;
 					return blocked.length === 1;
 				});
