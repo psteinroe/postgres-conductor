@@ -1,6 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
-import type { Sql } from "postgres";
-import { QueryBuilder } from "../../src/query-builder";
+import { queryBuilder, type Sql } from "../fixtures/sql";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { waitForCondition } from "../test-utils";
 import {
@@ -414,7 +413,7 @@ describe("lock order (Postgres integration)", () => {
 		test(`drop_queue('dq') vs worker registration of ${queueName === "dq" ? "the same queue" : "a queue dead-lettering into it"}`, async () => {
 			const { db, a, b } = await setup();
 			const register = (sql: Sql) =>
-				new QueryBuilder(sql).buildRegisterWorker({
+				queryBuilder(sql).buildRegisterWorker({
 					queueName,
 					taskSpecs: [
 						queueName === "dq"
@@ -424,7 +423,7 @@ describe("lock order (Postgres integration)", () => {
 					cronSchedules: [],
 					eventSubscriptions: [],
 				});
-			await new QueryBuilder(db.sql).buildRegisterWorker({
+			await queryBuilder(db.sql).buildRegisterWorker({
 				queueName: "dq",
 				taskSpecs: [{ key: "dt", queue: "dq" }],
 				cronSchedules: [],

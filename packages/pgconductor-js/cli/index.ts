@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import postgres from "postgres";
+import pg from "pg";
 
 interface Column {
 	table_schema: string;
@@ -44,10 +44,12 @@ function pgTypeToTsType(udtName: string): string {
 }
 
 async function generateTypes(dbUrl: string, schemas: string[]): Promise<string> {
-	const sql = postgres(dbUrl);
+	const client = new pg.Client({ connectionString: dbUrl });
+	await client.connect();
 
 	try {
-		const columns = await sql<Column[]>`
+		const { rows: columns } = await client.query<Column>(
+			`
       select
         table_schema,
         table_name,
@@ -56,15 +58,17 @@ async function generateTypes(dbUrl: string, schemas: string[]): Promise<string> 
         udt_name,
         is_nullable
       from information_schema.columns
-      where table_schema = any(${schemas})
+      where table_schema = any($1)
         and table_name in (
           select table_name
           from information_schema.tables
-          where table_schema = any(${schemas})
+          where table_schema = any($1)
             and table_type = 'BASE TABLE'
         )
       order by table_schema, table_name, ordinal_position
-    `;
+    `,
+			[schemas],
+		);
 
 		// Group columns by schema and table
 		const schemaMap = new Map<string, Map<string, Column[]>>();
@@ -121,7 +125,7 @@ export type Database = {
 
 		return output;
 	} finally {
-		await sql.end();
+		await client.end();
 	}
 }
 

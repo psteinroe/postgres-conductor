@@ -1,8 +1,7 @@
-import type { Sql } from "postgres";
+import { queryBuilder, type Sql } from "../fixtures/sql";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
 import type { ExecutionResult } from "../../src/database-client";
-import { QueryBuilder } from "../../src/query-builder";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { incompressible } from "../test-utils";
 
@@ -18,7 +17,7 @@ describe("settlement leaves TOASTed columns alone", () => {
 	beforeAll(async () => {
 		pool = await TestDatabasePool.create();
 		db = await pool.child();
-		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 		await db.client.registerWorker({
 			queueName: "default",
 			taskSpecs: [
@@ -89,7 +88,7 @@ describe("settlement leaves TOASTed columns alone", () => {
 	}
 
 	const settle = (results: ExecutionResult[]) => (sql: Sql) =>
-		new QueryBuilder(sql).buildReturnExecutions({
+		queryBuilder(sql).buildReturnExecutions({
 			orchestratorId,
 			queueName: "default",
 			results,

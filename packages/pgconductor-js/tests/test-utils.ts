@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { Sql } from "postgres";
+import type { Pool, QueryConfig, QueryResult } from "pg";
+import type { Sql } from "./fixtures/sql";
 
 // Random text of the given length, which Postgres stores out of line (TOAST) above about 2 KB
 export function incompressible(length: number): string {
@@ -31,37 +32,72 @@ export async function waitForSettled(sql: Sql, ids: (string | null)[]): Promise<
 	});
 }
 
-// Runs the first statement whose text or parameters contain `marker`, waits for `beforeLoss`,
-// then fails it as if the connection dropped after the commit but before the response arrived.
-// Another `code` fails it with an error the client does not retry.
-export function loseFirstResponse(
-	sql: Sql,
-	marker: string,
-	{ beforeLoss, code = "ECONNRESET" }: { beforeLoss?: () => Promise<void>; code?: string } = {},
-): Sql {
-	let lost = false;
-	return new Proxy(sql, {
-		apply(target, thisArg, args) {
-			const query = Reflect.apply(target, thisArg, args);
-			if (lost || !args.map(String).join().includes(marker)) return query;
-			lost = true;
-			return query.then(async () => {
-				await beforeLoss?.();
-				throw Object.assign(new Error(`lost response (${code})`), { code });
-			});
+type Intercept = (
+	/** Its text and parameters; one sent as text alone, such as `commit` or a migration, has none */
+	statement: { text: string; values?: unknown[] },
+	run: () => Promise<QueryResult>,
+	/** Gives the connection back to the pool before the statement's answer is passed on */
+	giveBack: () => void,
+) => Promise<QueryResult>;
+
+// The pool, with `around` run in place of every statement on its connections
+export function intercept(pool: Pool, around: Intercept): Pool {
+	const bound = (target: object, name: string | symbol) => {
+		const value: unknown = Reflect.get(target, name);
+		return typeof value === "function" ? value.bind(target) : value;
+	};
+	return new Proxy(pool, {
+		get(target, name) {
+			if (name !== "connect") return bound(target, name);
+			return async () => {
+				const client = await target.connect();
+				let held = true;
+				const release = (error?: Error | boolean) => {
+					if (held) client.release(error);
+					held = false;
+				};
+				return new Proxy(client, {
+					get(_, method) {
+						if (method === "release") return release;
+						if (method !== "query") return bound(client, method);
+						return (query: string | QueryConfig) => {
+							const statement: QueryConfig = typeof query === "string" ? { text: query } : query;
+							return around(statement, () => client.query(query), release);
+						};
+					},
+				});
+			};
 		},
 	});
 }
 
+// Runs the first statement whose text or parameters contain `marker`, waits for `beforeLoss`,
+// then fails it as if the connection dropped after the commit but before the response arrived.
+// Another `code` fails it with an error the client does not retry.
+export function loseFirstResponse(
+	pool: Pool,
+	marker: string,
+	{ beforeLoss, code = "ECONNRESET" }: { beforeLoss?: () => Promise<void>; code?: string } = {},
+): Pool {
+	let lost = false;
+	return intercept(pool, async ({ text, values }, run, giveBack) => {
+		// JSON parameters do not count: a registration holds the keys of everything it registers
+		const plain = values?.map(String).filter((value) => !/^[[{]/.test(value));
+		if (lost || !plain || ![text, ...plain].join().includes(marker)) return run();
+		lost = true;
+		await run();
+		giveBack();
+		await beforeLoss?.();
+		throw Object.assign(new Error(`lost response (${code})`), { code });
+	});
+}
+
 // Fails statements containing `marker` before they run while `fail` returns an error
-export function failStatements(sql: Sql, marker: string, fail: () => Error | null): Sql {
-	return new Proxy(sql, {
-		apply(target, thisArg, args) {
-			const query = Reflect.apply(target, thisArg, args);
-			if (!String(args[0]).includes(marker)) return query;
-			const error = fail();
-			return error ? Promise.reject(error) : query;
-		},
+export function failStatements(pool: Pool, marker: string, fail: () => Error | null): Pool {
+	return intercept(pool, async ({ text, values }, run) => {
+		const error = values && text.includes(marker) ? fail() : null;
+		if (error) throw error;
+		return run();
 	});
 }
 

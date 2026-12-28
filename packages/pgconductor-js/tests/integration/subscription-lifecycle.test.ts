@@ -42,7 +42,7 @@ describe("event subscription lifecycle", () => {
 		});
 		const definition = defineTask({ name: "on-user-created", payload: z.object({}) });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			events: [event],
 			context: {},
@@ -110,7 +110,7 @@ describe("event subscription lifecycle", () => {
 		});
 		const definition = defineTask({ name: "on-qualified-user", payload: z.object({}) });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			events: [event],
 			context: {},
@@ -196,7 +196,7 @@ describe("event subscription lifecycle", () => {
 		const secondDefinition = defineTask({ name: "second-handler", payload: z.object({}) });
 
 		const firstConductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([firstDefinition]),
 			events: [event],
 			context: {},
@@ -216,7 +216,7 @@ describe("event subscription lifecycle", () => {
 		await first.stop();
 
 		const secondConductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([secondDefinition]),
 			events: [event],
 			context: {},

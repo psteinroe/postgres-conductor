@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "vitest";
-import postgres, { type Sql } from "postgres";
+import { connect, type PoolSql } from "../fixtures/sql";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { DatabaseClient } from "../../src/database-client";
@@ -9,20 +9,20 @@ import { TaskSchemas } from "../../src/schemas";
 import { Deferred } from "../../src/lib/deferred";
 import { DefaultLogger } from "../../src/lib/logger";
 import { MigrationStore } from "../../src/migration-store";
-import { QueryBuilder, type GetExecutionsArgs } from "../../src/query-builder";
+import type { GetExecutionsArgs } from "../../src/query-builder";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { waitForCondition } from "../test-utils";
 
 let pool: TestDatabasePool;
 const databases: TestDatabase[] = [];
-const connections: Sql[] = [];
+const connections: PoolSql[] = [];
 
 beforeAll(async () => {
 	pool = await TestDatabasePool.create();
 }, 60000);
 
 afterEach(async () => {
-	await Promise.all(connections.map((sql) => sql.end({ timeout: 1 })));
+	await Promise.all(connections.map((sql) => sql.end()));
 	connections.length = 0;
 	await Promise.all(databases.map((db) => db.destroy()));
 	databases.length = 0;
@@ -35,12 +35,12 @@ afterAll(async () => {
 async function setup(name: string) {
 	const db = await pool.child();
 	databases.push(db);
-	const sql = postgres(db.url, { max: 5, onnotice: () => {} });
+	const sql = connect(db.url, { max: 5 });
 	connections.push(sql);
 	const def = defineTask({ name, payload: z.object({}) });
 	const heldDefinition = defineTask({ name: "held", payload: z.object({}) });
 	const conductor = Conductor.create({
-		sql,
+		pool: sql.pool,
 		tasks: TaskSchemas.fromSchema([def, heldDefinition]),
 		context: {},
 	});
@@ -288,11 +288,14 @@ test("stale recovery racing a claim leaves no execution locked to a deleted owne
 	await sql`update pgconductor._private_orchestrators set last_heartbeat_at = now() - interval '1 hour' where id = ${a}::uuid`;
 
 	// A's claim commits only after recovery started its delete
-	const claimSql = postgres(db.url, { max: 1, onnotice: () => {} });
+	const claimSql = connect(db.url, { max: 1 });
 	connections.push(claimSql);
 	const tx = await claimSql.reserve();
 	await tx`begin`;
-	const claim = await new DatabaseClient({ sql: tx, logger: new DefaultLogger() }).getExecutions({
+	const claim = await new DatabaseClient({
+		pool: tx.pool,
+		logger: new DefaultLogger(),
+	}).getExecutions({
 		orchestratorId: a,
 		queueName: "default",
 		batchSize: 1,

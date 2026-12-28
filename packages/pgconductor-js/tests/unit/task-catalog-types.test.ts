@@ -1,13 +1,9 @@
+import { mockPool } from "../mocks/pool.mock";
 import { describe, expect, test } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { defineTask } from "../../src/task-definition";
-
-const mockSql = Object.assign((() => Promise.resolve([])) as any, {
-	json: (val: any) => val,
-	unsafe: () => Promise.resolve([]),
-});
 
 const send = defineTask({
 	name: "send",
@@ -19,7 +15,7 @@ const counter = defineTask({
 });
 
 /** The definitions as the array itself, as `events` takes them. */
-const direct = Conductor.create({ sql: mockSql, tasks: [send, counter], context: {} });
+const direct = Conductor.create({ pool: mockPool(), tasks: [send, counter], context: {} });
 
 describe("tasks takes the definitions as an array, as events does", () => {
 	test("payloads and state are typed by the array's definitions", () => {

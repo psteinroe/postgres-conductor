@@ -32,7 +32,7 @@ describe("Task-Level Concurrency", () => {
 		const taskDef = defineTask({ name: "serial-task" });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -110,7 +110,7 @@ describe("Task-Level Concurrency", () => {
 		const taskDef = defineTask({ name: "parallel-task" });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -170,7 +170,7 @@ describe("Task-Level Concurrency", () => {
 		const taskDef = defineTask({ name: "unlimited-task" });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -227,7 +227,7 @@ describe("Task-Level Concurrency", () => {
 		const unlimitedDef = defineTask({ name: "unlimited-task" });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([limitedDef, unlimitedDef]),
 			context: {},
 		});
@@ -300,7 +300,7 @@ describe("Task-Level Concurrency", () => {
 
 		const create = () => {
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				tasks: TaskSchemas.fromSchema([taskDef]),
 				context: {},
 			});
@@ -365,7 +365,7 @@ describe("Task-Level Concurrency", () => {
 		const limitedDef = defineTask({ name: "limited-task" });
 		const otherDef = defineTask({ name: "other-task" });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([limitedDef, otherDef]),
 			context: {},
 		});
@@ -484,7 +484,7 @@ describe("Task-Level Concurrency", () => {
 			const db = await pool.child();
 			databases.push(db);
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				tasks: TaskSchemas.fromSchema([defineTask({ name: "limited-task" })]),
 				context: {},
 			});
@@ -540,7 +540,7 @@ describe("Task-Level Concurrency", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "batched" })]),
 			context: {},
 		});

@@ -1,6 +1,6 @@
+import { queryBuilder } from "../fixtures/sql";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
-import { QueryBuilder } from "../../src/query-builder";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { incompressible } from "../test-utils";
 
@@ -34,7 +34,7 @@ describe("one event for many waits", () => {
 
 	beforeEach(async () => {
 		db = await pool.child();
-		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 		await db.client.registerWorker({
 			queueName: "default",
 			taskSpecs: [{ key: "waiter", queue: "default" }],
@@ -131,7 +131,7 @@ describe("one event for many waits", () => {
 
 			const [row] = await db.sql<{ "QUERY PLAN": { Plan: PlanNode }[] }[]>`
 				explain (analyze, format json)
-				${new QueryBuilder(db.sql).buildDispatchCustomEvents({ eventIds, orchestratorId })}
+				${queryBuilder(db.sql).buildDispatchCustomEvents({ eventIds, orchestratorId })}
 			`;
 
 			const plan = row?.["QUERY PLAN"][0]?.Plan;

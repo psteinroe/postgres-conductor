@@ -46,7 +46,7 @@ describe("Batch Processing", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			context: {},
 		});
@@ -104,7 +104,7 @@ describe("Batch Processing", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			context: {},
 		});
@@ -161,7 +161,7 @@ describe("Batch Processing", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			context: {},
 		});
@@ -218,7 +218,7 @@ describe("Batch Processing", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			context: {},
 		});
@@ -281,7 +281,7 @@ describe("Batch Processing", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			context: {},
 		});
@@ -337,7 +337,7 @@ describe("Batch Processing", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([batchedTask, normalTask]),
 			context: {},
 		});
@@ -404,7 +404,7 @@ describe("Batch Processing", () => {
 		const batched = defineTask({ name: "batched", payload: z.object({}) });
 		const normal = defineTask({ name: "normal", payload: z.object({}) });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([batched, normal]),
 			context: {},
 		});
@@ -452,7 +452,7 @@ describe("Batch Processing", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			context: {},
 		});
@@ -496,7 +496,7 @@ describe("Batch Processing", () => {
 		const feeder = defineTask({ name: "feeder", payload: z.object({}) });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([fill, feeder]),
 			context: {},
 		});
@@ -545,7 +545,7 @@ describe("Batch Processing", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			context: {},
 		});

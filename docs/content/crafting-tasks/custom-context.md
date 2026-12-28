@@ -11,7 +11,7 @@ import { EmailService } from "./services/email";
 import { S3Client } from "./services/storage";
 
 const conductor = Conductor.create({
-  sql,
+  pool,
   tasks: [myTask],
   context: {
     email: new EmailService(),
@@ -55,7 +55,7 @@ TypeScript infers the context type automatically.
 
 ```typescript
 const conductor = Conductor.create({
-  sql,
+  pool,
   tasks: [myTask],
   context: { db },
   middleware: [

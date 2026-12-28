@@ -17,14 +17,13 @@
 // the suspended W) into the past instead of moving the clock. After each step the test reads the
 // observed variables on a connection of its own, in one snapshot, so observations are in commit
 // order.
-import postgres, { type Sql } from "postgres";
+import { connect, queryBuilder, type PoolSql } from "../fixtures/sql";
 import { z } from "zod";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
 import { defineTask } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
-import { QueryBuilder } from "../../src/query-builder";
 import type { ExecutionResult } from "../../src/database-client";
 import { TestDatabasePool } from "../fixtures/test-database";
 import { waitForCondition } from "../test-utils";
@@ -119,7 +118,7 @@ type StepResult = {
 };
 
 async function readState(
-	sql: Sql,
+	sql: PoolSql,
 	ids: Record<A, string>,
 	waiterId: string,
 	waiter: { done: boolean; returned: Set<number> },
@@ -247,9 +246,9 @@ describe("ResultWaits", () => {
 	async function setup(options: SetupOptions = {}): Promise<Harness> {
 		const db = await pool.child();
 		// several connections: the race waits on a lock while other steps run
-		const sql = postgres(db.url, { max: 6, onnotice: () => {} });
-		const observer = postgres(db.url, { max: 1, onnotice: () => {} });
-		const conductor = Conductor.create({ sql, tasks, context: {} });
+		const sql = connect(db.url, { max: 6 });
+		const observer = connect(db.url, { max: 1 });
+		const conductor = Conductor.create({ pool: sql.pool, tasks, context: {} });
 		const client = conductor.db;
 		await conductor.ensureInstalled();
 
@@ -382,7 +381,7 @@ describe("ResultWaits", () => {
 				results: [settlement(a, settles.result)],
 			};
 			const statement = tx.run(async (t) => {
-				const query = new QueryBuilder(t).buildReturnExecutions(args);
+				const query = queryBuilder(t).buildReturnExecutions(args);
 				if (query) await query;
 			});
 			// surfaced at SettleLock or SettleCommit

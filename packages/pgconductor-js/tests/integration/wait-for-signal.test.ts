@@ -1,5 +1,6 @@
+import type { Pool } from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
-import postgres, { type Sql } from "postgres";
+import { connect, type Sql } from "../fixtures/sql";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
@@ -7,7 +8,7 @@ import { defineTask } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
 import { Deferred } from "../../src/lib/deferred";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
-import { waitForCondition } from "../test-utils";
+import { intercept, waitForCondition } from "../test-utils";
 
 const sessionDefinition = defineTask({ name: "session", payload: z.object({ id: z.string() }) });
 const toolDefinition = defineTask({ name: "tool", returns: z.object({ done: z.boolean() }) });
@@ -15,18 +16,15 @@ const toolDefinition = defineTask({ name: "tool", returns: z.object({ done: z.bo
 type Handler = (id: string, ctx: any) => Promise<void>;
 
 // Holds the response of the first statement with `marker` among its parameters until `until` resolves
-function holdFirstResponse(sql: Sql, marker: string, until: () => Promise<void>): Sql {
+function holdFirstResponse(pool: Pool, marker: string, until: () => Promise<void>): Pool {
 	let held = false;
-	return new Proxy(sql, {
-		apply(target, thisArg, args) {
-			const query = Reflect.apply(target, thisArg, args);
-			if (held || !args.slice(1).includes(marker)) return query;
-			held = true;
-			return query.then(async (rows: unknown) => {
-				await until();
-				return rows;
-			});
-		},
+	return intercept(pool, async ({ values }, run, giveBack) => {
+		if (held || !values?.includes(marker)) return run();
+		held = true;
+		const result = await run();
+		giveBack();
+		await until();
+		return result;
 	});
 }
 
@@ -53,7 +51,7 @@ describe("ctx.waitForAny signal branches (Postgres integration)", () => {
 	async function db() {
 		const database = await pool.child();
 		databases.push(database);
-		await Conductor.create({ sql: database.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: database.pool, context: {} }).ensureInstalled();
 		return database;
 	}
 
@@ -64,17 +62,17 @@ describe("ctx.waitForAny signal branches (Postgres integration)", () => {
 			tool = async () => {},
 			orchestratorCount = 1,
 			clock = false,
-			sql = database.sql,
+			from = database.pool,
 		}: {
 			session: Handler;
 			tool?: () => Promise<void>;
 			orchestratorCount?: number;
 			clock?: boolean;
-			sql?: Sql;
+			from?: Pool;
 		},
 	) {
 		const conductor = Conductor.create({
-			sql,
+			pool: from,
 			tasks: TaskSchemas.fromSchema([sessionDefinition, toolDefinition]),
 			context: {},
 			clock: clock ? database.clock : undefined,
@@ -145,7 +143,7 @@ describe("ctx.waitForAny signal branches (Postgres integration)", () => {
 	}
 
 	function registerIdle(
-		sql: postgres.Sql,
+		sql: Sql,
 		sessionId: string,
 		{ orchestratorId, claimToken }: { orchestratorId: string; claimToken: string },
 	) {
@@ -203,7 +201,7 @@ describe("ctx.waitForAny signal branches (Postgres integration)", () => {
 		const release = new Deferred<void>();
 		const winners: unknown[] = [];
 		// The step read returns only once the handler returned and its signal is acknowledged
-		const sql = holdFirstResponse(database.sql, "idle-after-ack", () =>
+		const from = holdFirstResponse(database.pool, "idle-after-ack", () =>
 			waitForCondition(async () => {
 				const [row] = await database.sql`
 					select 1 from pgconductor._private_execution_signals
@@ -223,7 +221,7 @@ describe("ctx.waitForAny signal branches (Postgres integration)", () => {
 				release.resolve();
 				winners.push(await winner);
 			},
-			sql,
+			from,
 		});
 
 		const sessionId = await conductor.invoke({ name: "session" }, { id: "acked" });
@@ -241,9 +239,9 @@ describe("ctx.waitForAny signal branches (Postgres integration)", () => {
 		await stopOrchestrators();
 		const sessionId = await conductor.invoke({ name: "session" }, { id: "race" });
 		const claimed = await claim(database, sessionId);
-		const registration = postgres(database.url, { max: 1 });
-		const sender = postgres(database.url, { max: 1 });
-		const observer = postgres(database.url, { max: 1 });
+		const registration = connect(database.url, { max: 1 });
+		const sender = connect(database.url, { max: 1 });
+		const observer = connect(database.url, { max: 1 });
 		const registered = new Deferred<void>();
 		const commit = new Deferred<void>();
 
@@ -289,9 +287,9 @@ describe("ctx.waitForAny signal branches (Postgres integration)", () => {
 		await stopOrchestrators();
 		const sessionId = await conductor.invoke({ name: "session" }, { id: "race" });
 		const claimed = await claim(database, sessionId);
-		const registration = postgres(database.url, { max: 1 });
-		const sender = postgres(database.url, { max: 1 });
-		const observer = postgres(database.url, { max: 1 });
+		const registration = connect(database.url, { max: 1 });
+		const sender = connect(database.url, { max: 1 });
+		const observer = connect(database.url, { max: 1 });
 		const stored = new Deferred<void>();
 		const commit = new Deferred<void>();
 

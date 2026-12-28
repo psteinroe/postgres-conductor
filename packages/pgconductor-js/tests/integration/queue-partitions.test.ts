@@ -1,10 +1,9 @@
-import type { Sql } from "postgres";
+import { queryBuilder, type Sql } from "../fixtures/sql";
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { defineEvent } from "../../src/event-definition";
 import { Orchestrator } from "../../src/orchestrator";
-import { QueryBuilder } from "../../src/query-builder";
 import { TaskSchemas } from "../../src/schemas";
 import { defineTask } from "../../src/task-definition";
 import { install, openSession, outcome, type Session } from "../fixtures/sessions";
@@ -33,7 +32,7 @@ describe("queue partitions", () => {
 
 	async function executeOnEachQueue(db: TestDatabase, queues: string[]) {
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema(queues.map((queue) => defineTask({ name: "work", queue }))),
 			context: {},
 		});
@@ -418,7 +417,7 @@ describe("queue partitions", () => {
 		// A plan locks every partition it covers, also those it prunes when it runs
 		const locked = await db.sql.begin(async (tx) => {
 			await tx`set local plan_cache_mode = force_generic_plan`;
-			await new QueryBuilder(tx).buildGetExecutions({
+			await queryBuilder(tx).buildGetExecutions({
 				orchestratorId,
 				queueName: "first",
 				batchSize: 1,
@@ -460,7 +459,7 @@ describe("queue partitions", () => {
 		databases.push(db);
 		const event = defineEvent({ name: "thing.happened", payload: z.object({}) });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "on-thing", queue: "doomed", payload: z.object({}) }),
 				defineTask({ name: "on-thing", payload: z.object({}) }),
@@ -510,7 +509,7 @@ describe("queue partitions", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "charge" }),
 				defineTask({ name: "failed-charge", queue: "doomed" }),

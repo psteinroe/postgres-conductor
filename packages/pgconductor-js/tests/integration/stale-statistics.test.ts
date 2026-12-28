@@ -1,4 +1,4 @@
-import postgres, { type Sql } from "postgres";
+import { connect, type Sql } from "../fixtures/sql";
 import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
@@ -24,7 +24,7 @@ describe("a burst into a queue that was empty", () => {
 
 	beforeEach(async () => {
 		db = await pool.child();
-		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 	});
 
 	async function createQueue(queue: string) {
@@ -126,7 +126,7 @@ describe("a burst into a queue that was empty", () => {
 	test("leaves a partition alone while something else maintains it", async () => {
 		const partition = await createQueue("default");
 		await insert(db.sql, "default", BURST);
-		const other = postgres(db.url, { max: 1 });
+		const other = connect(db.url, { max: 1 });
 		try {
 			await other.begin(async (tx) => {
 				await tx.unsafe(`lock table ${partition} in share update exclusive mode`);
@@ -141,7 +141,7 @@ describe("a burst into a queue that was empty", () => {
 	test("a worker refreshes the statistics, again once a burst analyzed early commits", async () => {
 		const definition = defineTask({ name: "burst" });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			context: {},
 		});
@@ -155,7 +155,7 @@ describe("a burst into a queue that was empty", () => {
 			tasks: [task],
 			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50, concurrency: BATCH },
 		});
-		const other = postgres(db.url, { max: 1 });
+		const other = connect(db.url, { max: 1 });
 		await orchestrator.start();
 		try {
 			await other.begin(async (tx) => {

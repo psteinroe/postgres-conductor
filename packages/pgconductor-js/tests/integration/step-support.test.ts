@@ -36,7 +36,7 @@ describe("Step Support", () => {
 		});
 		const done = new Deferred<number[]>();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			context: {},
 		});
@@ -81,7 +81,7 @@ describe("Step Support", () => {
 		const stepsCompleted = new Deferred<void>();
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			context: {},
 		});
@@ -129,7 +129,7 @@ describe("Step Support", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "read-steps" })]),
 			context: {},
 		});
@@ -181,7 +181,7 @@ describe("Step Support", () => {
 		const completed = new Deferred<void>();
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			context: {},
 		});
@@ -230,7 +230,7 @@ describe("Step Support", () => {
 	test("loadStep() returns saved steps after the claim moved to another orchestrator", async () => {
 		const db = await pool.child();
 		databases.push(db);
-		const conductor = Conductor.create({ sql: db.sql, context: {} });
+		const conductor = Conductor.create({ pool: db.pool, context: {} });
 		await conductor.ensureInstalled();
 		await db.client.registerWorker({
 			queueName: "default",

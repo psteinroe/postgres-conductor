@@ -10,7 +10,8 @@ Create a new Conductor instance:
 import { Conductor } from "pgconductor-js";
 
 const conductor = Conductor.create({
-  sql,                  // postgres.js SQL instance (or use connectionString)
+  pool,                 // node-postgres pool (or use connectionString)
+  prepare?,             // Set to false to send every statement in full
   tasks,                // task definitions from defineTask, e.g. [sendEmail]
   context,              // Custom context object
   middleware?,          // Optional per-attempt middleware
@@ -25,8 +26,9 @@ const conductor = Conductor.create({
 
 **Parameters:**
 
-- `sql`: postgres.js SQL instance (mutually exclusive with `connectionString`)
-- `connectionString`: Postgres connection string (mutually exclusive with `sql`)
+- `pool`: a [node-postgres](https://node-postgres.com) `Pool` (mutually exclusive with `connectionString`)
+- `connectionString`: Postgres connection string (mutually exclusive with `pool`)
+- `prepare`: (optional) `false` turns prepared statements off, for a [pooler](../getting-started/installation.md#connection-poolers) without support for them. Default `true`
 - `tasks`: the task definitions from `defineTask`, as an array (`[sendEmail, processOrder]`), or `TaskSchemas` to add type-only ones (`TaskSchemas.fromUnion<…>()`, which chains `.fromSchema([…])`)
 - `context`: Object passed to task handlers as `ctx.{property}` (see [Custom Context](../crafting-tasks/custom-context.md))
 - `middleware`: (optional) Functions that run around every attempt of a non-batch task and can add to `ctx` (see [Middleware](../crafting-tasks/custom-context.md#middleware))
@@ -34,15 +36,17 @@ const conductor = Conductor.create({
 - `events`: (optional) Array of event definitions from `defineEvent()` for typed custom events
 - `eventRetention`: (optional) How long emitted events are kept after dispatch, as a [retention policy](../crafting-tasks/retention.md); default `{ days: 1 }`. It bounds what [`conductor.listEvents()`](#conductorlistevents) reads and how long `dedupe_key`s are remembered. `true` removes an event when its dispatch completes, and the next daily maintenance permanently removes the ones dispatched before
 - `metadata`: (optional) Standard Schema that types and validates execution metadata (see [Execution Metadata](../crafting-tasks/execution-metadata.md))
-- `clock`: (optional) Object with `now(): Date` that workers use instead of the system clock for cron schedules and time windows, still corrected to database time. Tests pass `createTestClock(sql)` (see [Testing](../crafting-tasks/testing.md))
+- `clock`: (optional) Object with `now(): Date` that workers use instead of the system clock for cron schedules and time windows, still corrected to database time. Tests pass `createTestClock(pool)` (see [Testing](../crafting-tasks/testing.md))
 - `telemetry`: (optional) `false` disables OpenTelemetry spans and trace context propagation. Enabled by default, using the globally registered provider
 
 **Connection options:**
 
 ```typescript
-// Option 1: Use existing postgres.js instance
+// Option 1: Use a pool you already have
+const pool = new pg.Pool({ connectionString });
+pool.on("error", (error) => logger.warn("An idle database connection failed", error));
 const conductor = Conductor.create({
-  sql: postgres(connectionString),
+  pool,
   tasks,
   context,
 });
@@ -55,9 +59,11 @@ const conductor = Conductor.create({
 });
 ```
 
-With `connectionString`, the Conductor owns the connection pool. Call [`conductor.close()`](#conductorclose) when you are done with it. A `sql` instance you pass in stays yours to close.
+With `connectionString`, the Conductor owns the connection pool. Call [`conductor.close()`](#conductorclose) when you are done with it. A `pool` you pass in stays yours to close, and its `error` events are yours to handle: node-postgres emits one when an idle connection fails, and without any listener it would end the process, so Postgres Conductor adds one if the pool has none.
 
-If your app opens transactions on a `sql` instance it shares with Postgres Conductor, read [Invoking in a Transaction](#invoking-in-a-transaction): calling the conductor inside them can hang under load.
+node-postgres reads the connection string: `sslmode=require` verifies the server's certificate like `verify-full`; `sslmode=no-verify` does not.
+
+If your app opens transactions on a `pool` it shares with Postgres Conductor, read [Invoking in a Transaction](#invoking-in-a-transaction): calling the conductor inside them can hang under load.
 
 ## conductor.createTask()
 
@@ -173,36 +179,44 @@ Returns one ID per item, in the order of the items: `ids[i]` belongs to the `i`t
 
 ### Invoking in a Transaction
 
-To invoke a task only if your transaction commits, create a conductor on the transaction's own `sql`:
+To invoke a task only if your transaction commits, create a conductor on the transaction's own `client`:
 
 ```typescript
-await sql.begin(async (tx) => {
-  await tx`insert into orders ${tx(order)}`;
+const client = await pool.connect();
+try {
+  await client.query("begin");
+  await client.query("insert into orders (id) values ($1)", [order.id]);
 
-  const txConductor = Conductor.create({ sql: tx, tasks, context: {} });
+  const txConductor = Conductor.create({ client, tasks, context: {} });
   await txConductor.invoke({ name: "send-receipt" }, { orderId: order.id });
-});
+  await client.query("commit");
+} catch (error) {
+  await client.query("rollback");
+  throw error;
+} finally {
+  client.release();
+}
 ```
 
 The invocation commits and rolls back with the transaction. [`emit()`](#conductoremit) (pass `events` too) and [`signalWithStart()`](#conductorsignalwithstart) work the same way. Use such a conductor only inside its transaction, and not for an orchestrator. Keep the transaction short: another `signalWithStart()` for the same key waits until it ends.
 
-**Don't call a conductor that shares the pool inside `sql.begin()`.** The call is not part of the transaction, and it needs a second connection from the pool:
+**Don't call a conductor that shares the pool inside a transaction.** The call is not part of the transaction, and it needs a second connection from the pool:
 
 ```typescript
 // ❌ Can hang for good
-await sql.begin(async (tx) => {
-  await tx`insert into orders ${tx(order)}`;
-  await conductor.invoke({ name: "send-receipt" }, { orderId: order.id });
-});
+await client.query("begin");
+await client.query("insert into orders (id) values ($1)", [order.id]);
+await conductor.invoke({ name: "send-receipt" }, { orderId: order.id });
+await client.query("commit");
 ```
 
-Once as many transactions are open as the pool has connections (10 by default), each waits for a connection that only another can free. The same happens in a handler that calls `ctx.step()` or another `ctx` method inside `sql.begin()`, and then `orchestrator.stop()` hangs too. To avoid it:
+Once as many transactions are open as the pool has connections (10 by default), each waits for a connection that only another can free. The same happens in a handler that calls `ctx.step()` or another `ctx` method inside a transaction, and then `orchestrator.stop()` hangs too. To avoid it:
 
-- **In requests**, use a conductor on `tx`, as above, or invoke after the transaction.
-- **In handlers**, put the transaction inside the step: `ctx.step("save", () => sql.begin((tx) => saveAll(tx, data)))`.
+- **In requests**, use a conductor on `client`, as above, or invoke after the transaction.
+- **In handlers**, put the transaction inside the step: `ctx.step("save", () => saveAll(pool, data))`.
 - **If you must nest them**, give Postgres Conductor its own pool through `connectionString`, or make the shared pool larger than the worker's `concurrency` plus all other transactions open at once.
 
-An own pool also keeps `invoke()` from waiting behind your app's slow queries. With it, a call inside `sql.begin()` does not hang, but it still commits on its own.
+An own pool also keeps `invoke()` from waiting behind your app's slow queries. With it, a call inside a transaction does not hang, but it still commits on its own.
 
 ## conductor.createWorker()
 
@@ -471,7 +485,7 @@ await orchestrator.stop();
 await conductor.close();
 ```
 
-Stopping an orchestrator leaves the connection open, so the conductor can keep invoking tasks and the orchestrator can be started again. Close the conductor last. If you passed in a `sql` instance, `close()` does nothing; call `sql.end()` yourself.
+Stopping an orchestrator leaves the connection open, so the conductor can keep invoking tasks and the orchestrator can be started again. Close the conductor last. If you passed in a `pool`, `close()` does nothing; call `pool.end()` yourself.
 
 ## What's Next?
 

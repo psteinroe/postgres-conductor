@@ -1,4 +1,5 @@
-import postgres, { type Sql } from "postgres";
+import { connectionError, intercept } from "../test-utils";
+import { connect as connectTo, type PoolSql } from "../fixtures/sql";
 import { afterAll, afterEach, beforeAll, expect, test, vi } from "vitest";
 import { Conductor } from "../../src/conductor";
 import { DatabaseClient } from "../../src/database-client";
@@ -15,7 +16,7 @@ const latest = new MigrationStore().getLatestMigrationNumber();
 
 let pool: TestDatabasePool;
 const databases: TestDatabase[] = [];
-const connections: Sql[] = [];
+const connections: PoolSql[] = [];
 
 beforeAll(async () => {
 	pool = await TestDatabasePool.create();
@@ -24,7 +25,7 @@ beforeAll(async () => {
 afterEach(async () => {
 	vi.useRealTimers();
 	vi.restoreAllMocks();
-	await Promise.all(connections.map((sql) => sql.end({ timeout: 1 })));
+	await Promise.all(connections.map((sql) => sql.end()));
 	connections.length = 0;
 	await Promise.all(databases.map((db) => db.destroy()));
 	databases.length = 0;
@@ -41,13 +42,13 @@ async function child() {
 }
 
 function connect(db: TestDatabase) {
-	const sql = postgres(db.url, { max: 1, onnotice: () => {} });
+	const sql = connectTo(db.url, { max: 1 });
 	connections.push(sql);
 	return sql;
 }
 
-function client(sql: Sql) {
-	return new DatabaseClient({ sql, logger: new DefaultLogger() });
+function client(sql: PoolSql) {
+	return new DatabaseClient({ pool: sql.pool, logger: new DefaultLogger() });
 }
 
 async function until(predicate: () => Promise<boolean>) {
@@ -71,7 +72,7 @@ function breakingMigration(sql: string) {
 
 test("ensureInstalled completes a database that has only migration 0", async () => {
 	const db = await child();
-	const conductor = Conductor.create({ sql: connect(db), context: {} });
+	const conductor = Conductor.create({ pool: connect(db).pool, context: {} });
 	const bootstrap = new MigrationStore().getMigration(0);
 	if (!bootstrap) throw new Error("missing bootstrap migration");
 	await conductor.db.applyMigration(bootstrap);
@@ -84,8 +85,8 @@ test("ensureInstalled completes a database that has only migration 0", async () 
 
 test("concurrent fresh installs both succeed", async () => {
 	const db = await child();
-	const a = Conductor.create({ sql: connect(db), context: {} });
-	const b = Conductor.create({ sql: connect(db), context: {} });
+	const a = Conductor.create({ pool: connect(db).pool, context: {} });
+	const b = Conductor.create({ pool: connect(db).pool, context: {} });
 
 	// Both read "not installed"; B continues once A has finished
 	const bothRead = new Deferred<void>();
@@ -117,20 +118,12 @@ test("ensureInstalled survives a lost bootstrap commit response", async () => {
 	const sql = connect(db);
 	let begins = 0;
 	// The first transaction commits, then fails like a dropped connection
-	const lossy = new Proxy(sql, {
-		get(target, prop) {
-			if (prop !== "begin") return Reflect.get(target, prop);
-			return async (...args: Parameters<Sql["begin"]>) => {
-				const result = await target.begin(...args);
-				begins += 1;
-				if (begins === 1) {
-					throw Object.assign(new Error("injected ECONNRESET"), { code: "ECONNRESET" });
-				}
-				return result;
-			};
-		},
+	const lossy = intercept(sql.pool, async ({ text }, run) => {
+		const result = await run();
+		if (text === "commit" && ++begins === 1) throw connectionError();
+		return result;
 	});
-	const conductor = Conductor.create({ sql: lossy, context: {} });
+	const conductor = Conductor.create({ pool: lossy, context: {} });
 
 	await conductor.ensureInstalled();
 
@@ -140,7 +133,7 @@ test("ensureInstalled survives a lost bootstrap commit response", async () => {
 
 test("ensureInstalled rejects a schema newer than the code", async () => {
 	const db = await child();
-	const conductor = Conductor.create({ sql: connect(db), context: {} });
+	const conductor = Conductor.create({ pool: connect(db).pool, context: {} });
 	await conductor.ensureInstalled();
 	await db.sql`
 		insert into pgconductor.schema_migrations (version, name)
@@ -212,7 +205,7 @@ test("an older orchestrator that registers during a breaking migration does not 
 	const db = await child();
 	const migrator = client(connect(db));
 	const blocker = connect(db);
-	const conductor = Conductor.create({ sql: connect(db), context: {} });
+	const conductor = Conductor.create({ pool: connect(db).pool, context: {} });
 	await conductor.ensureInstalled();
 
 	// The migration holds its locks until the test releases the advisory lock
@@ -288,7 +281,7 @@ test("a waiting process sees that another one migrated without taking the lock",
 test("a schema that becomes newer than the code during the wait is rejected", async () => {
 	const db = await child();
 	const holder = await lockHolder(db);
-	const conductor = Conductor.create({ sql: connect(db), context: {} });
+	const conductor = Conductor.create({ pool: connect(db).pool, context: {} });
 	const busy = foundBusy(conductor.db);
 	const waiting = conductor.ensureInstalled();
 	waiting.catch(() => {});

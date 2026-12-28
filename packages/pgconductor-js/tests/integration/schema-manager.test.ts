@@ -1,4 +1,4 @@
-import postgres from "postgres";
+import { connect } from "../fixtures/sql";
 import { test, expect, describe, beforeAll, afterAll, afterEach, vi } from "vitest";
 import { TestDatabasePool } from "../fixtures/test-database";
 import type { TestDatabase } from "../fixtures/test-database";
@@ -33,7 +33,7 @@ describe("SchemaManager", () => {
 	test("ensureLatest works on clean database", async () => {
 		const db = await pool.child({ installed: false });
 		databases.push(db);
-		const client = new DatabaseClient({ sql: db.sql, logger: new DefaultLogger() });
+		const client = new DatabaseClient({ pool: db.pool, logger: new DefaultLogger() });
 		const schemaManager = new SchemaManager(client);
 
 		const controller = new AbortController();
@@ -63,7 +63,7 @@ describe("SchemaManager", () => {
 	test("aborting stops waiting for older orchestrators to exit", async () => {
 		const db = await pool.child({ installed: false });
 		databases.push(db);
-		const client = new DatabaseClient({ sql: db.sql, logger: new DefaultLogger() });
+		const client = new DatabaseClient({ pool: db.pool, logger: new DefaultLogger() });
 		await new SchemaManager(client).ensureLatest(new AbortController().signal);
 
 		await client.registerOrchestrator({
@@ -119,7 +119,7 @@ describe("SchemaManager", () => {
 		const installedBefore = async () => {
 			const db = await pool.child({ installed: false });
 			databases.push(db);
-			const client = new DatabaseClient({ sql: db.sql, logger: new DefaultLogger() });
+			const client = new DatabaseClient({ pool: db.pool, logger: new DefaultLogger() });
 			const store = new MigrationStore();
 			for (let version = 0; version < migration; version++) {
 				const earlier = store.getMigration(version);
@@ -139,7 +139,7 @@ describe("SchemaManager", () => {
 
 		test("gives up on the lock and is tried again", async () => {
 			const { db, client, exchange } = await installedBefore();
-			const other = postgres(db.url, { max: 1 });
+			const other = connect(db.url, { max: 1 });
 			const release = new Deferred<void>();
 			const locked = new Deferred<void>();
 			const reading = other.begin(async (tx) => {
@@ -189,7 +189,7 @@ describe("SchemaManager", () => {
 		for (let installed = 1; installed < latest; installed++) {
 			const db = await pool.child({ installed: false });
 			databases.push(db);
-			const client = new DatabaseClient({ sql: db.sql, logger: new DefaultLogger() });
+			const client = new DatabaseClient({ pool: db.pool, logger: new DefaultLogger() });
 			// As a release that knew migrations up to `installed` left the database
 			for (let version = 0; version <= installed; version++) {
 				const migration = store.getMigration(version);

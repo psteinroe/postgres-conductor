@@ -47,7 +47,7 @@ describe("idle polling", () => {
 		} = {},
 	) {
 		const db = await pool.child();
-		const conductor = Conductor.create({ sql: db.sql, tasks, context: {} });
+		const conductor = Conductor.create({ pool: db.pool, tasks, context: {} });
 		await conductor.ensureInstalled();
 		const task = conductor.createTask(
 			{ name: "work", ...options },
@@ -237,7 +237,7 @@ describe("idle polling", () => {
 
 	async function installed() {
 		const db = await pool.child();
-		const conductor = Conductor.create({ sql: db.sql, tasks, context: {} });
+		const conductor = Conductor.create({ pool: db.pool, tasks, context: {} });
 		await conductor.ensureInstalled();
 		return { db, conductor };
 	}

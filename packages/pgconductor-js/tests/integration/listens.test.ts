@@ -1,11 +1,11 @@
 import { z } from "zod";
-import postgres from "postgres";
+import { connect, queryBuilder } from "../fixtures/sql";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
 import { ListenHeldError } from "../../src/database-client";
 import { defineEvent } from "../../src/event-definition";
 import { Orchestrator } from "../../src/orchestrator";
-import { QueryBuilder, type EmitEventArgs } from "../../src/query-builder";
+import { type EmitEventArgs } from "../../src/query-builder";
 import { TaskSchemas } from "../../src/schemas";
 import { defineTask } from "../../src/task-definition";
 import type { TaskContext } from "../../src/task-context";
@@ -54,7 +54,7 @@ describe("Listens", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([threadDefinition, routeDefinition]),
 			events: [message],
 			context: {},
@@ -200,7 +200,7 @@ describe("Listens", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([threadDefinition, routeDefinition]),
 			events: [message, joined],
 			context: {},
@@ -225,7 +225,7 @@ describe("Listens", () => {
 			],
 		});
 		const orchestratorId = await db.registerOrchestrator();
-		const builder = new QueryBuilder(db.sql);
+		const builder = queryBuilder(db.sql);
 		const start = (
 			key: string,
 			listen: Parameters<typeof conductor.signalWithStart>[0]["listen"],
@@ -275,7 +275,7 @@ describe("Listens", () => {
 		`;
 		expect(stored).toEqual({ signals: 0, routed: 0 });
 		// not_null_violation of the signal's name
-		expect(error).toMatchObject({ code: "23502", column_name: "name" });
+		expect(error).toMatchObject({ code: "23502", column: "name" });
 	});
 
 	test("each signal of a batch gets its own event, which the first statement does not return", async () => {
@@ -587,10 +587,10 @@ describe("Listens", () => {
 		const total = 8;
 		const { db, conductor } = await setup(async () => {});
 		// A pool of its own, so the calls run concurrently
-		const sql = postgres(db.url, { max: total });
+		const sql = connect(db.url, { max: total });
 		cleanups.push(() => sql.end());
 		const sender = Conductor.create({
-			sql,
+			pool: sql.pool,
 			tasks: TaskSchemas.fromSchema([threadDefinition, routeDefinition]),
 			events: [message],
 			context: {},

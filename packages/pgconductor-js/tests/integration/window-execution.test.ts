@@ -61,7 +61,7 @@ describe("Window Execution", () => {
 		const stepFn = vi.fn((n: number) => n * 2);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			clock: db.clock,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			// Pass the clock so the task can advance time
@@ -138,7 +138,7 @@ describe("Window Execution", () => {
 		const afterCheckpoint = vi.fn(() => "after");
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			clock: db.clock,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			// Pass the clock so the task can advance time
@@ -212,7 +212,7 @@ describe("Window Execution", () => {
 		const stepFn = vi.fn((n: number) => n * 2);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			clock: db.clock,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			context: {},
@@ -286,7 +286,7 @@ describe("Window Execution", () => {
 		const stepFn = vi.fn((n: number) => n * 2);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			clock: db.clock,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			context: {},
@@ -351,7 +351,7 @@ describe("Window Execution", () => {
 		await db.clock.set(new Date(`2024-01-01T${time}Z`));
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			clock: db.clock,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "nightly", payload: z.object({}) })]),
 			context: {},
@@ -388,7 +388,7 @@ describe("Window Execution", () => {
 		await db.clock.set(new Date("2024-01-01T23:59:00Z"));
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			clock: db.clock,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "nightly", payload: z.object({}) })]),
 			context: {},

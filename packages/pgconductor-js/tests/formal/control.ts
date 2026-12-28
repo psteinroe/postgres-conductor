@@ -1,7 +1,7 @@
 // Interleaving controls for conformance and replay tests: pause handlers and database calls at
 // chosen points, hold row locks on a connection of the test's own, and wait until a statement
 // blocks on them. Nothing here knows a model.
-import postgres, { type Sql, type TransactionSql } from "postgres";
+import { connect, type Sql, type TransactionSql, type PoolSql } from "../fixtures/sql";
 import { Deferred } from "../../src/lib/deferred";
 import { waitForCondition } from "../test-utils";
 
@@ -182,7 +182,7 @@ export class OpenTransaction {
 	private readonly finished: Promise<void>;
 
 	private constructor(
-		private readonly sql: Sql,
+		private readonly sql: PoolSql,
 		readonly pid: number,
 		ready: Deferred<void>,
 	) {
@@ -213,7 +213,7 @@ export class OpenTransaction {
 	}
 
 	static async open(url: string): Promise<OpenTransaction> {
-		const sql = postgres(url, { max: 1, onnotice: () => {} });
+		const sql = connect(url, { max: 1 });
 		const [row] = await sql<{ pid: number }[]>`select pg_backend_pid() as pid`;
 		if (!row) throw new Error("no backend pid");
 		const ready = new Deferred<void>();

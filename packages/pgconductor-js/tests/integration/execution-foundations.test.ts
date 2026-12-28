@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
-import postgres from "postgres";
+import { connect } from "../fixtures/sql";
 import { Conductor } from "../../src/conductor";
 import { DatabaseClient } from "../../src/database-client";
 import { DefaultLogger } from "../../src/lib/logger";
@@ -27,7 +27,7 @@ describe("execution foundations", () => {
 	async function database(): Promise<TestDatabase> {
 		const database = await pool.child();
 		databases.push(database);
-		const conductor = Conductor.create({ sql: database.sql, context: {} });
+		const conductor = Conductor.create({ pool: database.pool, context: {} });
 		await conductor.ensureInstalled();
 		return database;
 	}
@@ -363,7 +363,7 @@ describe("execution foundations", () => {
 			where id = any(${[oldestId, nextId]}::uuid[]) and queue = 'retention-lock'
 		`;
 
-		const blockerSql = postgres(db.url, { max: 1 });
+		const blockerSql = connect(db.url, { max: 1 });
 		let releaseLock = () => {};
 		let markLocked = () => {};
 		const lockRelease = new Promise<void>((resolve) => {
@@ -724,9 +724,9 @@ describe("execution foundations", () => {
 		).executions;
 		if (!claimed) throw new Error("expected claim");
 
-		const blockerSql = postgres(db.url, { max: 1 });
-		const settlerSql = postgres(db.url, { max: 1 });
-		const settler = new DatabaseClient({ sql: settlerSql, logger: new DefaultLogger() });
+		const blockerSql = connect(db.url, { max: 1 });
+		const settlerSql = connect(db.url, { max: 1 });
+		const settler = new DatabaseClient({ pool: settlerSql.pool, logger: new DefaultLogger() });
 		const abort = new AbortController();
 		try {
 			await blockerSql`begin`;
@@ -854,7 +854,7 @@ describe("execution foundations", () => {
 		const expected = await db.sql<{ id: string }[]>`
 			select id
 			from pgconductor._private_executions
-			where id = any(${db.sql.array(ids)}::uuid[])
+			where id = any(${ids}::uuid[])
 			order by priority, run_at, created_at, id
 		`;
 		const claimed = (

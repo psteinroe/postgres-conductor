@@ -44,7 +44,7 @@ async function setup(
 	flushIntervalMs = 10,
 ) {
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([taskDefinition]),
 		events: [event, reply],
 		context: {},
@@ -89,7 +89,7 @@ describe("waitForEvent", () => {
 	async function db() {
 		const database = await pool.child();
 		databases.push(database);
-		await Conductor.create({ sql: database.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: database.pool, context: {} }).ensureInstalled();
 		return database;
 	}
 

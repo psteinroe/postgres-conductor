@@ -1,7 +1,6 @@
-import type { Sql } from "postgres";
+import { queryBuilder, type Sql } from "../fixtures/sql";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
-import { QueryBuilder } from "../../src/query-builder";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 
 // Reads of open executions must not read the history of a queue. Blocks are counted on the table of
@@ -14,7 +13,7 @@ describe("reads of open executions leave the history alone", () => {
 	beforeAll(async () => {
 		pool = await TestDatabasePool.create();
 		db = await pool.child();
-		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 		await db.sql`
 			insert into pgconductor._private_executions (task_key, queue, payload, completed_at)
 			select 'gone', 'default', '{}', now() from generate_series(1, 10000)
@@ -81,7 +80,7 @@ describe("reads of open executions leave the history alone", () => {
 
 	test("claiming executions of unregistered tasks, which finds those at infinity", async () => {
 		const { result, blocks } = await tableBlocks((sql) =>
-			new QueryBuilder(sql).buildClaimUnregisteredExecutions({
+			queryBuilder(sql).buildClaimUnregisteredExecutions({
 				claimant: crypto.randomUUID(),
 				queueName: "default",
 				taskKeys: ["kept"],

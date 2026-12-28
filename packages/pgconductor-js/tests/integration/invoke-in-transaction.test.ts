@@ -1,4 +1,4 @@
-import type { Sql } from "postgres";
+import type { ClientBase, Pool } from "pg";
 import { z } from "zod";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
@@ -26,18 +26,32 @@ const session = defineTask({
 });
 const orderPaid = defineEvent({ name: "order.paid", payload: z.object({ orderId: z.number() }) });
 
-const conductorOn = (sql: Sql) =>
-	Conductor.create({ sql, tasks: [sendReceipt, session], events: [orderPaid], context: {} });
+const conductorOn = (client: ClientBase) =>
+	Conductor.create({ client, tasks: [sendReceipt, session], events: [orderPaid], context: {} });
+
+async function inTransaction(pool: Pool, run: (client: ClientBase) => Promise<void>) {
+	const client = await pool.connect();
+	try {
+		await client.query("begin");
+		await run(client);
+		await client.query("commit");
+	} catch (error) {
+		await client.query("rollback");
+		throw error;
+	} finally {
+		client.release();
+	}
+}
 
 // The pool has one connection, so a call that left the transaction would wait for it forever
-test("a conductor on a transaction's sql invokes, emits and signals as part of it", async () => {
+test("a conductor on a transaction's client invokes, emits and signals as part of it", async () => {
 	const db = await pool.child();
-	await conductorOn(db.sql).ensureInstalled();
+	await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 	await db.sql`create table orders (id int primary key)`;
 
 	const pay = (orderId: number, fail: boolean) =>
-		db.sql.begin(async (tx) => {
-			await tx`insert into orders (id) values (${orderId})`;
+		inTransaction(db.pool, async (tx) => {
+			await tx.query("insert into orders (id) values ($1)", [orderId]);
 			const conductor = conductorOn(tx);
 			await conductor.invoke({ name: "send-receipt" }, { orderId });
 			await conductor.emit("order.paid", { orderId });

@@ -1,8 +1,7 @@
-import postgres from "postgres";
+import { connect, queryBuilder } from "../fixtures/sql";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
 import type { ExecutionResult } from "../../src/database-client";
-import { QueryBuilder } from "../../src/query-builder";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { waitForCondition } from "../test-utils";
 
@@ -31,7 +30,7 @@ let partition: string;
 beforeAll(async () => {
 	pool = await TestDatabasePool.create();
 	db = await pool.child();
-	await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+	await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 	await db.client.registerWorker({
 		queueName: "default",
 		taskSpecs: [
@@ -51,7 +50,7 @@ beforeAll(async () => {
 	if (!row) throw new Error("expected the partition of the default queue");
 	partition = row.name;
 	// A history that costs about as much to scan as 100 lookups by id
-	await db.sql`alter table pgconductor.${db.sql(partition)} set (autovacuum_enabled = off)`;
+	await db.sql`alter table pgconductor.${db.sql.unsafe(partition)} set (autovacuum_enabled = off)`;
 	await db.sql`
 		insert into pgconductor._private_executions (task_key, queue, payload, completed_at)
 		select 'kept', 'default', '{}', now() from generate_series(1, 5000)
@@ -113,7 +112,7 @@ describe.each(["force_custom_plan", "force_generic_plan"])(
 					return row;
 				};
 				const before = await count();
-				await new QueryBuilder(tx).buildReturnExecutions({
+				await queryBuilder(tx).buildReturnExecutions({
 					orchestratorId,
 					queueName: "default",
 					results,
@@ -146,7 +145,7 @@ describe.each(["force_custom_plan", "force_generic_plan"])(
 
 describe("settlement fence", () => {
 	const settle = (settler: string, results: ExecutionResult[]) =>
-		new QueryBuilder(db.sql).buildReturnExecutions({
+		queryBuilder(db.sql).buildReturnExecutions({
 			orchestratorId: settler,
 			queueName: "default",
 			results,
@@ -191,8 +190,8 @@ describe("settlement fence", () => {
 	test.each(["cancelled", "claimed again"])("sees a row %s while it waited", async (change) => {
 		const claims = await claimBatch();
 		const ids = claims.map((claim) => claim.execution_id);
-		const other = postgres(db.url, { max: 1 });
-		const watcher = postgres(db.url, { max: 1 });
+		const other = connect(db.url, { max: 1 });
+		const watcher = connect(db.url, { max: 1 });
 		try {
 			let settled: Promise<unknown> | undefined;
 			await other.begin(async (tx) => {
@@ -207,7 +206,7 @@ describe("settlement fence", () => {
 						where id = any(${ids}::uuid[])
 					`;
 				}
-				// execute() sends it: a postgres.js query otherwise waits for its first await
+				// execute() sends it: a query otherwise waits for its first await
 				settled = settle(
 					orchestratorId,
 					claims.map((claim) => ({ ...claim, status: "completed", result: {} })),

@@ -1,10 +1,11 @@
-import postgres, { type Sql } from "postgres";
+import type { Pool } from "pg";
 import { PostgreSqlContainer } from "@testcontainers/postgresql";
 import { inject } from "vitest";
 import { DatabaseClient } from "../../src/database-client";
 import { DefaultLogger } from "../../src/lib/logger";
 import { SchemaManager } from "../../src/schema-manager";
 import { createTestClock, type TestClock } from "../../src/testing";
+import { connect, type PoolSql } from "./sql";
 
 function databaseUrl(masterUrl: string, name: string): string {
 	return masterUrl.replace(/\/[^/]+$/, `/${name}`);
@@ -15,7 +16,7 @@ function databaseName(run: string): string {
 }
 
 async function runOnMaster(masterUrl: string, ...statements: string[]): Promise<void> {
-	const master = postgres(masterUrl, { max: 1, onnotice: () => {} });
+	const master = connect(masterUrl, { max: 1 });
 	try {
 		for (const statement of statements) await master.unsafe(statement);
 	} finally {
@@ -24,17 +25,22 @@ async function runOnMaster(masterUrl: string, ...statements: string[]): Promise<
 }
 
 export class TestDatabase {
-	public readonly sql: Sql;
+	public readonly sql: PoolSql;
 	public readonly client: DatabaseClient;
 	public readonly clock: TestClock;
 	public readonly name: string;
 	public readonly url: string;
 	private readonly masterUrl: string;
 
-	private constructor(sql: Sql, name: string, masterUrl: string, url: string) {
+	/** The pool of `sql`, for what a test runs on the same connection */
+	get pool(): Pool {
+		return this.sql.pool;
+	}
+
+	private constructor(sql: PoolSql, name: string, masterUrl: string, url: string) {
 		this.sql = sql;
-		this.client = new DatabaseClient({ sql, logger: new DefaultLogger() });
-		this.clock = createTestClock(sql);
+		this.client = new DatabaseClient({ pool: sql.pool, logger: new DefaultLogger() });
+		this.clock = createTestClock(sql.pool);
 		this.name = name;
 		this.masterUrl = masterUrl;
 		this.url = url;
@@ -50,7 +56,7 @@ export class TestDatabase {
 
 		const testDbUrl = databaseUrl(masterUrl, name);
 		// Use max: 1 to ensure only one connection, making fake time work reliably
-		const sql = postgres(testDbUrl, { max: 1 });
+		const sql = connect(testDbUrl, { max: 1 });
 
 		return new TestDatabase(sql, name, masterUrl, testDbUrl);
 	}
@@ -83,7 +89,7 @@ export async function claimRun(
 ): Promise<{ id: string; release: () => Promise<void> }> {
 	const id = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
 	// One connection for the whole run, because the lock ends with it
-	const sql = postgres(masterUrl, { max: 1, max_lifetime: null, onnotice: () => {} });
+	const sql = connect(masterUrl, { max: 1 });
 	const dropDatabases = async (run: string) => {
 		const rows = await sql<{ name: string }[]>`
 			select datname as name from pg_database where starts_with(datname, ${`pgc_run_${run}_`})
@@ -124,9 +130,9 @@ export async function claimRun(
 export async function createTemplate(masterUrl: string, run: string): Promise<string> {
 	const name = databaseName(run);
 	await runOnMaster(masterUrl, `create database ${name}`);
-	const sql = postgres(databaseUrl(masterUrl, name), { max: 1, onnotice: () => {} });
+	const sql = connect(databaseUrl(masterUrl, name), { max: 1 });
 	try {
-		const client = new DatabaseClient({ sql, logger: new DefaultLogger() });
+		const client = new DatabaseClient({ pool: sql.pool, logger: new DefaultLogger() });
 		await new SchemaManager(client).ensureLatest(new AbortController().signal);
 	} finally {
 		await sql.end();
@@ -192,7 +198,7 @@ export class TestDatabasePool {
 		await Promise.all(this.children.map((child) => child.sql.end()));
 
 		// Drop all databases
-		const master = postgres(this.masterUrl, { max: 1, onnotice: () => {} });
+		const master = connect(this.masterUrl, { max: 1 });
 		try {
 			await Promise.all(
 				this.children.map((child) =>

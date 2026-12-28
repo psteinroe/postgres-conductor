@@ -148,7 +148,7 @@ A catalog made at runtime, such as one task per configured integration, can type
 type RuntimeTask = TaskDefinition<string, Payload, unknown, "default">;
 
 const conductor = Conductor.create({
-  sql,
+  pool,
   tasks: TaskSchemas.fromUnion<RuntimeTask>(),
   context: {},
 });

@@ -40,9 +40,7 @@ With `connectionString`, a process opens up to 10 pool connections as it needs t
 Set the pool size in either of two ways:
 
 - In the connection string: `connectionString: "postgres://localhost:5432/mydb?max=5"`
-- With your own postgres.js instance: `sql: postgres(url, { max: 5 })`
-
-With your own postgres.js 3 instance, set `max` as an option: `?max=5` in its URL or `PGMAX=5` gives a single connection.
+- With your own pool: `pool: new pg.Pool({ connectionString, max: 5 })`. node-postgres does not read `max` from the URL
 
 A small pool is as fast for most work, but a statement that is slow or waits on a lock holds up others on its connection.
 
@@ -50,16 +48,14 @@ A small pool is as fast for most work, but a statement that is slow or waits on 
 
 Connect orchestrators directly to Postgres, or through a pooler in session mode. In transaction mode, heartbeats share the pooler's server connections with your handlers, so long transactions can delay them until the orchestrator [looks stale](../scaling/horizontal.md#crash-recovery).
 
-A pooler in transaction mode must support prepared statements, such as PgBouncer 1.21 or later with `max_prepared_statements` above 0. Without that support, postgres.js 3 can [silently store wrong data](https://github.com/porsager/postgres/issues/1197), such as JSON objects as strings and `true` as `false`, or never settle a query. `conductor.invoke()` still reports success for the wrong data.
+A pooler in transaction mode must support prepared statements, such as PgBouncer 1.21 or later with `max_prepared_statements` above 0. Without that support, statements fail and are sent again on another connection.
 
 If you can't enable it, turn prepared statements off, in either of two ways:
 
-- With your own postgres.js instance: `sql: postgres(url, { prepare: false })`
+- With your own pool: `Conductor.create({ pool, prepare: false, … })`
 - In the connection string: `connectionString: "postgres://localhost:6432/mydb?prepare=false"`
 
 Every poll then sends its full SQL text, about 0.9 GB a day for an idle worker with default settings. A higher [`idlePollIntervalMs`](../api/worker-config.md#idlepollintervalms) reduces that.
-
-Don't run `discard all` or `deallocate all` on a `sql` instance you share with Postgres Conductor. It causes the same corruption without a pooler.
 
 ## Versions and Upgrades
 

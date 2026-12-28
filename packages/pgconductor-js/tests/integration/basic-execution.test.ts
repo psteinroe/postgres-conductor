@@ -39,7 +39,7 @@ describe("Basic Task Execution", () => {
 		const contextFn = vi.fn((s: string) => `Hello ${s}`);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			context: {
 				contextFn,
@@ -98,7 +98,7 @@ describe("Basic Task Execution", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "flush-task", payload: z.object({}) })]),
 			context: {},
 		});
@@ -137,7 +137,7 @@ describe("Basic Task Execution", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "flush-task", payload: z.object({}) })]),
 			context: {},
 		});
@@ -178,7 +178,7 @@ describe("Basic Task Execution", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "flush-task", payload: z.object({}) })]),
 			context: {},
 		});

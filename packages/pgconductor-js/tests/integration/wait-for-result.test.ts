@@ -1,5 +1,4 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
-import postgres from "postgres";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
@@ -48,7 +47,7 @@ describe("ctx.waitForResult and execution branches (Postgres integration)", () =
 	async function db() {
 		const database = await pool.child();
 		databases.push(database);
-		await Conductor.create({ sql: database.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: database.pool, context: {} }).ensureInstalled();
 		return database;
 	}
 
@@ -67,7 +66,7 @@ describe("ctx.waitForResult and execution branches (Postgres integration)", () =
 		},
 	) {
 		const conductor = Conductor.create({
-			sql: database.sql,
+			pool: database.pool,
 			tasks: TaskSchemas.fromSchema([waiterDefinition, workDefinition, leafDefinition]),
 			events: [click],
 			context: {},

@@ -1,9 +1,8 @@
-import postgres, { type Sql } from "postgres";
+import { connect, queryBuilder, type Sql } from "../fixtures/sql";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { DatabaseClient } from "../../src/database-client";
 import { DefaultLogger } from "../../src/lib/logger";
 import { MigrationStore } from "../../src/migration-store";
-import { QueryBuilder } from "../../src/query-builder";
 import {
 	ending,
 	getExecution,
@@ -226,7 +225,7 @@ describe("cancelling linked children (Postgres integration)", () => {
 		const at = async (latest: number) => {
 			const db = await pool.child({ installed: false });
 			databases.push(db);
-			const client = new DatabaseClient({ sql: db.sql, logger: new DefaultLogger() });
+			const client = new DatabaseClient({ pool: db.pool, logger: new DefaultLogger() });
 			for (let version = 0; version <= latest; version++) {
 				const migration = store.getMigration(version);
 				if (migration) await client.applyMigration(migration);
@@ -278,7 +277,7 @@ describe("cancelling linked children (Postgres integration)", () => {
 							completed_at = null, failed_at = null, cancelled = false
 						where id = ${target.id}::uuid
 					`;
-					await new QueryBuilder(db.sql).buildReturnExecutions({
+					await queryBuilder(db.sql).buildReturnExecutions({
 						orchestratorId: ORCHESTRATOR,
 						queueName: target.queue,
 						results: [
@@ -568,9 +567,7 @@ describe("cancelling linked children (Postgres integration)", () => {
 		databases.push(db);
 		await install(db);
 		const orchestratorId = await db.registerOrchestrator();
-		const clients = Array.from({ length: 6 }, () =>
-			postgres(db.url, { max: 1, onnotice: () => {} }),
-		);
+		const clients = Array.from({ length: 6 }, () => connect(db.url, { max: 1 }));
 		const next = random(42);
 		const chance = (p: number) => next() < p;
 		const errors: string[] = [];
@@ -612,7 +609,7 @@ describe("cancelling linked children (Postgres integration)", () => {
 
 				await Promise.all(
 					clients.map(async (sql, worker) => {
-						const client = new DatabaseClient({ sql, logger: new DefaultLogger() });
+						const client = new DatabaseClient({ pool: sql.pool, logger: new DefaultLogger() });
 						const attempt = async <T>(statement: PromiseLike<T> | null) => {
 							try {
 								return await statement;
@@ -626,7 +623,7 @@ describe("cancelling linked children (Postgres integration)", () => {
 							fails: boolean,
 						) =>
 							attempt(
-								new QueryBuilder(sql).buildReturnExecutions({
+								queryBuilder(sql).buildReturnExecutions({
 									orchestratorId,
 									queueName: "default",
 									results: [
@@ -735,7 +732,7 @@ describe("cancelling linked children (Postgres integration)", () => {
 				expect(state).toEqual({ reopened: 0, claimed: 0, twice: 0 });
 			}
 		} finally {
-			await Promise.all(clients.map((sql) => sql.end({ timeout: 1 })));
+			await Promise.all(clients.map((sql) => sql.end()));
 		}
 		for (const count of Object.values(counts)) expect(count).toBeGreaterThan(10);
 	}, 120000);

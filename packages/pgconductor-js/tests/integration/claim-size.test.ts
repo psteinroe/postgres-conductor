@@ -36,7 +36,7 @@ describe("claim size", () => {
 			defineTask({ name: `t${i}`, payload: z.object({}) }),
 		);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema(definitions),
 			context: {},
 		});

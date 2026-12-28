@@ -1,9 +1,9 @@
+import { connect } from "../fixtures/sql";
 import { randomBytes } from "node:crypto";
-import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
-import { DatabaseClient } from "../../src/database-client";
+import { DatabaseClient, type JsonValue } from "../../src/database-client";
 import { defineEvent } from "../../src/event-definition";
 import { DefaultLogger } from "../../src/lib/logger";
 import { Orchestrator } from "../../src/orchestrator";
@@ -64,9 +64,9 @@ function random(seed: number): (below: number) => number {
 
 describe("StepReader", () => {
 	/** An execution with steps s0, s1, ... saved in this order */
-	async function saved(results: (postgres.JSONValue | null)[]) {
+	async function saved(results: (JsonValue | null)[]) {
 		const db = await pool.child();
-		const conductor = Conductor.create({ sql: db.sql, context: {} });
+		const conductor = Conductor.create({ pool: db.pool, context: {} });
 		await conductor.ensureInstalled();
 		await db.client.registerWorker({
 			queueName: "default",
@@ -91,7 +91,7 @@ describe("StepReader", () => {
 		return { db, id, reads, lists, reader };
 	}
 
-	async function save(db: TestDatabase, id: string, key: string, result: postgres.JSONValue) {
+	async function save(db: TestDatabase, id: string, key: string, result: JsonValue) {
 		await db.sql`
 			insert into pgconductor._private_steps (execution_id, queue, key, result)
 			values (${id}::uuid, 'default', ${key}, ${db.sql.json(result)})
@@ -206,10 +206,10 @@ describe("StepReader", () => {
 				next(12) === 0 ? null : { n, text: "x".repeat(next(9) === 0 ? next(90 * KB) : next(200)) },
 			);
 			const { db, id } = await saved(results);
-			const sql = postgres(db.url, { max: 4 });
+			const sql = connect(db.url, { max: 4 });
 			try {
 				const steps = new StepReader(
-					new DatabaseClient({ sql, logger: new DefaultLogger() }),
+					new DatabaseClient({ pool: sql.pool, logger: new DefaultLogger() }),
 					{ id, queue: "default" },
 					new AbortController().signal,
 				);
@@ -269,7 +269,7 @@ describe("handlers with read-ahead", () => {
 	const setup = async (readAhead: boolean) => {
 		const db = await pool.child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "wf", payload: z.object({ seed: z.number() }) }),
 				defineTask({

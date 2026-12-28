@@ -1,3 +1,4 @@
+import { mockPool } from "../mocks/pool.mock";
 import { test, expect, describe } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { Conductor } from "../../src/conductor";
@@ -15,7 +16,7 @@ describe("task event types", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -44,7 +45,7 @@ describe("task event types", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -71,7 +72,7 @@ describe("task event types", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -103,7 +104,7 @@ describe("task event types", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -134,7 +135,7 @@ describe("task event types", () => {
 
 	test("type error: invocable trigger without task definition", () => {
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([]),
 			context: {},
 		});
@@ -153,7 +154,7 @@ describe("task event types", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -178,7 +179,7 @@ describe("task event types", () => {
 	// 	});
 	//
 	// 	const conductor = Conductor.create({
-	// 		sql: {} as any,
+	// 		pool: mockPool(),
 	// 		tasks: TaskSchemas.fromSchema([taskDef]),
 	// 		events: [userCreated],
 	// 		context: {},
@@ -215,7 +216,7 @@ describe("task event types", () => {
 	// 	});
 	//
 	// 	const conductor = Conductor.create({
-	// 		sql: {} as any,
+	// 		pool: mockPool(),
 	// 		tasks: TaskSchemas.fromSchema([taskDef]),
 	// 		events: [orderPlaced],
 	// 		context: {},
@@ -248,7 +249,7 @@ describe("task event types", () => {
 	// 	});
 	//
 	// 	const conductor = Conductor.create({
-	// 		sql: {} as any,
+	// 		pool: mockPool(),
 	// 		tasks: TaskSchemas.fromSchema([taskDef]),
 	// 		events: [], // No events defined
 	// 		context: {},
@@ -264,7 +265,7 @@ describe("task event types", () => {
 	test("a catalog made at runtime types its tasks by any name", () => {
 		const names: string[] = ["a", "known"];
 		const conductor = Conductor.create({
-			sql: {} as never,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromUnion<TaskDefinition<string, Payload, unknown, "default">>(),
 			events: names.map((name) => defineEvent({ name, payload: z.object({ value: z.number() }) })),
 			context: {},
@@ -293,7 +294,7 @@ describe("task event types", () => {
 			payload: { worker: { id: string; owner: string }; tags: string[] };
 		}>;
 		const conductor = Conductor.create({
-			sql: {} as never,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromUnion<Worker>(),
 			context: {},
 		});

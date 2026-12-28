@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { DatabaseClient } from "../../src/database-client";
 import { DefaultLogger } from "../../src/lib/logger";
+import { sql } from "../../src/lib/sql";
 import { TestDatabasePool } from "../fixtures/test-database";
 
 let pool: TestDatabasePool;
@@ -14,11 +15,10 @@ afterAll(async () => {
 });
 
 async function backendsOf(client: DatabaseClient): Promise<Set<number>> {
-	const sql = client["sql"];
+	const connections = client["connections"];
 	const rows = await Promise.all(
-		Array.from(
-			{ length: 30 },
-			() => sql<{ pid: number }[]>`select pg_backend_pid() as pid, pg_sleep(0.02)`,
+		Array.from({ length: 30 }, () =>
+			connections.run(sql<{ pid: number }[]>`select pg_backend_pid() as pid, pg_sleep(0.02)`),
 		),
 	);
 	return new Set(rows.map(([row]) => row?.pid || 0));

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { install, openSession, waitUntilBlocked } from "../fixtures/sessions";
+import type { Sql } from "../fixtures/sql";
 
 // Settling a child, or an execution with result waiters or onSettled, looks up the executions it
 // notifies in every queue
@@ -34,7 +35,7 @@ describe("notified executions", () => {
 
 	test("a warmed connection does not plan the lookups again", async () => {
 		const id = await insertNotifying("nobody");
-		const lock = (sql: typeof db.sql) =>
+		const lock = (sql: Sql) =>
 			sql`select pgconductor._private_lock_notifying(array[${id}::uuid], '{}')`;
 		// plpgsql tries five custom plans before it may keep a generic one
 		for (let i = 0; i < 6; i++) await lock(db.sql);

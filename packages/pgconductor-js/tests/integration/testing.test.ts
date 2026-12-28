@@ -1,7 +1,7 @@
 // Uses only the public package API: the package check runs this file against the packed tarball
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
-import postgres, { type Sql } from "postgres";
+import pg from "pg";
 import { afterAll, afterEach, beforeEach, expect, test } from "vitest";
 import { Conductor, Orchestrator, TaskSchemas, type DefineTask } from "pgconductor-js";
 import { createTestClock, type TestClock } from "pgconductor-js/testing";
@@ -13,27 +13,27 @@ type Tasks =
 
 const serverUrl =
 	process.env.DATABASE_URL || "postgres://postgres:postgres@localhost:5432/postgres";
-const server = postgres(serverUrl, { max: 1, onnotice: () => {} });
+const server = new pg.Pool({ connectionString: serverUrl, max: 1 });
 
 let database: string;
-let sql: Sql;
+let pool: pg.Pool;
 let clock: TestClock;
 
 beforeEach(async () => {
 	database = `pgconductor_test_${randomUUID().replaceAll("-", "")}`;
-	await server.unsafe(`create database ${database}`);
+	await server.query(`create database ${database}`);
 	const url = new URL(serverUrl);
 	url.pathname = `/${database}`;
 	// Fake time is a session setting, so everything shares one connection
-	sql = postgres(url.toString(), { max: 1 });
-	clock = createTestClock(sql);
+	pool = new pg.Pool({ connectionString: url.toString(), max: 1, idleTimeoutMillis: 0 });
+	clock = createTestClock(pool);
 	await createConductor().ensureInstalled();
 	await clock.set(new Date("2024-01-01T12:00:00Z"));
 });
 
 afterEach(async () => {
-	await sql.end();
-	await server.unsafe(`drop database ${database}`);
+	await pool.end();
+	await server.query(`drop database ${database}`);
 });
 
 afterAll(async () => {
@@ -42,7 +42,7 @@ afterAll(async () => {
 
 function createConductor() {
 	return Conductor.create({
-		sql,
+		pool,
 		tasks: TaskSchemas.fromUnion<Tasks>(),
 		context: {},
 		clock,
@@ -166,7 +166,10 @@ test("set keeps its own copy of the date", async () => {
 	await setting;
 	date.setUTCFullYear(2031);
 
-	const [row] = await sql<{ now: Date }[]>`select pgconductor._private_current_time() as now`;
+	const { rows } = await pool.query<{ now: Date }>(
+		"select pgconductor._private_current_time() as now",
+	);
+	const [row] = rows;
 	const start = new Date("2024-06-01T00:00:00Z").getTime();
 	expect(row?.now.getTime()).toBeGreaterThanOrEqual(start);
 	expect(row?.now.getTime()).toBeLessThan(start + 60_000);
@@ -175,7 +178,12 @@ test("set keeps its own copy of the date", async () => {
 });
 
 test("fake time keeps running from the time it was set to", async () => {
-	const now = () => sql<{ now: Date }[]>`select pgconductor._private_current_time() as now`;
+	const now = async () => {
+		const { rows } = await pool.query<{ now: Date }>(
+			"select pgconductor._private_current_time() as now",
+		);
+		return rows;
+	};
 	const [first] = await now();
 	await setTimeout(10);
 	const [second] = await now();

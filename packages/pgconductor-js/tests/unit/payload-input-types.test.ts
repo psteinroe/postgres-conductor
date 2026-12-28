@@ -1,14 +1,10 @@
+import { mockPool } from "../mocks/pool.mock";
 import { describe, expect, test } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { defineTask } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
-
-const mockSql = Object.assign((() => Promise.resolve([])) as any, {
-	json: (val: any) => val,
-	unsafe: () => Promise.resolve([]),
-});
 
 const send = defineTask({
 	name: "send",
@@ -20,7 +16,7 @@ const counter = defineTask({
 });
 
 const conductor = Conductor.create({
-	sql: mockSql,
+	pool: mockPool(),
 	tasks: TaskSchemas.fromSchema([send, counter]),
 	context: {},
 });

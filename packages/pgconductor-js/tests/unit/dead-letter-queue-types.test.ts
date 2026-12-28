@@ -1,3 +1,4 @@
+import { mockPool } from "../mocks/pool.mock";
 import { describe, expect, test } from "vitest";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
@@ -22,7 +23,7 @@ const incompatibleDefinition = defineTask({
 
 function conductor() {
 	return Conductor.create({
-		sql: {} as any,
+		pool: mockPool(),
 		tasks: TaskSchemas.fromSchema([sourceDefinition, compatibleDefinition, incompatibleDefinition]),
 		context: {},
 	});

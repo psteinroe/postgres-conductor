@@ -36,7 +36,7 @@ describe("drain() Mode", () => {
 		const executionOrder: number[] = [];
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -106,7 +106,7 @@ describe("drain() Mode", () => {
 		const executionCount = vi.fn(() => {});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -151,7 +151,7 @@ describe("drain() Mode", () => {
 		const executionOrder: number[] = [];
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -208,7 +208,7 @@ describe("drain() Mode", () => {
 		const executedIds: number[] = [];
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -260,7 +260,7 @@ describe("drain() Mode", () => {
 		const executionCount = vi.fn(() => {});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});

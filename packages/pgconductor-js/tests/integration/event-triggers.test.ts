@@ -43,7 +43,7 @@ describe("Event Triggers - Custom Events", () => {
 		const taskFn = vi.fn(async (_event) => {});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [userCreated],
 			context: {},
@@ -94,7 +94,7 @@ describe("Event Triggers - Custom Events", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [orderPlaced],
 			context: {},
@@ -151,7 +151,7 @@ describe("Event Triggers - Custom Events", () => {
 		const task2Fn = vi.fn(async () => {});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef1, taskDef2]),
 			events: [userCreated],
 			context: {},
@@ -226,7 +226,7 @@ describe("Event Triggers - Custom Events", () => {
 		const taskDef = defineTask({ name: "handle-contact-created", payload: z.object({}) });
 		const taskFn = vi.fn(async () => {});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [contactCreated],
 			context: {},
