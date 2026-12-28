@@ -335,7 +335,7 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 **Dedupe Keys**
 - The unique index on `(task_key, dedupe_key, queue)` covers only rows with `singleton_on is null`, so its conflict targets and lookups by `dedupe_key` need `singleton_on is null` to use it
 - A held `dedupe_key` never starts a second execution: an ordinary `invoke()` updates the payload and options of the execution holding it, and returns a claimed one as it is. `ctx.invoke()` (`startExecution`) changes nothing in any state
-- Throttled and debounced rows set `singleton_on` to their slot and are unique per `(task_key, singleton_on, dedupe_key, queue)` while non-terminal. Ordinary invokes never update them
+- Throttled and debounced rows set `singleton_on` to their slot and are unique per `(task_key, singleton_on, dedupe_key, queue)` while non-terminal. Ordinary invokes never update them. A debounced invoke whose slot's execution already runs starts one in the slot after it, so its payload is never lost
 
 **Priority**
 - A child of `ctx.invokeAndWait()` gets its parent's priority on any queue, unless `priority` sets its own (`inserted_children` in settlement); `ctx.invoke()` children default to `0`
