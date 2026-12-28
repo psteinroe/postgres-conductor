@@ -31,6 +31,7 @@ import { coerceError } from "./lib/coerce-error.js";
 import { TypedAbortController } from "./lib/typed-abort-controller.js";
 import { Telemetry } from "./telemetry.js";
 import { noop } from "./lib/noop.js";
+import { StatisticsRefresher } from "./lib/statistics-refresher.js";
 import type { Middleware, MiddlewareResult } from "./middleware.js";
 import { SignalInbox } from "./signal-inbox.js";
 import { isPermanentError } from "./permanent-error.js";
@@ -77,6 +78,9 @@ const MIN_FLUSH_QUIET_MS = 200;
 // How long a worker finds and hears of no work before it polls every idlePollIntervalMs. Shorter, and
 // work that alternates between two processes would wait for the long interval at every hop.
 const IDLE_AFTER_MS = 30_000;
+
+// Bounds the default size of a claim or settlement when every task is batched
+const MAX_BATCHED_STATEMENT_SIZE = 100;
 
 // program_limit_exceeded: the claimed payloads and signals do not fit in one jsonb value (256 MB)
 const PROGRAM_LIMIT_EXCEEDED = "54000";
@@ -151,8 +155,13 @@ export class Worker<
 
 	private readonly tasks: Map<string, AnyTask>;
 
-	private readonly fetchBatchSize: number;
+	// Null without an explicit setting
+	private readonly fetchBatchSize: number | null;
 	private readonly concurrency: number;
+	// Size of the smallest batch when every task is batched, otherwise 1
+	private readonly smallestBatch: number;
+	// Default size of a claim or settlement: what the slots run, bounded for batches
+	private readonly statementSize: number;
 	private readonly flushBatchSize: number;
 	private readonly flushIntervalMs: number;
 	private readonly pollIntervalMs: number;
@@ -212,8 +221,15 @@ export class Worker<
 		this.pollIntervalMs = fullConfig.pollIntervalMs;
 		this.idlePollIntervalMs = Math.max(config.idlePollIntervalMs || 0, this.pollIntervalMs);
 		this.flushIntervalMs = fullConfig.flushIntervalMs;
-		this.fetchBatchSize = config.fetchBatchSize || fullConfig.concurrency;
-		this.flushBatchSize = config.flushBatchSize || Math.max(fullConfig.concurrency, 10);
+		this.smallestBatch = Math.min(
+			...(tasks.length ? tasks : [null]).map((t) => t?.batch?.size || 1),
+		);
+		this.statementSize = Math.max(
+			this.concurrency,
+			Math.min(this.concurrency * this.smallestBatch, MAX_BATCHED_STATEMENT_SIZE),
+		);
+		this.fetchBatchSize = config.fetchBatchSize || null;
+		this.flushBatchSize = config.flushBatchSize || Math.max(this.statementSize, 10);
 		this.clock = new Clock({
 			sampleDatabaseTime: (signal) => this.db.getDatabaseTime({ signal }),
 			logger: this.logger,
@@ -308,7 +324,10 @@ export class Worker<
 			}
 		}
 
-		const queue = new BatchingAsyncQueue<Execution>(this.fetchBatchSize * 2, batchConfigs);
+		const queue = new BatchingAsyncQueue<Execution>(
+			(this.fetchBatchSize || this.statementSize) * 2,
+			batchConfigs,
+		);
 		const pipelineEnded = new AbortController();
 		const fetching = this.fetchExecutions(queue, { runOnce, pipelineEnded: pipelineEnded.signal });
 		void (async () => {
@@ -477,6 +496,8 @@ export class Worker<
 			this.held.size === 0 &&
 			Date.now() - quietSince >= IDLE_AFTER_MS;
 
+		const statistics = new StatisticsRefresher(this.db, this.signal);
+
 		// When the last claim statement went out; every claim also polls the running executions
 		let lastPollAt = 0;
 		// Claim executions, abort cancelled running ones and hand new signals to their handlers
@@ -493,7 +514,7 @@ export class Worker<
 				after_seq: inbox ? inbox.afterSeq : null,
 			}));
 			if (batchSize === 0 && running.length === 0) return { executions: [] };
-			const { executions, signals, cancelled, due_in_ms } = await this.db.getExecutions(
+			const claimed = await this.db.getExecutions(
 				{
 					orchestratorId,
 					queueName: this.queueName,
@@ -505,6 +526,8 @@ export class Worker<
 				},
 				{ deadline },
 			);
+			statistics.afterClaim(claimed, batchSize);
+			const { executions, signals, cancelled, due_in_ms } = claimed;
 			if (executions.length > 0) quietSince = Date.now();
 			for (const id of cancelled) this._running.get(id)?.controller.abort({ reason: "cancelled" });
 			// A stopping worker starts no more signal handlers: the signals stay undelivered
@@ -567,7 +590,15 @@ export class Worker<
 
 				limits?.claiming();
 				const settlementsBefore = this.settlements;
-				requested = Math.min(this.fetchBatchSize, freeSlots * executionsPerSlot, claimLimit);
+				// By default a claim fills the batches the free slots run next, counting the members that
+				// already wait for theirs, so the rest stays available to other workers
+				const wanted = this.fetchBatchSize
+					? Math.min(this.fetchBatchSize, freeSlots * executionsPerSlot)
+					: Math.min(
+							this.statementSize,
+							Math.max(freeSlots * this.smallestBatch - queue.accumulating, freeSlots),
+						);
+				requested = Math.min(wanted, claimLimit);
 				const { executions, wakeAt } = await claim(
 					requested,
 					taskKeys,
@@ -650,6 +681,7 @@ export class Worker<
 			}
 			await waitFor(delay, { signal: pipelineEnded });
 		}
+		await statistics.finished();
 	}
 
 	// --- Stage 2: Execute tasks concurrently ---

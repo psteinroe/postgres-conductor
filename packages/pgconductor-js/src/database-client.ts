@@ -324,6 +324,9 @@ export type StoredSignal = {
 	trace_context?: TraceContextCarrier | null;
 };
 
+/** SQLSTATE of a statement that waited longer than its `lock_timeout` */
+const LOCK_NOT_AVAILABLE = "55P03";
+
 /** SQLSTATE `_private_put_listens()` raises for an exclusive listen another execution holds */
 const LISTEN_HELD = "PGC02";
 
@@ -370,6 +373,8 @@ export type ClaimResult = {
 	cancelled: string[];
 	/** Milliseconds until the next execution is due, at most `dueWithinMs`; set only with it */
 	due_in_ms?: number;
+	/** The queue's partition while the planner's statistics of it are far out of date */
+	stale_statistics?: { partition: string; reason: "grown" | "sparse" } | null;
 };
 
 export type EventWaitResult =
@@ -830,7 +835,16 @@ export class DatabaseClient {
 						}
 					}
 
-					await tx.unsafe(migration.sql);
+					try {
+						await tx.savepoint((sp) => sp.unsafe(migration.sql));
+					} catch (err) {
+						// It gave up on a lock (its lock_timeout), so statements queued behind it can run
+						if ((err as { code?: string })?.code !== LOCK_NOT_AVAILABLE) throw err;
+						this.logger.warn(
+							`Migration ${migration.version} is waiting for a lock and will be tried again`,
+						);
+						return "busy" as const;
+					}
 					// Migration 0 creates the ledger, so it is not checked above and may already be recorded
 					await tx`
 						insert into pgconductor.schema_migrations (version, name, breaking)
@@ -896,6 +910,14 @@ export class DatabaseClient {
 			...opts,
 		});
 		return result;
+	}
+
+	/** Refreshes the statistics of a queue's partition, which discards every cached plan that reads it */
+	async analyzePartition(partition: string, opts?: QueryMethodOptions): Promise<void> {
+		await this.query(() => this.builder.buildAnalyzePartition(partition), {
+			label: "analyzePartition",
+			...opts,
+		});
 	}
 
 	/** Cancels the read when the signal aborts, so a read blocked on a lock does not outlive it */

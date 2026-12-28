@@ -7,7 +7,7 @@ import { defineTask } from "../../src/task-definition";
 import { TestDatabasePool } from "../fixtures/test-database";
 import type { TestDatabase } from "../fixtures/test-database";
 import { TaskSchemas } from "../../src/schemas";
-import { waitForCondition } from "../test-utils";
+import { waitForCondition, waitForSettled } from "../test-utils";
 
 describe("Basic Task Execution", () => {
 	let pool: TestDatabasePool;

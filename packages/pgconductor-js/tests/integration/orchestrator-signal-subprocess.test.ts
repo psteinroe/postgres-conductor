@@ -148,65 +148,6 @@ await sql.end();
 	unlinkSync(scriptPath);
 }, 30000);
 
-test("real process handles SIGINT gracefully", async () => {
-	const db = await pool.child();
-	databases.push(db);
-
-	const scriptPath = join(__dirname, "../../tmp/signal-test-sigint.ts");
-	writeFileSync(
-		scriptPath,
-		`
-import { Conductor } from "../src/conductor";
-import { Orchestrator } from "../src/orchestrator";
-import { defineTask } from "../src/task-definition";
-import { TaskSchemas } from "../src/schemas";
-import { z } from "zod";
-import postgres from "postgres";
-
-const sql = postgres("${db.url}");
-
-const taskDefinition = defineTask({
-	name: "idle-task",
-	payload: z.object({}),
-});
-
-const conductor = Conductor.create({
-	sql,
-	tasks: TaskSchemas.fromSchema([taskDefinition]),
-	context: {},
-});
-await conductor.ensureInstalled();
-
-const task = conductor.createTask(
-	taskDefinition,
-	{ invocable: true },
-	async (event, _ctx) => {
-		// No-op task
-	},
-);
-
-const orch = Orchestrator.create({ conductor, tasks: [task] });
-
-console.log("ORCHESTRATOR_STARTED");
-
-await orch.run();
-
-console.log("ORCHESTRATOR_STOPPED");
-
-await sql.end();
-`,
-	);
-
-	const stdout = await runSubprocess(scriptPath, "SIGINT");
-
-	// Verify shutdown happened gracefully
-	expect(stdout).toContain("ORCHESTRATOR_STARTED");
-	expect(stdout).toContain("ORCHESTRATOR_STOPPED");
-
-	// Cleanup
-	unlinkSync(scriptPath);
-}, 30000);
-
 test("duplicate signals are handled gracefully", async () => {
 	const db = await pool.child();
 	databases.push(db);

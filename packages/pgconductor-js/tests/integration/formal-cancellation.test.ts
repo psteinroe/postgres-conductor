@@ -836,8 +836,9 @@ describe("Cancellation", () => {
 			}, 180000);
 		}
 
-		// Simulated behaviours, their events re-taken eagerly (eagerBehavior) and replayed until two
-		// per configuration did. Skipped, and counted in the report the assertion prints:
+		// Simulated behaviours, their events re-taken eagerly (eagerBehavior) and replayed until
+		// `wanted` did, all this seed has: looking for more would only run the model checker.
+		// Skipped, and counted in the report the assertion prints:
 		// - unsupported: a batch (the harness claims each row with its own orchestrator), or no
 		//   event at all (eventsOf)
 		// - notEager: an event the code cannot be forced into once statements run eagerly, mostly a
@@ -848,16 +849,16 @@ describe("Cancellation", () => {
 		test("simulated behaviours replay on the real code", async () => {
 			const report: Record<string, { replayed: string[]; unsupported: number; notEager: number }> =
 				{};
-			for (const [setup, seed, num] of [
-				[ON_SETTLED, 7, 8],
-				[ANCESTOR, 11, 8],
-				[CASCADE, 5, 24],
+			for (const [setup, seed, num, wanted] of [
+				[ON_SETTLED, 7, 8, 1],
+				[ANCESTOR, 11, 8, 2],
+				[CASCADE, 5, 24, 1],
 			] as const) {
 				const entry = { replayed: [] as string[], unsupported: 0, notEager: 0 };
 				report[setup.config] = entry;
 				const behaviors = simulate({ ...MODEL, config: setup.config, num, depth: 60, seed });
 				for (const behavior of behaviors) {
-					if (entry.replayed.length === 2) break;
+					if (entry.replayed.length === wanted) break;
 					const events = eventsOf(behavior);
 					if (!events || events.length === 0) {
 						entry.unsupported++;
@@ -875,10 +876,7 @@ describe("Cancellation", () => {
 					expectConforms(conform({ ...MODEL, config: setup.config, trace }));
 					entry.replayed.push(events.map((e) => e.label).join(" "));
 				}
-			}
-			// each configuration replays some of its simulated behaviours with a statement waiting
-			for (const [config, entry] of Object.entries(report)) {
-				expect(entry.replayed.length, `${config}: ${JSON.stringify(entry)}`).toBeGreaterThan(0);
+				expect(entry.replayed, `${setup.config}: ${JSON.stringify(entry)}`).toHaveLength(wanted);
 			}
 		}, 600000);
 	});

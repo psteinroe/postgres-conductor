@@ -7,7 +7,7 @@ import { TestDatabasePool } from "../fixtures/test-database";
 import type { TestDatabase } from "../fixtures/test-database";
 import { TaskSchemas } from "../../src/schemas";
 import { Deferred } from "../../src/lib/deferred";
-import { waitForCondition } from "../test-utils";
+import { waitForCondition, waitForSettled } from "../test-utils";
 
 describe("Batch Processing", () => {
 	let pool: TestDatabasePool;
@@ -76,7 +76,7 @@ describe("Batch Processing", () => {
 		await orchestrator.start();
 
 		// Invoke 5 tasks - should batch as [3] and [2]
-		await Promise.all([
+		const ids = await Promise.all([
 			conductor.invoke({ name: "batch-void" }, { value: 1 }),
 			conductor.invoke({ name: "batch-void" }, { value: 2 }),
 			conductor.invoke({ name: "batch-void" }, { value: 3 }),
@@ -137,7 +137,7 @@ describe("Batch Processing", () => {
 
 		await orchestrator.start();
 
-		await Promise.all([
+		const ids = await Promise.all([
 			conductor.invoke({ name: "batch-returns" }, { value: 5 }),
 			conductor.invoke({ name: "batch-returns" }, { value: 10 }),
 		]);
@@ -190,7 +190,7 @@ describe("Batch Processing", () => {
 
 		await orchestrator.start();
 
-		await Promise.all([
+		const ids = await Promise.all([
 			conductor.invoke({ name: "batch-sleep" }, { value: 1 }),
 			conductor.invoke({ name: "batch-sleep" }, { value: 2 }),
 		]);
@@ -309,7 +309,7 @@ describe("Batch Processing", () => {
 
 		await orchestrator.start();
 
-		await Promise.all([
+		const ids = await Promise.all([
 			conductor.invoke({ name: "batch-fail" }, { value: 1 }),
 			conductor.invoke({ name: "batch-fail" }, { value: 2 }),
 		]);
@@ -379,7 +379,7 @@ describe("Batch Processing", () => {
 
 		await orchestrator.start();
 
-		await Promise.all([
+		const ids = await Promise.all([
 			conductor.invoke({ name: "normal" }, { value: 1 }),
 			conductor.invoke({ name: "batched" }, { value: 2 }),
 			conductor.invoke({ name: "batched" }, { value: 3 }),

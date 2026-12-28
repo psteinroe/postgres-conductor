@@ -62,6 +62,9 @@ export type GetExecutionsArgs = {
 	dueWithinMs?: number;
 };
 
+// A partition below this many pages (4 MB) is cheap to scan, whatever its plan
+const STALE_STATISTICS_MIN_PAGES = 512;
+
 export type RemoveExecutionsArgs = {
 	queueName: string;
 	batchSize: number;
@@ -628,6 +631,16 @@ export class QueryBuilder {
 		`;
 	}
 
+	/** Skipped, without a warning, while something else (autovacuum) vacuums or analyzes it */
+	buildAnalyzePartition(partition: string): PendingQuery<Row[]> {
+		return this.sql.unsafe(`
+			do $analyze$ begin
+				perform set_config('client_min_messages', 'error', true);
+				analyze (skip_locked) ${partition};
+			end $analyze$
+		`);
+	}
+
 	/**
 	 * The queue name as an escaped SQL literal. A cached generic plan prunes partitions only by
 	 * constants; with a parameter it covers every queue's partition.
@@ -922,7 +935,8 @@ export class QueryBuilder {
 				), '[]'::jsonb) as signals,
 				coalesce((
 					select jsonb_agg(r.id) from running r where r.cancelled
-				), '[]'::jsonb) as cancelled${
+				), '[]'::jsonb) as cancelled,
+				${this.staleStatistics(queueName)} as stale_statistics${
 					dueWithinMs === undefined
 						? this.sql``
 						: this.sql`,
@@ -967,6 +981,12 @@ export class QueryBuilder {
 		// An update or delete that joins a CTE carries a copy of the CTE's whole row for its recheck, and
 		// building it reads every TOASTed column (payload, metadata, last error). Writes therefore join
 		// a subquery of the columns they use; "offset 0" keeps the planner from flattening it.
+		// The planner must find the settled rows by id. Through the locked_by index every write visits
+		// all rows the orchestrator holds, and all it settled that vacuum could not remove yet. "is true"
+		// keeps the comparison (null never matches) out of reach of that index. The "= any(array(...))"
+		// conditions below repeat a join on the id: without them the planner expects 100 results or 1000
+		// orphans, and scans a small partition instead.
+		const owned = this.sql`(e.locked_by = ${orchestratorId}::uuid) is true`;
 		const ctes: PendingQuery<any>[] = [];
 		ctes.push(this.sql`now_ts as (select pgconductor._private_current_time() as ts)`);
 		ctes.push(this.sql`result_data as (
@@ -997,7 +1017,8 @@ export class QueryBuilder {
 			join pgconductor._private_executions e
 				on e.id = r.execution_id
 				and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and e.id = any(array(select execution_id from result_data))
+				and ${owned}
 				and e.claim_token = r.claim_token
 			where (e.parent_execution_id is not null and e.subscription_id is null)
 				or e.on_settled is not null
@@ -1018,8 +1039,9 @@ export class QueryBuilder {
 			join pgconductor._private_executions e
 				on e.id = r.execution_id
 				and e.queue = ${queue}
+				and e.id = any(array(select execution_id from result_data))
 				and e.task_key = r.task_key
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and e.claim_token = r.claim_token
 			where (select count(*) from notifying) >= 0
 			for update of e
@@ -1084,7 +1106,7 @@ export class QueryBuilder {
 				locked_by = null, locked_at = null
 			from now_ts nt, signal_requeued q
 			where e.id = q.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 			returning e.id
 		)`);
 		// An idle actor sleeps until its alarm or its next delayed signal, and a signal wakes it
@@ -1103,7 +1125,7 @@ export class QueryBuilder {
 				locked_by = null, locked_at = null
 			from now_ts nt, (select execution_id, reschedule_in_ms from idle_candidates offset 0) r
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and not exists (
 					select 1 from signal_requeued q where q.execution_id = r.execution_id
 				)
@@ -1142,14 +1164,15 @@ export class QueryBuilder {
 				locked_by = null, locked_at = null
 			from now_ts nt, orphan_ids o
 			where e.id = o.id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and e.id = any(array(select id from orphan_ids))
+				and ${owned}
 			returning e.id
 		)`);
 		ctes.push(this.sql`deleted_completed as (
 			delete from pgconductor._private_executions e
 			using (select execution_id, task_key from completed_results offset 0) r, task_configs tc
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and tc.key = r.task_key and tc.remove_on_complete_days = 0
 				and not exists (select 1 from orphaned_children oc where oc.id = e.id)
 			returning e.id
@@ -1161,7 +1184,7 @@ export class QueryBuilder {
 				(select execution_id, task_key, result from completed_results offset 0) r,
 				task_configs tc
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and tc.key = r.task_key
 				and (tc.remove_on_complete_days is null or tc.remove_on_complete_days != 0)
 				and not exists (select 1 from orphaned_children oc where oc.id = e.id)
@@ -1236,7 +1259,7 @@ export class QueryBuilder {
 			delete from pgconductor._private_executions e
 			using (select execution_id, should_remove from permanently_failed_children offset 0) p
 			where e.id = p.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and p.should_remove is true
 			returning e.id
 		)`);
@@ -1335,7 +1358,7 @@ export class QueryBuilder {
 				) r,
 				task_configs tc
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and tc.key = r.task_key
 				and r.status <> 'permanently_failed'
 				and not r.execution_cancelled
@@ -1358,7 +1381,7 @@ export class QueryBuilder {
 				locked_by = null, locked_at = null
 			from now_ts nt, (select execution_id, reschedule_in_ms from released_results offset 0) r
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 			returning e.id
 		)`);
 
@@ -1378,7 +1401,7 @@ export class QueryBuilder {
 			join (select execution_id, step_key, timeout_ms from invoke_child_data offset 0) r
 				on r.execution_id = ic.parent_execution_id
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 			returning e.id
 		)`);
 
@@ -1500,6 +1523,8 @@ export class QueryBuilder {
 	// registrations left out, or never included, for graceDays. The worker's own tasks are never
 	// claimed: a replica of an older version registering last marks them, but they still run. The
 	// claim is settled in the same transaction, so nothing else sees its claimant.
+	// The filter spells out is_available: only so does it match the index of open executions. The
+	// indexes on is_available leave out run_at = 'infinity', where idle actors sleep.
 	buildClaimUnregisteredExecutions({
 		claimant,
 		queueName,
@@ -1519,7 +1544,7 @@ export class QueryBuilder {
 				left join pgconductor._private_tasks t on t.key = e.task_key and t.queue = e.queue
 				cross join claim_clock c
 				where e.queue = ${queueName}
-					and e.is_available
+					and e.locked_at is null and e.completed_at is null and e.failed_at is null
 					and e.task_key <> all(${taskKeys}::text[])
 					and (t.unregistered_at < c.now_ts - ${graceDays} * interval '1 day'
 						or t.key is null and e.created_at < c.now_ts - ${graceDays} * interval '1 day')
@@ -2585,6 +2610,33 @@ export class QueryBuilder {
 			order by e.created_at, e.id
 			limit ${limit}::int
 		`;
+	}
+
+	/**
+	 * The queue's partition (named by `_private_manage_queue_partition()`) while its statistics, and
+	 * with them every cached plan, are from when it was far smaller. "sparse": they count next to no
+	 * rows for its size, as after an analyze during an uncommitted insert.
+	 */
+	private staleStatistics(queueName: string) {
+		const queue = this.queueLiteral(queueName);
+		return this.sql`(
+			select jsonb_build_object(
+				'partition', format('pgconductor.%I', c.relname),
+				'reason', case when p.pages >= c.relpages::bigint * 2 then 'grown' else 'sparse' end
+			)
+			from pg_catalog.pg_class c
+			cross join lateral (
+				select pg_relation_size(c.oid) / current_setting('block_size')::bigint as pages
+			) p
+			where c.oid = to_regclass(format('pgconductor.%I',
+					'executions_'
+					|| left(regexp_replace(lower(${queue}), '[^a-z0-9]+', '_', 'g'), 15)
+					|| '_' || left(md5(${queue}), 8)))
+				and p.pages >= ${STALE_STATISTICS_MIN_PAGES}
+				and (p.pages >= c.relpages::bigint * 2 or p.pages > c.reltuples * 64)
+				-- only an owner may analyze it
+				and pg_has_role(c.relowner, 'usage')
+		)`;
 	}
 
 	/**

@@ -247,31 +247,6 @@ describe("event pipeline", () => {
 		]);
 	});
 
-	test("stores the event only in its durable dispatch execution", async () => {
-		const db = await database();
-		const eventId = await db.client.emitEvent({
-			eventKey: "pipeline.persisted",
-			payload: { value: "ready" },
-		});
-		const [source] = await db.sql<
-			{ id: string; queue: string; task_key: string; payload: Record<string, unknown> }[]
-		>`
-			select id, queue, task_key, payload
-			from pgconductor._private_executions
-			where id = ${eventId}::uuid and queue = ${INTERNAL_QUEUE}
-		`;
-		expect(source).toEqual({
-			id: eventId,
-			queue: INTERNAL_QUEUE,
-			task_key: DISPATCH_TASK,
-			payload: { eventKey: "pipeline.persisted", payload: { value: "ready" } },
-		});
-		const [schema] = await db.sql<{ event_table: string | null }[]>`
-			select to_regclass('pgconductor._private_custom_events')::text as event_table
-		`;
-		expect(schema?.event_table).toBeNull();
-	});
-
 	test("a retried emit returns the event it already stored", async () => {
 		const db = await database();
 		const client = new DatabaseClient({

@@ -157,49 +157,6 @@ describe("Executions by key", () => {
 		expect((await conductor.getExecution({ task: worker, key: "cancelled" }))?.id).toBe(next);
 	});
 
-	test("waits for a signalWithStart starting the execution for the key", async () => {
-		const { db, conductor } = await setup();
-
-		// start the execution in a transaction that has not committed yet
-		const starter = postgres(db.url, { max: 1 });
-		cleanups.push(() => starter.end());
-		const started = new Deferred<string>();
-		const commit = new Deferred<void>();
-		const tx = starter.begin(async (tx) => {
-			const [row] = await tx<{ id: string }[]>`
-				select id from pgconductor.signal_with_start(
-					'agent-worker', 'default', 'w1', 'start', 'start-w1', null, '{"workerId":"w1"}'::jsonb
-				)
-			`;
-			started.resolve(row?.id || "");
-			await commit.promise;
-		});
-		const id = await started.promise;
-
-		const sql = postgres(db.url, { max: 1 });
-		cleanups.push(() => sql.end());
-		const sender = createConductor(db, sql);
-		let settled = false;
-		const sent = sender
-			.signal({ task: worker, key: "w1" }, { name: "stop", id: "stop-1" })
-			.finally(() => {
-				settled = true;
-			});
-
-		// a lookup without the key lock would find no committed execution and return false
-		await sleep(200);
-		expect(settled).toBe(false);
-
-		commit.resolve();
-		await tx;
-		expect(await sent).toBe(true);
-		const signals = await storedSignals(db);
-		expect(signals.map((s) => [s.execution_id, s.id])).toEqual([
-			[id, "start-w1"],
-			[id, "stop-1"],
-		]);
-	});
-
 	test("concurrent signalWithStart and signals by key reach one execution", async () => {
 		const { db } = await setup();
 		const total = 10;

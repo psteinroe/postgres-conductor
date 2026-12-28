@@ -5,6 +5,8 @@
 # an invariant, 13 for liveness, 11 for deadlock, 20 for a trace that does not conform).
 #   bash formal/verify.sh            # every model
 #   bash formal/verify.sh signals    # one model
+#   bash formal/verify.sh --shard 1/2 claims        # every second check of a model (CI)
+#   bash formal/verify.sh --except claims,signals   # every model but these (CI)
 set -euo pipefail
 
 # keep in step with the everystate entry of the pnpm catalog (pnpm-workspace.yaml)
@@ -19,6 +21,17 @@ else
 fi
 failed=0
 ran=0
+seen=0
+shard=1
+shards=1
+except=","
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--shard) shard="${2%/*}" shards="${2#*/}"; shift 2 ;;
+		--except) except=",$2,"; shift 2 ;;
+		*) break ;;
+	esac
+done
 
 node "$root/drift.mjs" --self-test
 
@@ -27,7 +40,9 @@ if [ "$#" -gt 0 ]; then
 else
 	dirs=()
 	for checks in "$root"/*/checks; do
-		dirs+=("$(basename "$(dirname "$checks")")")
+		dir="$(basename "$(dirname "$checks")")"
+		case "$except" in *",$dir,"*) continue ;; esac
+		dirs+=("$dir")
 	done
 fi
 
@@ -36,6 +51,8 @@ for dir in "${dirs[@]}"; do
 	[ -f "$checks" ] || { echo "no checks file: $checks" >&2; exit 1; }
 	while read -r expected args; do
 		case "$expected" in "" | "#"*) continue ;; esac
+		seen=$((seen + 1))
+		[ $((seen % shards)) = $((shard % shards)) ] || continue
 		ran=$((ran + 1))
 		log="$(mktemp)"
 		# shellcheck disable=SC2086

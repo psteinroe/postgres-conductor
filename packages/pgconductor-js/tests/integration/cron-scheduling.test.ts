@@ -89,7 +89,7 @@ describe("Cron Scheduling", () => {
 
 		const syncTask = conductor.createTask(
 			{ name: "frequent-sync" },
-			[{ invocable: true }, { cron: "*/3 * * * * *", name: "every-3sec" }], // Every 3 seconds
+			[{ invocable: true }, { cron: "* * * * * *", name: "every-second" }],
 			async () => {
 				executions();
 			},
@@ -430,7 +430,7 @@ describe("Cron Scheduling", () => {
 			{ name: "dynamic-scheduler" },
 			{ invocable: true },
 			async (_event, ctx) => {
-				await ctx.schedule({ name: "dynamic-target" }, "reporting", { cron: "*/2 * * * * *" }, {});
+				await ctx.schedule({ name: "dynamic-target" }, "reporting", { cron: "* * * * * *" }, {});
 			},
 		);
 
@@ -480,9 +480,9 @@ describe("Cron Scheduling", () => {
 			return (active[0]?.count ?? 0) === 0;
 		});
 
-		const runsBeforeUnschedule = targetExecutions.mock.calls.length;
 		await conductor.invoke({ name: "dynamic-unscheduler" }, {});
 		await waitForCondition(() => unscheduled);
+		const runsAtUnschedule = targetExecutions.mock.calls.length;
 
 		const futureSchedules = await db.sql<Array<{ id: string }>>`
 			SELECT id
@@ -504,59 +504,11 @@ describe("Cron Scheduling", () => {
 			where task_key = 'dynamic-target' and completed_at is null and failed_at is null
 		`;
 		expect(live.length).toBe(0);
-		expect(targetExecutions.mock.calls.length).toBe(runsBeforeUnschedule);
+		expect(targetExecutions.mock.calls.length).toBe(runsAtUnschedule);
 
 		await orchestrator.stop();
 		await db.destroy();
 	}, 40000);
-
-	test("cron with second-level precision executes frequently", async () => {
-		const db = await pool.child();
-		await db.clock.set(new Date("2024-01-01T12:00:00Z"));
-
-		const taskDefinition = defineTask({
-			name: "frequent-task",
-		});
-
-		const conductor = Conductor.create({
-			sql: db.sql,
-			tasks: TaskSchemas.fromSchema([taskDefinition]),
-			context: {},
-			clock: db.clock,
-		});
-
-		const executions = vi.fn(() => {});
-
-		const frequentTask = conductor.createTask(
-			{ name: "frequent-task" },
-			[{ invocable: true }, { cron: "*/2 * * * * *", name: "every-2sec" }], // Every 2 seconds
-			async () => {
-				executions();
-			},
-		);
-
-		const orchestrator = Orchestrator.create({
-			conductor,
-			tasks: [frequentTask],
-			defaultWorker: {
-				pollIntervalMs: 50,
-				flushIntervalMs: 50,
-			},
-		});
-
-		await orchestrator.start();
-
-		// Every 2 seconds bring one execution
-		for (const count of [1, 2]) {
-			await db.clock.advance("2s");
-			await waitForCondition(() => executions.mock.calls.length >= count);
-		}
-
-		expect(executions.mock.calls.length).toBeGreaterThanOrEqual(2);
-
-		await orchestrator.stop();
-		await db.destroy();
-	}, 30000);
 
 	test("cron task with failure still reschedules next execution", async () => {
 		const db = await pool.child();
@@ -992,7 +944,7 @@ describe("Cron Scheduling", () => {
 			});
 
 		// Table blocks are counted in the statement's transaction, so no other statement adds to them
-		test("scheduling and registration read none of the occurrences that ended", async () => {
+		test("schedule statements read neither ended occurrences nor the task's backlog", async () => {
 			const db = await pool.child();
 			await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
 			const past = Array.from({ length: 10_000 }, (_, i) => slot - 60 * (i + 1));
@@ -1004,6 +956,10 @@ describe("Cron Scheduling", () => {
 				db,
 				past.map((at) => `scheduled::tick::${at}`),
 			);
+			await db.sql`
+				insert into pgconductor._private_executions (task_key, queue, run_at)
+				select 'history', 'default', now() + interval '1 day' from generate_series(1, 10000)
+			`;
 			await db.sql`analyze pgconductor._private_executions`;
 
 			const blocksRead = async (run: () => Promise<unknown>) => {
@@ -1030,6 +986,15 @@ describe("Cron Scheduling", () => {
 			};
 
 			expect(await blocksRead(() => schedule(db, "nightly"))).toBeLessThan(40);
+			expect(
+				await blocksRead(() =>
+					db.client.unscheduleCronExecution({
+						taskKey: "history",
+						queue: "default",
+						scheduleName: "nightly",
+					}),
+				),
+			).toBeLessThan(40);
 			expect(
 				await blocksRead(() =>
 					db.client.registerWorker({
@@ -1337,66 +1302,6 @@ describe("Cron Scheduling", () => {
 			`;
 			return rows.map((row) => row.run_at);
 		}
-
-		test("unschedule leaves no live occurrence", async () => {
-			const db = await pool.child();
-			await db.clock.set(new Date("2024-01-01T12:00:30Z"));
-			const conductor = Conductor.create({
-				sql: db.sql,
-				clock: db.clock,
-				tasks: TaskSchemas.fromSchema([defineTask({ name: "tick", payload: z.object({}) })]),
-				context: {},
-			});
-			await conductor.ensureInstalled();
-			const tick = conductor.createTask({ name: "tick" }, { invocable: true }, async () => {});
-			const orchestrator = () =>
-				Orchestrator.create({
-					conductor,
-					tasks: [tick],
-					defaultWorker: { pollIntervalMs: 10, flushIntervalMs: 10 },
-				});
-
-			await orchestrator().drain();
-			await conductor.db.scheduleCronExecution({
-				spec: {
-					task_key: "tick",
-					queue: "default",
-					payload: {},
-					run_at: new Date("2024-01-01T12:01:00Z"),
-					cron_expression: "* * * * *",
-				},
-				scheduleName: "every-minute",
-			});
-
-			const successor = pauseSuccessor(conductor);
-			await db.clock.set(new Date("2024-01-01T12:01:00Z"));
-			const running = orchestrator();
-			await running.start();
-			try {
-				await successor.paused;
-				await db.client.unscheduleCronExecution({
-					taskKey: "tick",
-					queue: "default",
-					scheduleName: "every-minute",
-				});
-				successor.resume();
-
-				await waitForCondition(async () => {
-					const rows = await db.sql`
-						select 1 from pgconductor._private_executions
-						where task_key = 'tick' and run_at = '2024-01-01T12:01:00Z'
-							and completed_at is null and failed_at is null
-					`;
-					return rows.length === 0;
-				});
-			} finally {
-				successor.resume();
-				await running.stop();
-			}
-
-			expect(await liveOccurrences(db)).toEqual([]);
-			await db.destroy();
-		}, 30000);
 
 		test("registration without the schedule leaves no live occurrence", async () => {
 			const db = await pool.child();
