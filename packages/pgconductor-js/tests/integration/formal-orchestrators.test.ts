@@ -15,7 +15,7 @@
 // failed (the test's outage), replied.
 //
 // Observations are read after each step on a connection of the test's own.
-import postgres from "postgres";
+import { createSql } from "../fixtures/sql";
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import { Conductor } from "../../src/conductor";
 import { DatabaseClient } from "../../src/database-client";
@@ -147,11 +147,11 @@ type MigrationHarness = {
 
 async function migrationHarness(): Promise<MigrationHarness> {
 	const db = await pool.child();
-	const olderSql = postgres(db.url, { max: 3, onnotice: () => {}, max_lifetime: null });
-	const migratorSql = postgres(db.url, { max: 2, onnotice: () => {}, max_lifetime: null });
-	const observer = postgres(db.url, { max: 1, onnotice: () => {}, max_lifetime: null });
-	const older = new DatabaseClient({ sql: olderSql, logger: silent });
-	const migrator = new DatabaseClient({ sql: migratorSql, logger: silent });
+	const olderSql = createSql(db.url, { max: 3 });
+	const migratorSql = createSql(db.url, { max: 2 });
+	const observer = createSql(db.url, { max: 1 });
+	const older = new DatabaseClient({ pool: olderSql.pool, logger: silent });
+	const migrator = new DatabaseClient({ pool: migratorSql.pool, logger: silent });
 
 	const signal = new AbortController().signal;
 	await new SchemaManager(older, { logger: silent }).ensureLatest(signal);
@@ -165,7 +165,7 @@ async function migrationHarness(): Promise<MigrationHarness> {
 
 	const work = defineTask({ name: "work" });
 	const conductor = Conductor.create({
-		sql: olderSql,
+		pool: olderSql.pool,
 		tasks: TaskSchemas.fromSchema([work]),
 		context: {},
 		logger: silent,
@@ -694,12 +694,12 @@ type Nodes = { names: string[]; running: string[]; staleTicks: number };
 async function staleHarness(options: Nodes): Promise<StaleHarness> {
 	const db = await pool.child();
 	// no lifetime timers: fake time moves hours, and a connection that ends reopens on a fake timer
-	const sql = postgres(db.url, { max: 2, onnotice: () => {}, max_lifetime: null });
-	const observer = postgres(db.url, { max: 1, onnotice: () => {}, max_lifetime: null });
+	const sql = createSql(db.url, { max: 2 });
+	const observer = createSql(db.url, { max: 1 });
 	await observer`select 1`;
 	const definition = defineTask({ name: "idle" });
 	const conductor = Conductor.create({
-		sql,
+		pool: sql.pool,
 		tasks: TaskSchemas.fromSchema([definition]),
 		context: {},
 		logger: silent,
@@ -720,7 +720,7 @@ async function staleHarness(options: Nodes): Promise<StaleHarness> {
 
 	const nodes = new Map<string, Node>();
 	for (const name of options.names) {
-		const client = new DatabaseClient({ sql, logger: silent });
+		const client = new DatabaseClient({ pool: sql.pool, logger: silent });
 		const node: Node = {
 			name,
 			orchestrator: Orchestrator.create({

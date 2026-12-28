@@ -1,4 +1,4 @@
-import type { Sql } from "postgres";
+import type { ConnectionOptions } from "./connections.js";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import {
 	DatabaseClient,
@@ -152,10 +152,6 @@ type InvokePayload<
 	>
 >;
 
-type ConnectionOptions =
-	| { connectionString: string; sql?: never }
-	| { sql: Sql; connectionString?: never };
-
 // Helper types to avoid repetition in createTask
 type ResolvedQueue<TDef extends { readonly queue?: string }> = TDef["queue"] extends string
 	? TDef["queue"]
@@ -254,7 +250,7 @@ export type ConductorOptions<
 	logger?: Logger;
 	/**
 	 * Time source for cron schedules and time windows, corrected to database time like the system clock.
-	 * Tests pass `createTestClock(sql)` from `pgconductor-js/testing`.
+	 * Tests pass `createTestClock(pool)` from `pgconductor-js/testing`.
 	 */
 	clock?: { now(): Date };
 	/** Disable OpenTelemetry instrumentation. The default is enabled and uses the global API provider. */
@@ -366,7 +362,7 @@ export class Conductor<
 
 	/**
 	 * Close the connection pool created from `connectionString`.
-	 * A user-supplied `sql` instance is left open.
+	 * A `pool` or `client` passed in is left open.
 	 */
 	async close(): Promise<void> {
 		await this.db.close();

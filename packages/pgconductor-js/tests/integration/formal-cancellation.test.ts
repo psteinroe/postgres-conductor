@@ -16,7 +16,7 @@
 // Observations are in commit order: statuses are read on the test's own connection, and only
 // for rows no open transaction holds (their committed version is what the model has); lock
 // holders and waits are read while every transaction is waiting or done.
-import postgres, { type Sql } from "postgres";
+import { createSql, type Sql, type SqlPool } from "../fixtures/sql";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import type { ExecutionResult } from "../../src/database-client";
 import { QueryBuilder } from "../../src/query-builder";
@@ -288,14 +288,14 @@ class Harness {
 	private constructor(
 		readonly setup: Setup,
 		private readonly db: TestDatabase,
-		private readonly observer: Sql,
+		private readonly observer: SqlPool,
 	) {}
 
 	static async create(pool: TestDatabasePool, setup: Setup): Promise<Harness> {
 		const db = await pool.child();
 		await install(db);
 		await db.sql`create extension if not exists pgrowlocks`;
-		const observer = postgres(db.url, { max: 1, onnotice: () => {} });
+		const observer = createSql(db.url, { max: 1 });
 		const harness = new Harness(setup, db, observer);
 		await harness.insert();
 		return harness;
@@ -556,12 +556,12 @@ class Harness {
 						? [{ ...base, status: "released", reschedule_in_ms: 0 }]
 						: [{ ...base, status: "permanently_failed", error: `${row} failed` }];
 			await this.statement(t, (sql) => {
-				const query = new QueryBuilder(sql).buildReturnExecutions({
+				const settlement = new QueryBuilder().buildReturnExecutions({
 					orchestratorId,
 					queueName: "default",
 					results,
 				});
-				return query || Promise.resolve();
+				return settlement ? sql.run(settlement) : Promise.resolve();
 			});
 			return { pc: this.idle() };
 		},

@@ -34,6 +34,7 @@ pgconductor/
         │   ├── maintenance-task.ts   # Per-queue retention, cleanup and unregistered-task failures
         │   ├── telemetry.ts          # OpenTelemetry tracing
         │   ├── database-client.ts    # Postgres client wrapper
+        │   ├── connections.ts        # node-postgres pool or client: sessions, deadlines, prepared statements
         │   ├── query-builder.ts      # SQL for claiming, settlement, registration
         │   ├── testing.ts            # pgconductor-js/testing: createTestClock (fake time)
         │   ├── lib/                  # Utilities (deferred, async-queue, etc.)
@@ -188,7 +189,7 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 - Heartbeats keep running while workers drain after shutdown and stop in cleanup, so a slow handler is not recovered as stale
 - Startup registers the orchestrator row; the periodic heartbeat only updates it. A heartbeat that finds no row means the orchestrator was recovered as stale, and it stops
 - Shutdown is persistent state: a breaking migration sets `shutdown_reason` on the row, and every heartbeat reports it (or a newer installed migration) until the row is deleted, so a lost heartbeat response loses nothing
-- Registration, heartbeats, stale recovery and shutdown run on a connection of the orchestrator's own (`DatabaseClient.withOwnConnection()`: `max: 1`, no `idle_timeout` or `max_lifetime`, like postgres.js's listen connection), so handlers holding every pool connection cannot delay a heartbeat
+- Registration, heartbeats, stale recovery and shutdown run on a connection of the orchestrator's own (`DatabaseClient.withOwnConnection()`: a pool of its own with `max: 1`, never closed for being idle or old), so handlers holding every pool connection cannot delay a heartbeat
 - Liveness runs in real database time: registration and heartbeats write `clock_timestamp()` and `_private_remove_orchestrators()` compares against it, never `_private_current_time()`. Fake time therefore neither makes an orchestrator stale nor keeps it live, whichever connection registered it (`db.registerOrchestrator()` included)
 - It heartbeats every `heartbeatIntervalMs` (default 5s) and is stale after `staleAfterMs` (default 30s, at least 4 times the interval) without a heartbeat. Stale recovery (`_private_remove_orchestrators()`, which also removes the orchestrator on shutdown and returns early when it finds no one) runs after every heartbeat once the orchestrator's heartbeats, counting registration, have succeeded for the stale age without a failed one or a slow cycle. A cycle runs from sending a heartbeat to the reply of the next one (the first starts when registration is sent) and is slow when it takes more than a third of the stale age; the recovery after a heartbeat is cancelled a third of the stale age after that heartbeat was sent. So the orchestrator's statements are at most a third of the stale age apart and any outage it misses is shorter, and another orchestrator whose cycles stay within that bound heartbeats again within the stale age (`formal/orchestrators/StaleRecovery.tla`). There is no recovery at startup: after a database outage the others get the stale age to reconnect, whether this orchestrator was running or just started. A crashed orchestrator's executions are released within about 35s by a running orchestrator, or about 35s after the first one starts
 - Installs process signal listeners unless `handleSignals: false`: the first signal stops gracefully; a second SIGINT or SIGTERM removes the listeners and raises the signal again (`process.kill(process.pid, signal)`), so the process ends as without them
@@ -208,9 +209,18 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 
 **DatabaseClient** (`database-client.ts`)
 - All database access goes through this interface
-- `openPool()` opens every pool made from `connectionString`: postgres.js 3 keeps `max` from the URL or `PGMAX` a string, which gives one connection, so it converts it
 - Queries are built in `query-builder.ts` or call SQL functions from the migration
 - Example: `db.getExecutions()`, `db.returnExecutions()`, `db.invoke()`
+- Statements are built with the `sql` tag of `lib/sql.ts`: values become parameters, a nested statement becomes part of the text, `raw()` inlines text and `json()` makes a jsonb parameter (node-postgres would send an array as a Postgres array). Parameters have no type, so cast each one. `undefined` throws
+
+**Connections** (`connections.ts`)
+- The only module that talks to node-postgres (`pg`). It runs work on a connection of the pool (`Conductor.create({ connectionString })` or `{ pool })`, or on the caller's `client` to be part of its transaction (one statement at a time; no migrations and no orchestrator)
+- It checks out a client itself instead of using `pool.query()`, which closes the connection after any error, and with it prepared statements and session settings. A connection goes back to the pool after an error Postgres reported and is destroyed after any other
+- Statements are prepared under a name derived from their text, so a connection plans each one once and settlement keeps a plan per queue (see SQL). `preparedStatements: false` sends them unnamed, for poolers without support. When Postgres refuses a prepared statement before running it (`PREPARED_STATEMENT_ROUTINES`: `discard all`, such a pooler, or a migration that changed its result), it runs once more unprepared and the connection is replaced
+- Results are parsed by `statementTypes`, so `types.setTypeParser()` calls of the app do not reach them
+- Errors of a lost connection have no code in node-postgres, so they get `CONNECTION_CLOSED` or `CONNECT_TIMEOUT`, which `isRetryableError()` knows
+- Pools emit `error` when an idle connection ends, which ends the process without a listener, so a pool without one gets one that logs
+- Pools it creates keep idle connections (reconnecting would prepare everything again), replace them after 45 minutes and take `max` from the connection string
 
 ### SQL
 
@@ -248,9 +258,8 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 - Each worker tracks the claim token of every execution it holds (claimed and not yet settled) and removes an entry only for the token of the attempt that settled or suspended, so a late acknowledgement of an earlier attempt cannot drop a newer claim
 - A claim whose response was lost is released by the worker's next claim: the claim statement releases rows of its queue locked by its orchestrator that the worker does not hold (`held` in `getExecutions`) and that an earlier claim statement claimed. Every claim statement carries the worker's next `generation` and stores it in `claim_generation` of the rows it claims; it releases only rows with a lower one. A claim statement the worker gave up on (a connection error) may still commit after later ones, with the held list it was sent with, so without the generation it would release an execution the worker claimed since and still runs. The counter lives on the `Worker`, which an orchestrator keeps for its lifetime
 - A claim locks its owner row (`for key share`) and claims nothing when the row is gone. It takes the lock only when its snapshot has an execution to claim or release, so an idle poll writes nothing (no transaction id, no WAL), and before it locks any execution, the order `_private_remove_orchestrators()` uses: a claim that waits for its owner row while holding executions deadlocks with a recovery. Every write of the statement needs the row of `claim_clock`, which is empty without the lock, so what a poll reads without claiming (signals of running executions, `due_in_ms`) takes the time from `clock`. `_private_remove_orchestrators()` deletes owners first, which waits for claims in flight, and releases their executions in a second statement whose snapshot includes those claims. Direct `getExecutions` callers need a registered orchestrator (`registerOrchestrator`; tests use `db.registerOrchestrator()`)
-- `query()` retries by calling its callback again; build the query inside the callback, because a postgres.js query only runs once
-- `QueryMethodOptions.deadline` bounds a statement: when it aborts, `query()` rejects with its reason at once and cancels the statement if the callback returned a postgres.js query (return it as is, not from an `async` callback), and does not retry. A cancel request that arrives after its statement ended hits the connection's next one, so `getExecutionResult()`, which `conductor.waitForResult()` polls often, cancels only a read still running a second later (`cancelAfterMs`). `signal` alone only ends retries and never cancels a running statement
-- Retries back off to at most 5s plus jitter, so a flush that failed through an outage does not hold up its worker long after it; the number of connections, and postgres.js's own backoff per connection, bound what replicas send to a database that is starting
+- `QueryMethodOptions.deadline` bounds a statement or transaction: when it aborts, `query()` rejects with its reason at once, sends Postgres a cancel request over a connection of its own (`cancelStatement()`), and does not retry. The connection is free again once the statement ended and the request was handled, so it cannot hit the next statement, and is destroyed when that takes more than 2s. `getExecutionResult()`, which `conductor.waitForResult()` polls often, sends the request only for a read still running a second later (`cancelAfterMs`), since most end sooner. `signal` alone only ends retries and never cancels a running statement
+- Retries back off to at most 5s plus jitter, so a flush that failed through an outage does not hold up its worker long after it; the number of connections bounds what replicas send to a database that is starting
 
 **Middleware**
 - `Conductor.create({ middleware })` wraps every attempt of non-batch, non-internal tasks in `worker.ts`
@@ -439,7 +448,7 @@ Guidelines for SQL:
 Common issues:
 - **Timing issues**: Use fake time instead of waiting (backoff schedule is 15s, 30s, 60s...)
 - **Cascade failures**: Check the `permanently_failed_children` CTE and `_private_fail_waiting_parents()`
-- **Infinity serialization**: postgres.js serializes infinity as null in JSON
+- **Infinity serialization**: `'infinity'::timestamptz` reads as an invalid `Date`, which is null in JSON
 
 Inspect database state in tests:
 ```typescript
@@ -448,7 +457,7 @@ const rows = await db.sql`select * from pgconductor._private_executions`;
 
 ### Controlling Time in Tests
 
-`pgconductor._private_current_time()` returns `clock_timestamp()` shifted by the `pgconductor.fake_offset` setting when set, so fake time keeps running from the time it was set to and rows written one after another get later times, as in production (event waits match only events created after their subscription). Test databases use a single connection (`max: 1`), so a session-level setting is seen by the test, conductor and workers alike:
+`pgconductor._private_current_time()` returns `clock_timestamp()` shifted by the `pgconductor.fake_offset` setting when set, so fake time keeps running from the time it was set to and rows written one after another get later times, as in production (event waits match only events created after their subscription). Test databases use a single connection (`max: 1`), so a session-level setting is seen by the test, conductor and workers alike. Tests write statements with `db.sql` (`tests/fixtures/sql.ts`, a template tag on that pool, also `createSql(url)` for more connections) and pass `db.pool` to conductors:
 
 ```typescript
 await db.clock.set(new Date("2024-01-01T12:00:00Z"));
@@ -456,9 +465,9 @@ await db.clock.advance("1h");
 await db.clock.reset();
 ```
 
-Useful for sleeps, timeouts, backoff schedules and time windows. Orchestrator liveness runs in real database time, so tests make an orchestrator stale by moving its `last_heartbeat_at` back (`now() - interval ...`), and orchestrators registered under fake time are not removed for it. That connection opens on a timer: under `vi.useFakeTimers()`, advance timers while the orchestrator starts (`startWithFakeTimers` in `orchestrator-cleanup.test.ts`). Tests that patch orchestrator statements on `conductor.db` set `conductor.db.withOwnConnection = () => conductor.db`. Fake time runs on, so assert timestamps with bounds, not exact values. Each test database is dropped afterwards, so fake time needs no cleanup. `db.client.setFakeTime()` sets the same setting but does not move the workers' clock.
+Useful for sleeps, timeouts, backoff schedules and time windows. Orchestrator liveness runs in real database time, so tests make an orchestrator stale by moving its `last_heartbeat_at` back (`now() - interval ...`), and orchestrators registered under fake time are not removed for it. Tests that patch orchestrator statements on `conductor.db` set `conductor.db.withOwnConnection = () => conductor.db`. Fake time runs on, so assert timestamps with bounds, not exact values. Each test database is dropped afterwards, so fake time needs no cleanup. `db.client.setFakeTime()` sets the same setting but does not move the workers' clock.
 
-Cron scheduling and time windows (worker fetch filtering, `ctx.step()` and `ctx.checkpoint()`) use the worker's `Clock` (`src/lib/clock.ts`): local time corrected by an offset sampled from the database when the worker starts and every 10 minutes. `Conductor.create({ clock })` replaces the local time. `db.clock` (`createTestClock(sql)` from `src/testing.ts`) sets `fake_offset` and applies the same offset in `now()`, so the sampled offset stays zero; pass `clock: db.clock` to the conductor and running workers follow `db.clock.set()` and `advance()`. Use `vi.setSystemTime()` only for code that reads `Date` directly. Without `vi.useFakeTimers()` it only fakes `Date` and timers keep running; `vi.useRealTimers()` restores it. `vi.useFakeTimers()` fakes timers and `Date` but not `setImmediate`, which postgres.js needs to send queries (`fakeTimers` in `vitest.config.ts`).
+Cron scheduling and time windows (worker fetch filtering, `ctx.step()` and `ctx.checkpoint()`) use the worker's `Clock` (`src/lib/clock.ts`): local time corrected by an offset sampled from the database when the worker starts and every 10 minutes. `Conductor.create({ clock })` replaces the local time. `db.clock` (`createTestClock(pool)` from `src/testing.ts`) sets `fake_offset` and applies the same offset in `now()`, so the sampled offset stays zero; pass `clock: db.clock` to the conductor and running workers follow `db.clock.set()` and `advance()`. Use `vi.setSystemTime()` only for code that reads `Date` directly. Without `vi.useFakeTimers()` it only fakes `Date` and timers keep running; `vi.useRealTimers()` restores it. `vi.useFakeTimers()` fakes timers and `Date` but not `setImmediate`, which tests use to let I/O happen (`fakeTimers` in `vitest.config.ts`).
 
 ## Development Environment
 

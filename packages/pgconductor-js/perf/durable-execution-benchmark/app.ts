@@ -11,7 +11,7 @@
 // The `idempotency-key` header is the execution's dedupe key. The HTTP handler waits for the result
 // with conductor.waitForResult(), which polls.
 import * as http from "node:http";
-import postgres from "postgres";
+import { createSql } from "../../tests/fixtures/sql";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
@@ -74,9 +74,9 @@ const definitions = [
 	}),
 ] as const;
 
-const sql = postgres(DATABASE_URL, { max: POOL_SIZE, onnotice: () => {} });
+const sql = createSql(DATABASE_URL, { max: POOL_SIZE });
 const conductor = Conductor.create({
-	sql,
+	pool: sql.pool,
 	tasks: TaskSchemas.fromSchema(definitions),
 	context: {},
 });

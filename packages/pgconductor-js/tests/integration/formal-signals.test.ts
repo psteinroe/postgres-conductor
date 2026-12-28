@@ -9,7 +9,7 @@
 // Conformance tests force hand-picked step orders and check the recorded run with everystate
 // conform; replay tests take the step orders from the model (a counterexample and -simulate
 // behaviours) and compare the real state with the model's after every step.
-import postgres, { type Sql } from "postgres";
+import { createSql, type Sql } from "../fixtures/sql";
 import { z } from "zod";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
@@ -122,8 +122,8 @@ describe("SignalSettlement", () => {
 	// Attempt n of the handler registers a ping handler and waits until BeginSettle releases it.
 	async function setup(): Promise<Harness> {
 		const db = await pool.child();
-		const observer = postgres(db.url, { max: 1, onnotice: () => {} });
-		const conductor = Conductor.create({ sql: db.sql, tasks, context: {} });
+		const observer = createSql(db.url, { max: 1 });
+		const conductor = Conductor.create({ pool: db.pool, tasks, context: {} });
 
 		const started = new Gates<number>();
 		const releases = new Gates<number>();

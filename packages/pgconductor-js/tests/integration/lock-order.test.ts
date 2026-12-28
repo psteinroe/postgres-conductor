@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
-import type { Sql } from "postgres";
+import type { Sql } from "../fixtures/sql";
 import { QueryBuilder } from "../../src/query-builder";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { waitForCondition } from "../test-utils";
@@ -414,22 +414,26 @@ describe("lock order (Postgres integration)", () => {
 		test(`drop_queue('dq') vs worker registration of ${queueName === "dq" ? "the same queue" : "a queue dead-lettering into it"}`, async () => {
 			const { db, a, b } = await setup();
 			const register = (sql: Sql) =>
-				new QueryBuilder(sql).buildRegisterWorker({
-					queueName,
-					taskSpecs: [
-						queueName === "dq"
-							? { key: "dt", queue: "dq" }
-							: { key: "st", queue: "src", deadLetterQueue: "dq", deadLetterTaskKey: "dt" },
-					],
+				sql.run(
+					new QueryBuilder().buildRegisterWorker({
+						queueName,
+						taskSpecs: [
+							queueName === "dq"
+								? { key: "dt", queue: "dq" }
+								: { key: "st", queue: "src", deadLetterQueue: "dq", deadLetterTaskKey: "dt" },
+						],
+						cronSchedules: [],
+						eventSubscriptions: [],
+					}),
+				);
+			await db.sql.run(
+				new QueryBuilder().buildRegisterWorker({
+					queueName: "dq",
+					taskSpecs: [{ key: "dt", queue: "dq" }],
 					cronSchedules: [],
 					eventSubscriptions: [],
-				});
-			await new QueryBuilder(db.sql).buildRegisterWorker({
-				queueName: "dq",
-				taskSpecs: [{ key: "dt", queue: "dq" }],
-				cronSchedules: [],
-				eventSubscriptions: [],
-			});
+				}),
+			);
 			await register(db.sql);
 
 			// B: the registration holding its first lock, the rows of its queues

@@ -2,6 +2,7 @@ import { test, describe } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
+import { fakePool } from "../fixtures/sql";
 import type { JsonValue } from "../../src/database-client";
 import type { SignalBranch } from "../../src/task-context";
 import {
@@ -13,10 +14,7 @@ import {
 } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
 
-const mockSql = Object.assign((() => Promise.resolve([])) as any, {
-	json: (val: any) => val,
-	unsafe: () => Promise.resolve([]),
-});
+const mockPool = fakePool(() => []);
 
 const Delivery = z.object({ text: z.string(), from: z.string() });
 type Delivery = z.infer<typeof Delivery>;
@@ -50,7 +48,7 @@ type Untyped = DefineTask<{ name: "untyped"; payload: { id: string } }>;
 
 describe("signal types", () => {
 	const conductor = Conductor.create({
-		sql: mockSql,
+		pool: mockPool,
 		tasks: TaskSchemas.fromSchema([session, report, plain]).fromUnion<Approval | Untyped>(),
 		context: {},
 	});

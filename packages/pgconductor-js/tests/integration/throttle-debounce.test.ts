@@ -39,7 +39,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -93,7 +93,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -159,7 +159,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -214,7 +214,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -280,7 +280,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -308,7 +308,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -352,7 +352,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -378,7 +378,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -426,7 +426,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -467,7 +467,7 @@ describe("Throttle and Debounce Integration", () => {
 			databases.push(db);
 			await db.clock.set(new Date("2024-01-01T12:00:10Z"));
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				clock: db.clock,
 				tasks: TaskSchemas.fromSchema([defineTask({ name: "sync", payload: z.object({}) })]),
 				context: {},

@@ -18,7 +18,7 @@ export default defineConfig({
 	test: {
 		// Integration test files share one Postgres; each test creates its own database
 		maxWorkers: 2,
-		// postgres.js writes queries in setImmediate, so faking it would stall every query
+		// setImmediate stays real, so tests can let I/O happen while time stands still
 		fakeTimers: { toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] },
 		projects: [
 			{

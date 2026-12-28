@@ -45,7 +45,7 @@ describe("Execution results", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([addDefinition, failingDefinition, slowDefinition]),
 			context: {},
 		});

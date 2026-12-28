@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
-import postgres from "postgres";
+import { createSql } from "../fixtures/sql";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
@@ -48,7 +48,7 @@ describe("ctx.waitForResult and execution branches (Postgres integration)", () =
 	async function db() {
 		const database = await pool.child();
 		databases.push(database);
-		await Conductor.create({ sql: database.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: database.pool, context: {} }).ensureInstalled();
 		return database;
 	}
 
@@ -67,7 +67,7 @@ describe("ctx.waitForResult and execution branches (Postgres integration)", () =
 		},
 	) {
 		const conductor = Conductor.create({
-			sql: database.sql,
+			pool: database.pool,
 			tasks: TaskSchemas.fromSchema([waiterDefinition, workDefinition, leafDefinition]),
 			events: [click],
 			context: {},
@@ -274,8 +274,8 @@ describe("ctx.waitForResult and execution branches (Postgres integration)", () =
 		});
 		const claimToken = (id: string) =>
 			executions.find((execution) => execution.id === id)?.claim_token || "";
-		const registration = postgres(database.url, { max: 1 });
-		const observer = postgres(database.url, { max: 1 });
+		const registration = createSql(database.url, { max: 1 });
+		const observer = createSql(database.url, { max: 1 });
 		const registered = new Deferred<void>();
 		const commit = new Deferred<void>();
 

@@ -1,7 +1,7 @@
 // Interleaving controls for conformance and replay tests: pause handlers and database calls at
 // chosen points, hold row locks on a connection of the test's own, and wait until a statement
 // blocks on them. Nothing here knows a model.
-import postgres, { type Sql, type TransactionSql } from "postgres";
+import { createSql, type Sql, type SqlPool, type ClientSql } from "../fixtures/sql";
 import { Deferred } from "../../src/lib/deferred";
 import { waitForCondition } from "../test-utils";
 
@@ -176,13 +176,13 @@ class Rollback extends Error {}
  * observation read there sees the transaction's own writes before anyone else does.
  */
 export class OpenTransaction {
-	private readonly tasks: ((tx: TransactionSql) => Promise<void>)[] = [];
+	private readonly tasks: ((tx: ClientSql) => Promise<void>)[] = [];
 	private wake = new Deferred<void>();
 	private end: "commit" | "rollback" | null = null;
 	private readonly finished: Promise<void>;
 
 	private constructor(
-		private readonly sql: Sql,
+		private readonly sql: SqlPool,
 		readonly pid: number,
 		ready: Deferred<void>,
 	) {
@@ -213,7 +213,7 @@ export class OpenTransaction {
 	}
 
 	static async open(url: string): Promise<OpenTransaction> {
-		const sql = postgres(url, { max: 1, onnotice: () => {} });
+		const sql = createSql(url, { max: 1 });
 		const [row] = await sql<{ pid: number }[]>`select pg_backend_pid() as pid`;
 		if (!row) throw new Error("no backend pid");
 		const ready = new Deferred<void>();
@@ -223,7 +223,7 @@ export class OpenTransaction {
 	}
 
 	/** Runs statements in the transaction; an error in them rolls it back */
-	run<T>(fn: (tx: TransactionSql) => Promise<T>): Promise<T> {
+	run<T>(fn: (tx: ClientSql) => Promise<T>): Promise<T> {
 		if (this.end) throw new Error("the transaction has ended");
 		const done = new Deferred<T>();
 		this.tasks.push(async (tx) => {

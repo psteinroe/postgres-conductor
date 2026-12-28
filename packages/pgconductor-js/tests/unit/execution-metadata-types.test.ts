@@ -2,16 +2,13 @@ import { test, describe } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
+import { fakePool } from "../fixtures/sql";
 import { defineTask } from "../../src/task-definition";
 import { defineEvent } from "../../src/event-definition";
 import { TaskSchemas } from "../../src/schemas";
 import type { Payload } from "../../src/database-client";
 
-// Mock SQL instance for type-only tests
-const mockSql = Object.assign((() => Promise.resolve([{ id: "mock-id" }])) as any, {
-	json: (val: any) => val,
-	unsafe: () => Promise.resolve([]),
-});
+const mockPool = fakePool(() => [{ id: "mock-id" }]);
 
 const ping = defineEvent({ name: "ping", payload: z.object({}) });
 const worker = defineTask({ name: "worker" });
@@ -19,7 +16,7 @@ const worker = defineTask({ name: "worker" });
 describe("execution metadata types", () => {
 	test("metadata is typed by the conductor schema", () => {
 		const conductor = Conductor.create({
-			sql: mockSql,
+			pool: mockPool,
 			tasks: TaskSchemas.fromSchema([worker]),
 			events: [ping],
 			metadata: z.object({ tenant: z.string(), replyTo: z.string().optional() }),
@@ -83,7 +80,7 @@ describe("execution metadata types", () => {
 
 	test("metadata is a JSON object without a schema", () => {
 		const conductor = Conductor.create({
-			sql: mockSql,
+			pool: mockPool,
 			tasks: TaskSchemas.fromSchema([worker]),
 			context: {},
 		});

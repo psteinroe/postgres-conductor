@@ -1,13 +1,14 @@
 import { test, expect, describe } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { Conductor } from "../../src/conductor";
+import { fakePool } from "../fixtures/sql";
 import { Orchestrator } from "../../src/orchestrator";
 import { defineTask } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
 import { z } from "zod";
 
 // Mock sql instance for type-only tests (no actual DB connection)
-const mockSql = {} as any;
+const mockPool = fakePool(() => []);
 
 describe("task queue type constraints", () => {
 	test("createWorker accepts tasks from matching queue", () => {
@@ -18,7 +19,7 @@ describe("task queue type constraints", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: mockSql,
+			pool: mockPool,
 			tasks: TaskSchemas.fromSchema([notificationTask]),
 			context: {},
 		});
@@ -46,7 +47,7 @@ describe("task queue type constraints", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: mockSql,
+			pool: mockPool,
 			tasks: TaskSchemas.fromSchema([notificationTask]),
 			context: {},
 		});
@@ -79,7 +80,7 @@ describe("task queue type constraints", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: mockSql,
+			pool: mockPool,
 			tasks: TaskSchemas.fromSchema([notificationTask, defaultTask]),
 			context: {},
 		});
@@ -116,7 +117,7 @@ describe("task queue type constraints", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: mockSql,
+			pool: mockPool,
 			tasks: TaskSchemas.fromSchema([defaultTask]),
 			context: {},
 		});
@@ -144,7 +145,7 @@ describe("task queue type constraints", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: mockSql,
+			pool: mockPool,
 			tasks: TaskSchemas.fromSchema([notificationTask]),
 			context: {},
 		});
@@ -177,7 +178,7 @@ describe("task queue type constraints", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: mockSql,
+			pool: mockPool,
 			tasks: TaskSchemas.fromSchema([notificationTask, defaultTask]),
 			context: {},
 		});
@@ -217,7 +218,7 @@ describe("a task of another queue must be named with its queue", () => {
 	});
 	const local = defineTask({ name: "local", returns: z.object({ n: z.number() }) });
 	const conductor = Conductor.create({
-		sql: mockSql,
+		pool: mockPool,
 		tasks: TaskSchemas.fromSchema([email, local]),
 		context: {},
 	});

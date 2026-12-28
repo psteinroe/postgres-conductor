@@ -1,4 +1,4 @@
-import type { Sql } from "postgres";
+import type { Sql } from "../fixtures/sql";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
 import type { ExecutionResult } from "../../src/database-client";
@@ -18,7 +18,7 @@ describe("settlement leaves TOASTed columns alone", () => {
 	beforeAll(async () => {
 		pool = await TestDatabasePool.create();
 		db = await pool.child();
-		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 		await db.client.registerWorker({
 			queueName: "default",
 			taskSpecs: [
@@ -88,12 +88,14 @@ describe("settlement leaves TOASTed columns alone", () => {
 		return blocks;
 	}
 
-	const settle = (results: ExecutionResult[]) => (sql: Sql) =>
-		new QueryBuilder(sql).buildReturnExecutions({
+	const settle = (results: ExecutionResult[]) => (sql: Sql) => {
+		const settlement = new QueryBuilder().buildReturnExecutions({
 			orchestratorId,
 			queueName: "default",
 			results,
 		});
+		return settlement && sql.run(settlement);
+	};
 
 	test("the counter sees a read of the payloads", async () => {
 		const claims = await claimBatch("kept");

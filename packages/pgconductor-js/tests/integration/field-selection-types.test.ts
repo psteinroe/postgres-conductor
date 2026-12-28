@@ -76,7 +76,7 @@ describe("Field Selection - Type Safety & Runtime", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [dataEvent],
 			context: {},
@@ -152,7 +152,7 @@ describe("Field Selection - Type Safety & Runtime", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [userEvent],
 			context: {},
@@ -219,7 +219,7 @@ describe("Field Selection - Type Safety & Runtime", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [fullEvent],
 			context: {},

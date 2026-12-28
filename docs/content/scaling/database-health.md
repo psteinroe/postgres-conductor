@@ -37,7 +37,7 @@ Timeouts cannot stop overlapping queries; limiting how many reports run at once 
 
 ```typescript
 const data = await ctx.step("fetch", () => fetchFromApi(event.payload.url));
-await ctx.step("save", () => sql.begin((tx) => saveAll(tx, data)));
+await ctx.step("save", () => saveInTransaction(pool, data));
 ```
 
 **Drop replication slots that are no longer used.** An inactive slot holds the horizon back until it is dropped.

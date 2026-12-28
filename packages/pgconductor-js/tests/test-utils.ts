@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { Sql } from "postgres";
+import type { Pool } from "pg";
+import { interceptStatements } from "./fixtures/sql";
 
 // Random text of the given length, which Postgres stores out of line (TOAST) above about 2 KB
 export function incompressible(length: number): string {
@@ -20,37 +21,35 @@ export async function waitForCondition(
 	}
 }
 
+// Migrations hold the text of every SQL function
+function isMigration(statement: string): boolean {
+	return statement.includes("create or replace function");
+}
+
 // Runs the first statement whose text or parameters contain `marker`, waits for `beforeLoss`,
 // then fails it as if the connection dropped after the commit but before the response arrived.
 // Another `code` fails it with an error the client does not retry.
 export function loseFirstResponse(
-	sql: Sql,
+	pool: Pool,
 	marker: string,
 	{ beforeLoss, code = "ECONNRESET" }: { beforeLoss?: () => Promise<void>; code?: string } = {},
-): Sql {
+): Pool {
 	let lost = false;
-	return new Proxy(sql, {
-		apply(target, thisArg, args) {
-			const query = Reflect.apply(target, thisArg, args);
-			if (lost || !args.map(String).join().includes(marker)) return query;
-			lost = true;
-			return query.then(async () => {
-				await beforeLoss?.();
-				throw Object.assign(new Error(`lost response (${code})`), { code });
-			});
-		},
+	return interceptStatements(pool, async (statement, run) => {
+		if (lost || isMigration(statement) || !statement.includes(marker)) return run();
+		lost = true;
+		await run();
+		await beforeLoss?.();
+		throw Object.assign(new Error(`lost response (${code})`), { code });
 	});
 }
 
 // Fails statements containing `marker` before they run while `fail` returns an error
-export function failStatements(sql: Sql, marker: string, fail: () => Error | null): Sql {
-	return new Proxy(sql, {
-		apply(target, thisArg, args) {
-			const query = Reflect.apply(target, thisArg, args);
-			if (!String(args[0]).includes(marker)) return query;
-			const error = fail();
-			return error ? Promise.reject(error) : query;
-		},
+export function failStatements(pool: Pool, marker: string, fail: () => Error | null): Pool {
+	return interceptStatements(pool, async (statement, run) => {
+		const error = !isMigration(statement) && statement.includes(marker) ? fail() : null;
+		if (error) throw error;
+		return run();
 	});
 }
 

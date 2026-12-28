@@ -1,4 +1,4 @@
-import postgres from "postgres";
+import { createSql, type Sql } from "../fixtures/sql";
 import { z } from "zod";
 import { test, expect, describe, beforeAll, afterAll, vi } from "vitest";
 import { Conductor } from "../../src/conductor";
@@ -29,7 +29,7 @@ describe("Cron Scheduling", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -78,7 +78,7 @@ describe("Cron Scheduling", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -131,7 +131,7 @@ describe("Cron Scheduling", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -193,7 +193,7 @@ describe("Cron Scheduling", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -265,7 +265,7 @@ describe("Cron Scheduling", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -319,7 +319,7 @@ describe("Cron Scheduling", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([schedulerDefinition, dynamicTargetDefinition]),
 			context: {},
 		});
@@ -396,7 +396,7 @@ describe("Cron Scheduling", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				schedulerDefinition,
 				unschedulerDefinition,
@@ -486,7 +486,7 @@ describe("Cron Scheduling", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -530,7 +530,7 @@ describe("Cron Scheduling", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -598,7 +598,7 @@ describe("Cron Scheduling", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -655,7 +655,7 @@ describe("Cron Scheduling", () => {
 		const release = new Deferred<void>();
 		const conductor = Conductor.create({
 			// the first scheduling commits, and its response is lost once the occurrence it started runs
-			sql: loseFirstResponse(db.sql, "scheduled::every-second::", {
+			pool: loseFirstResponse(db.pool, "scheduled::every-second::", {
 				beforeLoss: () => nextStarted.promise,
 			}),
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "every-second" })]),
@@ -683,7 +683,7 @@ describe("Cron Scheduling", () => {
 		const rows = await db.sql<{ id: string; failed: boolean; last_error: string | null }[]>`
 			select id, failed_at is not null as failed, last_error
 			from pgconductor._private_executions
-			where id = any(${db.sql.array(started, 2951)}::uuid[]) or last_error is not null
+			where id = any(${started}::uuid[]) or last_error is not null
 		`;
 		release.resolve();
 		await orchestrator.stop();
@@ -698,7 +698,7 @@ describe("Cron Scheduling", () => {
 
 	test("registration stores cron priority and removes overdue occurrences of dropped schedules", async () => {
 		const db = await pool.child();
-		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 
 		const overdue = new Date(Date.now() - 60_000);
 		await db.client.registerWorker({
@@ -739,7 +739,7 @@ describe("Cron Scheduling", () => {
 
 	test("schedule and unschedule remove overdue occurrences", async () => {
 		const db = await pool.child();
-		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 
 		const spec = { task_key: "overdue-dynamic", queue: "default", cron_expression: "0 * * * * *" };
 		const overdue = new Date(Date.now() - 60_000);
@@ -814,7 +814,7 @@ describe("Cron Scheduling", () => {
 
 		test("is kept when its schedule is replaced, and cancelled when it is removed", async () => {
 			const db = await pool.child();
-			await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+			await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 			await db.client.scheduleCronExecution({
 				spec: { ...spec, run_at: new Date("2030-01-01T00:00:00Z") },
 				scheduleName: "nightly",
@@ -852,7 +852,7 @@ describe("Cron Scheduling", () => {
 
 		test("is cancelled when registration drops its schedule", async () => {
 			const db = await pool.child();
-			await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+			await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 			const runAt = new Date("2030-01-01T00:00:00Z");
 			const register = (cronSchedules: { run_at: Date; dedupe_key: string }[]) =>
 				db.client.registerWorker({
@@ -886,7 +886,7 @@ describe("Cron Scheduling", () => {
 
 	test("scheduling the occurrence that is running keeps it", async () => {
 		const db = await pool.child();
-		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 
 		const schedule = {
 			spec: {
@@ -915,7 +915,7 @@ describe("Cron Scheduling", () => {
 
 	test("worker registration keeps dynamic schedules", async () => {
 		const db = await pool.child();
-		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 
 		await db.client.scheduleCronExecution({
 			spec: {
@@ -944,7 +944,7 @@ describe("Cron Scheduling", () => {
 
 	test("worker registration matches stale schedules by task and name", async () => {
 		const db = await pool.child();
-		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 
 		const runAt = new Date(Date.now() + 60_000);
 		const schedule = (taskKey: string) => ({
@@ -986,7 +986,7 @@ describe("Cron Scheduling", () => {
 
 		for (const cron of ["0 0 9 * * *", "0 0 10 * * *"]) {
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				tasks: TaskSchemas.fromSchema([taskDefinition]),
 				context: {},
 			});
@@ -1009,7 +1009,7 @@ describe("Cron Scheduling", () => {
 		const db = await pool.child();
 		await db.clock.set(new Date("2024-01-01T12:00:30Z"));
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			clock: db.clock,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "report", payload: z.object({ userId: z.string() }) }),
@@ -1055,7 +1055,7 @@ describe("Cron Scheduling", () => {
 		const replacedAt = new Date("2030-01-01T00:05:00Z");
 
 		async function claimOccurrence(db: TestDatabase) {
-			await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+			await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 			await db.client.scheduleCronExecution({
 				spec: { task_key: "tick", queue: "default", run_at: runAt, cron_expression: "* * * * *" },
 				scheduleName: "every-minute",
@@ -1066,7 +1066,7 @@ describe("Cron Scheduling", () => {
 			`;
 		}
 
-		function scheduleSuccessor(sql: postgres.Sql) {
+		function scheduleSuccessor(sql: Sql) {
 			const next = new Date(runAt.getTime() + 60_000);
 			return sql`
 				select pgconductor._private_schedule_next_occurrence(
@@ -1111,8 +1111,8 @@ describe("Cron Scheduling", () => {
 		test("a replacement concurrent with the successor removes it", async () => {
 			const db = await pool.child();
 			await claimOccurrence(db);
-			const successorSql = postgres(db.url, { max: 1 });
-			const observer = postgres(db.url, { max: 1 });
+			const successorSql = createSql(db.url, { max: 1 });
+			const observer = createSql(db.url, { max: 1 });
 			const inserted = new Deferred<void>();
 			const commit = new Deferred<void>();
 
@@ -1175,7 +1175,7 @@ describe("Cron Scheduling", () => {
 			const db = await pool.child();
 			await db.clock.set(new Date("2024-01-01T12:00:30Z"));
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				clock: db.clock,
 				tasks: TaskSchemas.fromSchema([defineTask({ name: "tick", payload: z.object({}) })]),
 				context: {},
@@ -1235,7 +1235,7 @@ describe("Cron Scheduling", () => {
 			const db = await pool.child();
 			await db.clock.set(new Date("2024-01-01T12:00:30Z"));
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				clock: db.clock,
 				tasks: TaskSchemas.fromSchema([defineTask({ name: "tick", payload: z.object({}) })]),
 				context: {},
@@ -1340,7 +1340,7 @@ describe("Cron Scheduling", () => {
 			const db = await pool.child();
 			await db.clock.set(new Date("2024-01-01T12:00:30Z"));
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				clock: db.clock,
 				tasks: TaskSchemas.fromSchema([
 					defineTask({ name: "report", payload: z.object({ version: z.number() }) }),
@@ -1386,7 +1386,7 @@ describe("Cron Scheduling", () => {
 			const db = await pool.child();
 			await db.clock.set(new Date("2024-01-01T12:00:30Z"));
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				clock: db.clock,
 				tasks: TaskSchemas.fromSchema([defineTask({ name: "report" })]),
 				context: {},
@@ -1412,7 +1412,7 @@ describe("Cron Scheduling", () => {
 
 		test("unschedule fails an occurrence released while it runs", async () => {
 			const db = await pool.child();
-			await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+			await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 			const [occurrence] = await db.sql<{ id: string }[]>`
 				insert into pgconductor._private_executions (
 					task_key, queue, dedupe_key, cron_expression, run_at, locked_by, locked_at, attempts
@@ -1424,8 +1424,8 @@ describe("Cron Scheduling", () => {
 				returning id
 			`;
 			if (!occurrence) throw new Error("no occurrence");
-			const releaseSql = postgres(db.url, { max: 1 });
-			const observer = postgres(db.url, { max: 1 });
+			const releaseSql = createSql(db.url, { max: 1 });
+			const observer = createSql(db.url, { max: 1 });
 			try {
 				let unscheduling: Promise<void> | undefined;
 				// stale recovery: holds the claimed row, releases it once unschedule waits for it

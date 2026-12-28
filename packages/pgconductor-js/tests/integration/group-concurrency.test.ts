@@ -45,7 +45,7 @@ describe("Group concurrency", () => {
 			payload: z.object({ id: z.number() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			context: {},
 		});
@@ -95,7 +95,7 @@ describe("Group concurrency", () => {
 			payload: z.object({ id: z.number() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			context: {},
 		});
@@ -136,7 +136,7 @@ describe("Group concurrency", () => {
 			payload: z.object({ id: z.number() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			context: {},
 		});
@@ -176,7 +176,7 @@ describe("Group concurrency", () => {
 			payload: z.object({ id: z.number() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			context: {},
 		});
@@ -228,7 +228,7 @@ describe("Group concurrency", () => {
 		const taskBDefinition = defineTask({ name: "scope-b" });
 		const queueTaskDefinition = defineTask({ name: "scope-queue", queue: "other" });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskADefinition, taskBDefinition, queueTaskDefinition]),
 			context: {},
 		});
@@ -291,7 +291,7 @@ describe("Group concurrency", () => {
 			payload: z.object({ id: z.number() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			context: {},
 		});
@@ -347,7 +347,7 @@ describe("Group concurrency", () => {
 		databases.push(db);
 		const definition = defineTask({ name: "validation" });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			context: {},
 		});

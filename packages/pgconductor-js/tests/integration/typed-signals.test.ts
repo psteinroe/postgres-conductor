@@ -76,7 +76,7 @@ describe("typed signals", () => {
 		databases.push(db);
 		const logged: string[] = [];
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([sessionDefinition, approvalDefinition, senderDefinition]),
 			events: [message],
 			context: {},

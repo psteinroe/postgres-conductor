@@ -52,6 +52,7 @@ nav = [
     { "Overview" = "index.md" },
     { "Installation" = "getting-started/installation.md" },
     { "Your First Task" = "getting-started/first-task.md" },
+    { "Upgrading to node-postgres" = "getting-started/upgrading.md" },
   ]},
   { "Crafting Your Tasks" = [
     { "Defining Tasks and Events" = "crafting-tasks/defining-tasks.md" },

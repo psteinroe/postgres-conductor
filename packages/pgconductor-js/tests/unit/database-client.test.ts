@@ -1,29 +1,6 @@
-import { afterEach, test, expect, describe, vi } from "vitest";
+import { test, expect, describe, vi } from "vitest";
 import { DatabaseClient } from "../../src/database-client";
-import type { Sql } from "postgres";
-
-// Helper to create a mock Sql instance with proper postgres.js interface
-function createMockSql(handler: () => Promise<any[]> | any[]): Sql & { json: (val: any) => any } {
-	const wrappedHandler = () => {
-		try {
-			const result = handler();
-			// Ensure result is a promise
-			return result instanceof Promise ? result : Promise.resolve(result);
-		} catch (err) {
-			// Convert synchronous errors to promise rejections
-			return Promise.reject(err);
-		}
-	};
-
-	const sqlFn = function (strings: TemplateStringsArray, ...values: any[]) {
-		return wrappedHandler();
-	} as any;
-
-	sqlFn.unsafe = wrappedHandler;
-	sqlFn.json = (val: any) => val; // Pass through for mock
-
-	return sqlFn as Sql & { json: (val: any) => any };
-}
+import { fakePool } from "../fixtures/sql";
 
 // A statement that can run again without a second effect, so it takes a signal
 const start = {
@@ -39,7 +16,7 @@ const start = {
 describe("DatabaseClient retry behavior", () => {
 	test("retries on retryable errors when signal provided", async () => {
 		let attemptCount = 0;
-		const mockSql = createMockSql(() => {
+		const mockPool = fakePool(() => {
 			attemptCount++;
 			if (attemptCount < 3) {
 				const err = new Error("Connection reset") as Error & { code?: string };
@@ -50,7 +27,7 @@ describe("DatabaseClient retry behavior", () => {
 		});
 
 		const db = new DatabaseClient({
-			sql: mockSql,
+			pool: mockPool,
 			logger: {
 				info: vi.fn(),
 				warn: vi.fn(),
@@ -72,7 +49,7 @@ describe("DatabaseClient retry behavior", () => {
 		try {
 			const attempts: number[] = [];
 			const db = new DatabaseClient({
-				sql: createMockSql(() => {
+				pool: fakePool(() => {
 					attempts.push(Date.now());
 					throw Object.assign(new Error("Connection refused"), { code: "ECONNREFUSED" });
 				}),
@@ -96,7 +73,7 @@ describe("DatabaseClient retry behavior", () => {
 
 	test("fails fast on retryable errors when no signal provided", async () => {
 		let attemptCount = 0;
-		const mockSql = createMockSql(() => {
+		const mockPool = fakePool(() => {
 			attemptCount++;
 			const err = new Error("Connection reset") as Error & { code?: string };
 			err.code = "ECONNRESET";
@@ -104,7 +81,7 @@ describe("DatabaseClient retry behavior", () => {
 		});
 
 		const db = new DatabaseClient({
-			sql: mockSql,
+			pool: mockPool,
 			logger: {
 				info: vi.fn(),
 				warn: vi.fn(),
@@ -128,7 +105,7 @@ describe("DatabaseClient retry behavior", () => {
 
 	test("respects abort signal during retries", async () => {
 		let attemptCount = 0;
-		const mockSql = createMockSql(() => {
+		const mockPool = fakePool(() => {
 			attemptCount++;
 			const err = new Error("Deadlock detected") as Error & { code?: string };
 			err.code = "40P01";
@@ -136,7 +113,7 @@ describe("DatabaseClient retry behavior", () => {
 		});
 
 		const db = new DatabaseClient({
-			sql: mockSql,
+			pool: mockPool,
 			logger: {
 				info: vi.fn(),
 				warn: vi.fn(),
@@ -161,7 +138,7 @@ describe("DatabaseClient retry behavior", () => {
 
 	test("fails immediately on non-retryable errors with signal", async () => {
 		let attemptCount = 0;
-		const mockSql = createMockSql(() => {
+		const mockPool = fakePool(() => {
 			attemptCount++;
 			const err = new Error("Syntax error") as Error & { code?: string };
 			err.code = "42601";
@@ -169,7 +146,7 @@ describe("DatabaseClient retry behavior", () => {
 		});
 
 		const db = new DatabaseClient({
-			sql: mockSql,
+			pool: mockPool,
 			logger: {
 				info: vi.fn(),
 				warn: vi.fn(),
@@ -191,7 +168,7 @@ describe("DatabaseClient retry behavior", () => {
 
 	test("fails immediately on non-retryable errors without signal", async () => {
 		let attemptCount = 0;
-		const mockSql = createMockSql(() => {
+		const mockPool = fakePool(() => {
 			attemptCount++;
 			const err = new Error("Syntax error") as Error & { code?: string };
 			err.code = "42601";
@@ -199,7 +176,7 @@ describe("DatabaseClient retry behavior", () => {
 		});
 
 		const db = new DatabaseClient({
-			sql: mockSql,
+			pool: mockPool,
 			logger: {
 				info: vi.fn(),
 				warn: vi.fn(),
@@ -223,13 +200,13 @@ describe("DatabaseClient retry behavior", () => {
 
 	test("succeeds immediately when no errors", async () => {
 		let attemptCount = 0;
-		const mockSql = createMockSql(() => {
+		const mockPool = fakePool(() => {
 			attemptCount++;
 			return Promise.resolve([{ id: "success-id" }]);
 		});
 
 		const db = new DatabaseClient({
-			sql: mockSql,
+			pool: mockPool,
 			logger: {
 				info: vi.fn(),
 				warn: vi.fn(),
@@ -260,7 +237,7 @@ describe("DatabaseClient retry behavior", () => {
 
 	test("retries on serialization failure", async () => {
 		let attemptCount = 0;
-		const mockSql = createMockSql(() => {
+		const mockPool = fakePool(() => {
 			attemptCount++;
 			if (attemptCount < 2) {
 				const err = new Error("Serialization failure") as Error & {
@@ -273,7 +250,7 @@ describe("DatabaseClient retry behavior", () => {
 		});
 
 		const db = new DatabaseClient({
-			sql: mockSql,
+			pool: mockPool,
 			logger: {
 				info: vi.fn(),
 				warn: vi.fn(),
@@ -291,7 +268,7 @@ describe("DatabaseClient retry behavior", () => {
 
 	test("retries a statement a cancel meant for an earlier one hit", async () => {
 		let attemptCount = 0;
-		const mockSql = createMockSql(() => {
+		const mockPool = fakePool(() => {
 			attemptCount++;
 			if (attemptCount < 2) {
 				const err = new Error("canceling statement due to user request") as Error & {
@@ -303,7 +280,7 @@ describe("DatabaseClient retry behavior", () => {
 			return Promise.resolve([{ id: "success-after-cancel" }]);
 		});
 		const db = new DatabaseClient({
-			sql: mockSql,
+			pool: mockPool,
 			logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 		});
 
@@ -316,7 +293,7 @@ describe("DatabaseClient retry behavior", () => {
 	test("does not retry a statement its own deadline cancelled", async () => {
 		const deadline = new AbortController();
 		let attemptCount = 0;
-		const mockSql = createMockSql(() => {
+		const mockPool = fakePool(() => {
 			attemptCount++;
 			deadline.abort(new Error("deadline"));
 			const err = new Error("canceling statement due to user request") as Error & {
@@ -326,7 +303,7 @@ describe("DatabaseClient retry behavior", () => {
 			return Promise.reject(err);
 		});
 		const db = new DatabaseClient({
-			sql: mockSql,
+			pool: mockPool,
 			logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 		});
 
@@ -336,44 +313,9 @@ describe("DatabaseClient retry behavior", () => {
 		expect(attemptCount).toBe(1);
 	});
 
-	test.each([
-		{ endsAfterMs: 5, cancels: 0 },
-		{ endsAfterMs: 60_000, cancels: 1 },
-	])(
-		"a timed-out result read that takes $endsAfterMs ms is cancelled $cancels times",
-		async ({ endsAfterMs, cancels }) => {
-			vi.useFakeTimers();
-			try {
-				const cancel = vi.fn();
-				const mockSql = createMockSql(() =>
-					Object.assign(new Promise<object[]>((resolve) => setTimeout(resolve, endsAfterMs, [])), {
-						cancel,
-					}),
-				);
-				const db = new DatabaseClient({
-					sql: mockSql,
-					logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-				});
-				const deadline = new AbortController();
-				const read = db.getExecutionResult(
-					{ executionId: crypto.randomUUID() },
-					{ signal: deadline.signal },
-				);
-				deadline.abort(new Error("deadline"));
-
-				await expect(read).rejects.toThrow("deadline");
-				expect(cancel).not.toHaveBeenCalled();
-				await vi.advanceTimersByTimeAsync(2000);
-				expect(cancel).toHaveBeenCalledTimes(cancels);
-			} finally {
-				vi.useRealTimers();
-			}
-		},
-	);
-
 	test("retries on lock not available", async () => {
 		let attemptCount = 0;
-		const mockSql = createMockSql(() => {
+		const mockPool = fakePool(() => {
 			attemptCount++;
 			if (attemptCount < 2) {
 				const err = new Error("Lock not available") as Error & { code?: string };
@@ -384,7 +326,7 @@ describe("DatabaseClient retry behavior", () => {
 		});
 
 		const db = new DatabaseClient({
-			sql: mockSql,
+			pool: mockPool,
 			logger: {
 				info: vi.fn(),
 				warn: vi.fn(),
@@ -399,50 +341,4 @@ describe("DatabaseClient retry behavior", () => {
 		expect(result).toEqual({ id: "success-after-lock", started: false });
 		expect(attemptCount).toBe(2);
 	}, 10000);
-});
-
-describe("DatabaseClient pool size", () => {
-	afterEach(() => {
-		vi.unstubAllEnvs();
-	});
-
-	function optionsOf(query: string, pgmax?: string) {
-		vi.stubEnv("PGMAX", pgmax);
-		const db = new DatabaseClient({
-			connectionString: `postgres://user:secret@first:5433,second:5434/app${query}`,
-			logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
-		});
-		return db["sql"].options;
-	}
-
-	test.each([
-		{ query: "?max=5", pgmax: undefined, max: 5 },
-		{ query: "", pgmax: "5", max: 5 },
-		{ query: "?max=5", pgmax: "7", max: 5 },
-		{ query: "", pgmax: undefined, max: 10 },
-	])("'$query' with PGMAX=$pgmax gives $max connections", ({ query, pgmax, max }) => {
-		expect(optionsOf(query, pgmax).max).toBe(max);
-	});
-
-	// postgres.js opens Array(max).length connections; none would hang every query
-	test.each(["?max=0", "?max=", "?max=abc"])("'%s' gives one connection", (query) => {
-		expect(Array(optionsOf(query).max)).toHaveLength(1);
-	});
-
-	test("keeps the other options of the URL", () => {
-		expect(
-			optionsOf("?max=5&prepare=false&idle_timeout=20&application_name=app&sslmode=require"),
-		).toMatchObject({
-			host: ["first", "second"],
-			port: [5433, 5434],
-			database: "app",
-			user: "user",
-			pass: "secret",
-			max: 5,
-			prepare: false,
-			idle_timeout: 20,
-			ssl: "require",
-			connection: { application_name: "app" },
-		});
-	});
 });

@@ -1,4 +1,4 @@
-import postgres from "postgres";
+import { createSql } from "../fixtures/sql";
 import { afterAll, afterEach, beforeAll, expect, test, vi } from "vitest";
 import { Conductor } from "../../src/conductor";
 import { DatabaseClient } from "../../src/database-client";
@@ -35,7 +35,7 @@ async function child(): Promise<TestDatabase> {
 // Holds a row lock in a transaction of its own until released, or until cleanup removes the
 // orchestrator, so the statements under test wait on it
 async function lockRow(db: TestDatabase, table: string, id: string) {
-	const locker = postgres(db.url, { max: 1 });
+	const locker = createSql(db.url, { max: 1 });
 	const release = new Deferred<void>();
 	const locked = new Deferred<void>();
 	const holding = locker.begin(async (tx) => {
@@ -64,7 +64,7 @@ test("a heartbeat waiting on a lock is cancelled after the stale age and by stop
 	const db = await child();
 	const definition = defineTask({ name: "idle" });
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([definition]),
 		context: {},
 	});
@@ -105,7 +105,7 @@ test("a final flush waiting on a lock does not hold up stop()", async () => {
 	const db = await child();
 	const definition = defineTask({ name: "locked-result" });
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([definition]),
 		context: {},
 	});

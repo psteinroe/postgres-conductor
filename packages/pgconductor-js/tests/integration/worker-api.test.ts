@@ -37,7 +37,7 @@ describe("Worker API", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefEmail]),
 			context: {},
 		});
@@ -93,7 +93,7 @@ describe("Worker API", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -141,7 +141,7 @@ describe("Worker API", () => {
 			const taskB = defineTask({ name: "b" });
 
 			const newConductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				tasks: TaskSchemas.fromSchema([taskA, taskB]),
 				context: {},
 			});
@@ -159,7 +159,7 @@ describe("Worker API", () => {
 			await db.sql`insert into pgconductor._private_executions (task_key, queue) values ('ghost', 'default')`;
 
 			const oldConductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				tasks: TaskSchemas.fromSchema([taskA]),
 				context: {},
 			});

@@ -8,7 +8,7 @@ import { Deferred } from "../../src/lib/deferred";
 import { defineTask } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
 import { z } from "zod";
-import postgres from "postgres";
+import { createSql } from "../fixtures/sql";
 
 let pool: TestDatabasePool;
 const databases: TestDatabase[] = [];
@@ -36,7 +36,7 @@ test("cleanup removes orchestrator from database", async () => {
 	databases.push(db);
 
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		context: {},
 	});
 
@@ -74,7 +74,7 @@ test("cleanup releases locked executions", async () => {
 	const db = await pool.child();
 	databases.push(db);
 
-	const conductorSql = postgres(db.url, { max: 5 }); // Allow concurrent queries
+	const conductorSql = createSql(db.url, { max: 5 }); // Allow concurrent queries
 
 	// Define task
 	const taskDefinition = defineTask({
@@ -83,7 +83,7 @@ test("cleanup releases locked executions", async () => {
 	});
 
 	const conductor = Conductor.create({
-		sql: conductorSql,
+		pool: conductorSql.pool,
 		tasks: TaskSchemas.fromSchema([taskDefinition]),
 		context: {},
 	});
@@ -153,7 +153,7 @@ test("cleanup runs when worker crashes during running phase", async () => {
 	});
 
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([taskDefinition]),
 		context: {},
 	});
@@ -202,8 +202,8 @@ test("multiple orchestrators cleanup independently", async () => {
 	databases.push(db);
 
 	// Create separate connections for each conductor with higher pool size
-	const sql1 = postgres(db.url, { max: 5 });
-	const sql2 = postgres(db.url, { max: 5 });
+	const sql1 = createSql(db.url, { max: 5 });
+	const sql2 = createSql(db.url, { max: 5 });
 
 	// Define a simple task for the orchestrators to handle
 	const taskDefinition = defineTask({
@@ -212,13 +212,13 @@ test("multiple orchestrators cleanup independently", async () => {
 	});
 
 	const conductor1 = Conductor.create({
-		sql: sql1,
+		pool: sql1.pool,
 		tasks: TaskSchemas.fromSchema([taskDefinition]),
 		context: {},
 	});
 
 	const conductor2 = Conductor.create({
-		sql: sql2,
+		pool: sql2.pool,
 		tasks: TaskSchemas.fromSchema([taskDefinition]),
 		context: {},
 	});
@@ -277,21 +277,6 @@ test("multiple orchestrators cleanup independently", async () => {
 	await sql1.end();
 	await sql2.end();
 });
-
-// The heartbeat connection opens on a timer
-async function startWithFakeTimers(orch: Orchestrator): Promise<void> {
-	let settled = false;
-	const starting = orch.start();
-	const done = () => {
-		settled = true;
-	};
-	starting.then(done, done);
-	while (!settled) {
-		vi.advanceTimersByTime(0);
-		await new Promise((resolve) => setImmediate(resolve));
-	}
-	await starting;
-}
 
 // Statements of the orchestrator's own connection that run now, once holdTimeForHeartbeats() was called
 const inFlight = new Set<Promise<unknown>>();
@@ -360,7 +345,7 @@ test("a starting orchestrator waits the stale age before recovering others", asy
 
 	const taskDefinition = defineTask({ name: "orphaned-task" });
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([taskDefinition]),
 		context: {},
 	});
@@ -384,7 +369,7 @@ test("a starting orchestrator waits the stale age before recovering others", asy
 
 	vi.useFakeTimers();
 	const orch = Orchestrator.create({ conductor, tasks: [task] });
-	await startWithFakeTimers(orch);
+	await orch.start();
 	await advance(db, 25_000);
 	expect(runs).toBe(0);
 	const [crashed] = await db.sql`
@@ -406,7 +391,7 @@ test("a live orchestrator recovers a crashed one once it is stale", async () => 
 
 	const taskDefinition = defineTask({ name: "orphaned-task" });
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([taskDefinition]),
 		context: {},
 	});
@@ -419,7 +404,7 @@ test("a live orchestrator recovers a crashed one once it is stale", async () => 
 
 	vi.useFakeTimers();
 	const orch = Orchestrator.create({ conductor, tasks: [task] });
-	await startWithFakeTimers(orch);
+	await orch.start();
 	await advance(db, 30_000);
 
 	await conductor.invoke(taskDefinition, {});
@@ -442,7 +427,7 @@ test("the heartbeat interval and the stale age are options", async () => {
 
 	const taskDefinition = defineTask({ name: "orphaned-task" });
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([taskDefinition]),
 		context: {},
 	});
@@ -469,7 +454,7 @@ test("the heartbeat interval and the stale age are options", async () => {
 		heartbeatIntervalMs: 1000,
 		staleAfterMs: 9000,
 	});
-	await startWithFakeTimers(orch);
+	await orch.start();
 	await advance(db, 9000);
 
 	await conductor.invoke(taskDefinition, {});
@@ -488,7 +473,7 @@ test("after missing heartbeats an orchestrator waits the stale age before recove
 
 	const taskDefinition = defineTask({ name: "orphaned-task" });
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([taskDefinition]),
 		context: {},
 	});
@@ -507,7 +492,7 @@ test("after missing heartbeats an orchestrator waits the stale age before recove
 
 	vi.useFakeTimers();
 	const orch = Orchestrator.create({ conductor, tasks: [task] });
-	await startWithFakeTimers(orch);
+	await orch.start();
 	await advance(db, 30_000);
 
 	await conductor.invoke(taskDefinition, {});
@@ -532,7 +517,7 @@ test("a heartbeat cycle longer than a third of the stale age makes an orchestrat
 
 	const taskDefinition = defineTask({ name: "orphaned-task" });
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([taskDefinition]),
 		context: {},
 	});
@@ -553,7 +538,7 @@ test("a heartbeat cycle longer than a third of the stale age makes an orchestrat
 
 	vi.useFakeTimers();
 	const orch = Orchestrator.create({ conductor, tasks: [task] });
-	await startWithFakeTimers(orch);
+	await orch.start();
 	await advance(db, 30_000);
 
 	// Each round trip is shorter than the interval, but the cycle from sending the first to the reply
@@ -580,7 +565,7 @@ test("the recovery after a heartbeat is cancelled a third of the stale age after
 
 	const taskDefinition = defineTask({ name: "idle-task" });
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([taskDefinition]),
 		context: {},
 	});
@@ -620,7 +605,7 @@ test("an orchestrator recovered as stale aborts its running handlers and stops",
 
 	const taskDefinition = defineTask({ name: "long-task" });
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([taskDefinition]),
 		context: {},
 	});
@@ -638,7 +623,7 @@ test("an orchestrator recovered as stale aborts its running handlers and stops",
 
 	vi.useFakeTimers();
 	const orch = Orchestrator.create({ conductor, tasks: [task] });
-	await startWithFakeTimers(orch);
+	await orch.start();
 	await conductor.invoke(taskDefinition, {});
 
 	while (!handlerStarted.isSettled) {
@@ -669,7 +654,7 @@ test.each(["stop()", "a shutdown signal"])(
 
 		const taskDefinition = defineTask({ name: "slow-task" });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -684,7 +669,7 @@ test.each(["stop()", "a shutdown signal"])(
 
 		vi.useFakeTimers();
 		const orch = Orchestrator.create({ conductor, tasks: [task] });
-		await startWithFakeTimers(orch);
+		await orch.start();
 		await conductor.invoke(taskDefinition, {});
 
 		while (!handlerStarted.isSettled) {
@@ -759,7 +744,7 @@ test("heartbeats keep running while handlers hold every pool connection", async 
 
 	const taskDefinition = defineTask({ name: "holding-task" });
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([taskDefinition]),
 		context: {},
 	});
@@ -776,12 +761,12 @@ test("heartbeats keep running while handlers hold every pool connection", async 
 	});
 
 	// connects before timers are faked
-	const observer = postgres(db.url, { max: 1 });
+	const observer = createSql(db.url, { max: 1 });
 	await observer`select 1`;
 
 	vi.useFakeTimers();
 	const orch = Orchestrator.create({ conductor, tasks: [task] });
-	await startWithFakeTimers(orch);
+	await orch.start();
 	await conductor.invoke(taskDefinition, {});
 
 	while (!handlerStarted.isSettled) {
@@ -822,7 +807,7 @@ test("an orchestrator stopped by a newer migration says so", async () => {
 	const db = await pool.child();
 	databases.push(db);
 
-	const conductor = Conductor.create({ sql: db.sql, context: {} });
+	const conductor = Conductor.create({ pool: db.pool, context: {} });
 	await conductor.ensureInstalled();
 	const orch = Orchestrator.create({ conductor, heartbeatIntervalMs: 50, staleAfterMs: 1000 });
 	await orch.start();
@@ -845,7 +830,7 @@ async function startLogged() {
 		logs.push({ level, message, at: performance.now() });
 	};
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		context: {},
 		logger: { debug() {}, info() {}, warn: record("warn"), error: record("error") },
 	});

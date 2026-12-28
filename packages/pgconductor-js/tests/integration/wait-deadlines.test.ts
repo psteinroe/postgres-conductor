@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import postgres from "postgres";
+import { createSql } from "../fixtures/sql";
 import { z } from "zod";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
@@ -53,7 +53,7 @@ describe.each([
 		await db.clock.set(new Date("2024-01-01T12:00:00Z"));
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			clock: db.clock,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "waiter", payload: z.object({}) }),
@@ -148,7 +148,7 @@ describe("waitForAny without an open branch", () => {
 		const db = await pool.child();
 		await db.clock.set(new Date("2024-01-01T12:00:00Z"));
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			clock: db.clock,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "racer", payload: z.object({}) })]),
 			events: [ping],
@@ -226,7 +226,7 @@ test("a caught invokeAndWait timeout does not fail the next child invocation", a
 	const db = await pool.child();
 	const start = new Date("2024-01-01T00:00:00Z");
 	await db.clock.set(start);
-	const conductor = Conductor.create({ sql: db.sql, tasks, context: {}, clock: db.clock });
+	const conductor = Conductor.create({ pool: db.pool, tasks, context: {}, clock: db.clock });
 	const errors: string[] = [];
 
 	const primary = conductor.createTask(
@@ -322,7 +322,7 @@ test("a replay after a caught invokeAndWait timeout does not invoke the child ag
 	const db = await pool.child();
 	const start = new Date("2024-01-01T00:00:00Z");
 	await db.clock.set(start);
-	const conductor = Conductor.create({ sql: db.sql, tasks, context: {}, clock: db.clock });
+	const conductor = Conductor.create({ pool: db.pool, tasks, context: {}, clock: db.clock });
 	const errors: string[] = [];
 
 	const primary = conductor.createTask(
@@ -397,7 +397,7 @@ test("a replay after a caught invokeAndWait timeout does not invoke the child ag
 test("conductor.waitForResult times out while its read waits on a lock", async () => {
 	const db = await pool.child();
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([primaryDefinition]),
 		context: {},
 	});
@@ -406,7 +406,7 @@ test("conductor.waitForResult times out while its read waits on a lock", async (
 	const id = await conductor.invoke({ name: "primary" }, {});
 	await Orchestrator.create({ conductor, tasks: [primary] }).drain();
 
-	const locker = postgres(db.url, { max: 1 });
+	const locker = createSql(db.url, { max: 1 });
 	const locked = new Deferred<void>();
 	const unlock = new Deferred<void>();
 	const holding = locker.begin(async (tx) => {
@@ -436,7 +436,7 @@ test("conductor.waitForResult times out while its read waits on a lock", async (
 describe("durations", () => {
 	test("an invokeAndWait timeout of 0 times out at once", async () => {
 		const db = await pool.child();
-		const conductor = Conductor.create({ sql: db.sql, tasks, context: {} });
+		const conductor = Conductor.create({ pool: db.pool, tasks, context: {} });
 		const primary = conductor.createTask(
 			{ name: "primary" },
 			{ invocable: true },
@@ -479,7 +479,7 @@ describe("durations", () => {
 
 	test("conductor.waitForResult with a timeout of 0 rejects at once", async () => {
 		const db = await pool.child();
-		const conductor = Conductor.create({ sql: db.sql, tasks, context: {} });
+		const conductor = Conductor.create({ pool: db.pool, tasks, context: {} });
 		await conductor.ensureInstalled();
 		const id = await conductor.invoke({ name: "primary" }, {});
 		await expect(conductor.waitForResult(id, { timeout: 0 })).rejects.toThrow(
@@ -490,7 +490,7 @@ describe("durations", () => {
 	test("ctx.sleep takes a duration string", async () => {
 		const db = await pool.child();
 		await db.clock.set(new Date("2024-01-01T00:00:00Z"));
-		const conductor = Conductor.create({ sql: db.sql, tasks, context: {}, clock: db.clock });
+		const conductor = Conductor.create({ pool: db.pool, tasks, context: {}, clock: db.clock });
 		const primary = conductor.createTask(
 			{ name: "primary" },
 			{ invocable: true },

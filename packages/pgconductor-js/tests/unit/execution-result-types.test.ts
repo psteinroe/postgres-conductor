@@ -2,17 +2,12 @@ import { test, describe } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
+import { fakePool } from "../fixtures/sql";
 import type { ExecutionInfo } from "../../src/database-client";
 import { defineTask } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
 
-const mockSql = Object.assign(
-	(() => Promise.resolve([{ status: "completed", result: null }])) as any,
-	{
-		json: (val: any) => val,
-		unsafe: () => Promise.resolve([]),
-	},
-);
+const mockPool = fakePool(() => [{ status: "completed", result: null }]);
 
 describe("execution result types", () => {
 	const add = defineTask({
@@ -28,7 +23,7 @@ describe("execution result types", () => {
 	const notify = defineTask({ name: "notify" });
 
 	const conductor = Conductor.create({
-		sql: mockSql,
+		pool: mockPool,
 		tasks: TaskSchemas.fromSchema([add, report, notify]),
 		context: {},
 	});

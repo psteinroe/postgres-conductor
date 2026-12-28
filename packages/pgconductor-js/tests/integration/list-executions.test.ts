@@ -34,7 +34,7 @@ describe("listing executions", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([requestDefinition]),
 			context: {},
 		});
@@ -94,7 +94,7 @@ describe("listing executions", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([requestDefinition]),
 			metadata: z.object({ origin: z.object({ thread: z.string() }), tenant: z.string() }),
 			context: {},
@@ -172,14 +172,14 @@ describe("listing executions", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([requestDefinition]),
 			context: {},
 		});
 		await conductor.ensureInstalled();
 		await db.sql`insert into pgconductor._private_queues (name) values ('default'), ('other') on conflict do nothing`;
 
-		const query = new QueryBuilder(db.sql).buildListExecutions({
+		const query = new QueryBuilder().buildListExecutions({
 			task: { key: "request", queue: "default" },
 			metadata: { tenant: "acme" },
 			open: true,
@@ -189,8 +189,8 @@ describe("listing executions", () => {
 		});
 		await db.sql`set enable_seqscan = off`;
 		await db.sql`set plan_cache_mode = force_generic_plan`;
-		const { string } = await query.describe();
-		await db.sql.unsafe(`prepare list as ${string}`);
+		const { text: statement } = query.compile();
+		await db.sql.unsafe(`prepare list as ${statement}`);
 		const plan = await db.sql.unsafe<{ "QUERY PLAN": string }[]>(
 			`explain execute list('request', 'default', '{"tenant": "acme"}', 100, 0)`,
 		);

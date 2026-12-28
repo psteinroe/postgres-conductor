@@ -1,3 +1,4 @@
+import { Pool } from "pg";
 import { describe, expect, test } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { z } from "zod";
@@ -28,7 +29,7 @@ describe("waitForEvent API", () => {
 		const task = defineTask({ name: "api.wait", payload: z.object({}) });
 		const work = defineTask({ name: "api.work", returns: z.object({ doubled: z.number() }) });
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: new Pool(),
 			tasks: TaskSchemas.fromSchema([task, work]),
 			events: [event, reply],
 			context: {},

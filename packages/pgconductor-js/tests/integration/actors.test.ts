@@ -1,4 +1,4 @@
-import postgres from "postgres";
+import { createSql, type ClientSql } from "../fixtures/sql";
 import { z } from "zod";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
@@ -50,7 +50,7 @@ describe("Actors", () => {
 	) {
 		const db = await pool.child();
 		databases.push(db);
-		const conductor = Conductor.create({ sql: db.sql, tasks, context: {}, clock: db.clock });
+		const conductor = Conductor.create({ pool: db.pool, tasks, context: {}, clock: db.clock });
 		const received: Received[] = [];
 		let activations = 0;
 
@@ -129,10 +129,10 @@ describe("Actors", () => {
 	function storeDuringIdleSettlement(
 		db: TestDatabase,
 		client: DatabaseClient,
-		store: (tx: postgres.TransactionSql) => Promise<unknown>,
+		store: (tx: ClientSql) => Promise<unknown>,
 	) {
-		const sql = postgres(db.url, { max: 1 });
-		const observer = postgres(db.url, { max: 1 });
+		const sql = createSql(db.url, { max: 1 });
+		const observer = createSql(db.url, { max: 1 });
 		cleanups.push(() => sql.end());
 		cleanups.push(() => observer.end());
 		const returnExecutions = client.returnExecutions.bind(client);
@@ -456,7 +456,7 @@ describe("Actors", () => {
 	test("ctx.complete ends an actor with its result, and nothing re-opens it", async () => {
 		const db = await pool.child();
 		databases.push(db);
-		const conductor = Conductor.create({ sql: db.sql, tasks, context: {}, clock: db.clock });
+		const conductor = Conductor.create({ pool: db.pool, tasks, context: {}, clock: db.clock });
 		let activations = 0;
 		const createdAt: Date[] = [];
 		const added: string[] = [];

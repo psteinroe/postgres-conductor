@@ -7,18 +7,19 @@ Exported from `pgconductor-js/testing`. See [Testing](../crafting-tasks/testing.
 Control database time:
 
 ```typescript
+import { Pool } from "pg";
 import { createTestClock } from "pgconductor-js/testing";
 
-const sql = postgres(testDatabaseUrl, { max: 1 });
-const clock = createTestClock(sql);
-const conductor = Conductor.create({ sql, tasks, context, clock });
+const pool = new Pool({ connectionString: testDatabaseUrl, max: 1 });
+const clock = createTestClock(pool);
+const conductor = Conductor.create({ pool, tasks, context, clock });
 ```
 
 **Parameters:**
 
-- `sql`: a postgres.js pool with a single connection (`max: 1`). Fake time is a session setting, so only queries on this connection see it
+- `pool`: a node-postgres pool with a single connection (`max: 1`), which it checks. Fake time is a session setting, so only queries on this connection see it. When the pool replaces the connection, the clock sets the time on the new one
 
-The clock sets database time for everything that uses `sql`. Passed to `Conductor.create({ clock })`, it is also the time workers use for cron schedules and time windows, including workers that are already running.
+The clock sets database time for everything that uses `pool`. Passed to `Conductor.create({ clock })`, it is also the time workers use for cron schedules and time windows, including workers that are already running.
 
 ## clock.now()
 

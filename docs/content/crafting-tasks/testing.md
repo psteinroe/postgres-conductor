@@ -8,36 +8,36 @@ Give each test its own database and connect with a single-connection pool (see [
 
 ```typescript
 import { randomUUID } from "node:crypto";
-import postgres, { type Sql } from "postgres";
+import { Pool } from "pg";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { Conductor, Orchestrator, TaskSchemas, type DefineTask } from "pgconductor-js";
 import { createTestClock, type TestClock } from "pgconductor-js/testing";
 
 type Tasks = DefineTask<{ name: "remind"; payload: { to: string } }>;
 
-const server = postgres(process.env.DATABASE_URL, { max: 1 });
+const server = new Pool({ connectionString: process.env.DATABASE_URL, max: 1 });
 let database: string;
-let sql: Sql;
+let pool: Pool;
 let clock: TestClock;
 
 beforeEach(async () => {
   database = `test_${randomUUID().replaceAll("-", "")}`;
-  await server.unsafe(`create database ${database}`);
+  await server.query(`create database ${database}`);
   const url = new URL(process.env.DATABASE_URL);
   url.pathname = `/${database}`;
-  sql = postgres(url.toString(), { max: 1 });
-  clock = createTestClock(sql);
+  pool = new Pool({ connectionString: url.toString(), max: 1 });
+  clock = createTestClock(pool);
   await clock.set(new Date("2024-01-01T12:00:00Z"));
 });
 
 afterEach(async () => {
-  await sql.end();
-  await server.unsafe(`drop database ${database}`);
+  await pool.end();
+  await server.query(`drop database ${database}`);
 });
 
 test("sends the reminder an hour later", async () => {
   const conductor = Conductor.create({
-    sql,
+    pool,
     tasks: TaskSchemas.fromUnion<Tasks>(),
     context: {},
     clock,
@@ -99,9 +99,9 @@ await orchestrator.drain();   // Attempt 2
 
 ## How Time Works
 
-Postgres Conductor reads time from `pgconductor._private_current_time()`, which adds the `pgconductor.fake_offset` session setting to the real time when it is set. Because the setting belongs to one connection, the `sql` you pass to `createTestClock()` must have exactly one connection (`max: 1`), and everything that should see fake time must use it: the conductor, the orchestrator and your assertions.
+Postgres Conductor reads time from `pgconductor._private_current_time()`, which adds the `pgconductor.fake_offset` session setting to the real time when it is set. Because the setting belongs to one connection, the pool you pass to `createTestClock()` must have exactly one connection (`max: 1`), and everything that should see fake time must use it: the conductor, the orchestrator and your assertions.
 
-A single connection runs one query at a time. A transaction on `sql` holds the connection until it ends, so do not wait inside it for a query that runs on `sql` outside the transaction. A second connection to the same database sees real time.
+A single connection runs one query at a time. A transaction holds the connection until it ends, so do not wait inside it for a query that runs on `pool` outside the transaction. A second connection to the same database sees real time.
 
 Orchestrator heartbeats use the database's real time, so fake time neither makes orchestrators stale nor keeps them live (see [Crash Recovery](../scaling/horizontal.md#crash-recovery)).
 
@@ -116,7 +116,7 @@ test("sends email via mocked service", async () => {
   const email = { send: vi.fn().mockResolvedValue(true) };
 
   const conductor = Conductor.create({
-    sql,
+    pool,
     tasks: TaskSchemas.fromUnion<DefineTask<{ name: "send-email"; payload: { to: string } }>>(),
     context: { email },
     clock,

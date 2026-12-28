@@ -1,3 +1,4 @@
+import { Pool } from "pg";
 import { describe, expect, test } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { z } from "zod";
@@ -12,7 +13,7 @@ const task = defineTask({ name: "middleware.typed", payload: z.object({ id: z.st
 describe("middleware types", () => {
 	test("infers keys added by every middleware into the handler context", () => {
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: new Pool(),
 			tasks: TaskSchemas.fromSchema([task]),
 			context: { region: "eu" },
 			middleware: [
@@ -38,7 +39,7 @@ describe("middleware types", () => {
 
 	test("types execution metadata from the metadata schema", () => {
 		Conductor.create({
-			sql: {} as any,
+			pool: new Pool(),
 			context: {},
 			metadata: z.object({ tenant: z.string() }),
 			middleware: [
@@ -59,7 +60,7 @@ describe("middleware types", () => {
 		) => next({ ...ctx, thread: execution.task_key });
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: new Pool(),
 			tasks: TaskSchemas.fromSchema([task]),
 			context: {},
 			middleware: [withThread],
@@ -72,7 +73,7 @@ describe("middleware types", () => {
 
 	test("leaves the handler context unchanged without middleware", () => {
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: new Pool(),
 			tasks: TaskSchemas.fromSchema([task]),
 			context: { region: "eu" },
 		});
@@ -86,7 +87,7 @@ describe("middleware types", () => {
 
 	test("requires middleware to return the result of next", () => {
 		Conductor.create({
-			sql: {} as any,
+			pool: new Pool(),
 			context: {},
 			// @ts-expect-error middleware must return what next returns
 			middleware: [async ({ ctx }, next) => void (await next(ctx))],

@@ -1,4 +1,4 @@
-import postgres, { type ReservedSql, type Sql } from "postgres";
+import { createSql, type ReservedSql, type Sql } from "./sql";
 import { Conductor } from "../../src/conductor";
 import type { ExecutionResult } from "../../src/database-client";
 import { QueryBuilder } from "../../src/query-builder";
@@ -14,7 +14,7 @@ export const TASKS = ["parent", "linked", "child", "grandchild", "racer"] as con
 // Installs the schema and registers TASKS on the default queue without starting workers
 export async function install(db: TestDatabase, removeOnFailDays: number | null = null) {
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema(TASKS.map((name) => defineTask({ name }))),
 		context: {},
 	});
@@ -100,7 +100,7 @@ export async function ending(sql: Sql, id: string) {
 export type Session = { sql: ReservedSql; pid: number; end: () => Promise<void> };
 
 export async function openSession(db: TestDatabase): Promise<Session> {
-	const pool = postgres(db.url, { max: 1, onnotice: () => {} });
+	const pool = createSql(db.url, { max: 1 });
 	const sql = await pool.reserve();
 	const [{ pid }] = await sql<[{ pid: number }]>`select pg_backend_pid() as pid`;
 	return {
@@ -115,11 +115,12 @@ export async function openSession(db: TestDatabase): Promise<Session> {
 
 // The settlement statement a worker of the default queue flushes, run on the given session
 export function settle(sql: Sql, orchestratorId: string, results: ExecutionResult[]) {
-	return new QueryBuilder(sql).buildReturnExecutions({
+	const statement = new QueryBuilder().buildReturnExecutions({
 		orchestratorId,
 		queueName: "default",
 		results,
 	});
+	return statement && sql.run(statement);
 }
 
 // Barrier: resolves once `waiter` waits for a lock held by `holder`

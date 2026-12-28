@@ -1,5 +1,5 @@
-import postgres, { type Sql } from "postgres";
-import * as assert from "./lib/assert.js";
+import { Connections, type ConnectionOptions, type Deadline, type Session } from "./connections.js";
+import { raw, sql, type Statement } from "./lib/sql.js";
 import { waitFor } from "./lib/wait-for.js";
 import type { Migration } from "./migration-store.js";
 import {
@@ -446,9 +446,11 @@ const MIN_RETRY_DELAY_MS = 100;
 const MAX_RETRY_DELAY_MS = 5_000;
 const BACKOFF_MULTIPLIER = 2;
 
-type DatabaseClientOptions =
-	| { connectionString: string; sql?: never; logger: Logger }
-	| { sql: Sql; connectionString?: never; logger: Logger; ownsSql?: boolean };
+type DatabaseClientOptions = ConnectionOptions & {
+	logger: Logger;
+	/** Whether `close()` ends the pool passed in */
+	ownsPool?: boolean;
+};
 
 type QueryOptions = {
 	label?: string;
@@ -469,103 +471,33 @@ type QueryMethodOptions = Pick<QueryOptions, "signal" | "deadline">;
 
 type ErrorWithOptionalCode = Error & { code?: string; detail?: string };
 
-// Rejects with the deadline's reason when it aborts, and cancels the statement if it is a
-// postgres.js query; a transaction or a callback composing several is only abandoned
-function untilDeadline<T>(
-	pending: Promise<T>,
-	deadline: AbortSignal | undefined,
-	cancelAfterMs = 0,
-): Promise<T> {
-	if (!deadline) return pending;
-	return new Promise<T>((resolve, reject) => {
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const cancel = () => {
-			if ("cancel" in pending && typeof pending.cancel === "function") pending.cancel();
-		};
-		const abort = () => {
-			if (cancelAfterMs > 0) timer = setTimeout(cancel, cancelAfterMs);
-			else cancel();
-			reject(deadline.reason);
-		};
-		deadline.addEventListener("abort", abort, { once: true });
-		pending.then(
-			(value) => {
-				clearTimeout(timer);
-				deadline.removeEventListener("abort", abort);
-				resolve(value);
-			},
-			(error: unknown) => {
-				clearTimeout(timer);
-				deadline.removeEventListener("abort", abort);
-				reject(error);
-			},
-		);
-	});
-}
-
-// postgres.js takes the options it parsed as they are, as it does for its own listen connection
-function isParsedOptions(options: object): options is postgres.Options<{}> {
-	return "shared" in options;
-}
-
-// postgres.js 3 keeps `max` from the URL or PGMAX a string, which gives one connection
-function openPool(connectionString: string): Sql {
-	const sql = postgres(connectionString);
-	const options: object = sql.options;
-	assert.ok(isParsedOptions(options));
-	const max = Number(options.max);
-	// No connection is open yet, so the first instance needs no end(). A size of 0 would hang
-	return Number.isInteger(max) && max > 0 ? postgres({ ...options, max }) : sql;
-}
-
 export type SetFakeTimeArgs = {
 	date: Date;
 };
 
 export class DatabaseClient {
-	private readonly sql: Sql;
-	private readonly builder: QueryBuilder;
-	private readonly ownsSql: boolean;
+	private readonly connections: Connections;
+	private readonly builder = new QueryBuilder();
 	private readonly logger: Logger;
 	private readonly workListeners = new Set<() => void>();
 
 	constructor(options: DatabaseClientOptions) {
-		if ("sql" in options && options.sql) {
-			this.sql = options.sql;
-			this.ownsSql = options.ownsSql || false;
-		} else if ("connectionString" in options && options.connectionString) {
-			this.sql = openPool(options.connectionString);
-			this.ownsSql = true;
-		} else {
-			throw new Error(
-				"DatabaseClient requires either a connectionString or an existing postgres instance",
-			);
-		}
-
 		this.logger = makeChildLogger(options.logger, {
 			component: "DatabaseClient",
 		});
-		this.builder = new QueryBuilder(this.sql);
+		this.connections = new Connections(options, this.logger);
 	}
 
 	/**
-	 * A client on a connection of its own, so its queries never wait for a busy pool; `close()` ends it.
-	 * Like postgres.js's listen connection, it is never closed for being idle or old
+	 * A client on a connection of its own, so its statements never wait for a busy pool; `close()`
+	 * ends it. It is never closed for being idle or old, and opened again after it was lost.
 	 */
 	withOwnConnection(): DatabaseClient {
-		const options: object = this.sql.options;
-		assert.ok(isParsedOptions(options));
-		return new DatabaseClient({
-			// postgres.js disables a timer whose value is falsy; its types allow `null` only for max_lifetime
-			sql: postgres({ ...options, max: 1, idle_timeout: undefined, max_lifetime: null }),
-			logger: this.logger,
-			ownsSql: true,
-		});
+		return new DatabaseClient({ ...this.connections.single(), logger: this.logger });
 	}
 
 	async close(): Promise<void> {
-		if (!this.ownsSql) return;
-		await this.sql.end({ timeout: 0 });
+		await this.connections.close();
 	}
 
 	/**
@@ -577,7 +509,24 @@ export class DatabaseClient {
 		return () => this.workListeners.delete(listener);
 	}
 
-	private async query<T>(callback: (sql: Sql) => Promise<T>, options?: QueryOptions): Promise<T> {
+	private query<TRows>(build: () => Statement<TRows>, options?: QueryOptions): Promise<TRows> {
+		return this.execute(
+			(deadline) => this.connections.use((session) => session.run(build()), deadline),
+			options,
+		);
+	}
+
+	private transaction<T>(
+		work: (session: Session) => Promise<T>,
+		options?: QueryOptions,
+	): Promise<T> {
+		return this.execute((deadline) => this.connections.transaction(work, deadline), options);
+	}
+
+	private async execute<T>(
+		attemptOnce: (deadline: Deadline) => Promise<T>,
+		options?: QueryOptions,
+	): Promise<T> {
 		const logger = makeChildLogger(this.logger, { label: options?.label });
 
 		const label = options?.label ? ` (${options.label})` : "";
@@ -585,11 +534,10 @@ export class DatabaseClient {
 		while (true) {
 			try {
 				options?.deadline?.throwIfAborted();
-				const result = await untilDeadline(
-					callback(this.sql),
-					options?.deadline,
-					options?.cancelAfterMs,
-				);
+				const result = await attemptOnce({
+					signal: options?.deadline,
+					cancelAfterMs: options?.cancelAfterMs,
+				});
 				if (options?.makesWork) for (const listener of this.workListeners) listener();
 				return result;
 			} catch (error) {
@@ -708,8 +656,7 @@ export class DatabaseClient {
 		options?: { reason?: string } & QueryMethodOptions,
 	): Promise<boolean> {
 		const result = await this.query(
-			(sql) =>
-				sql<{ cancel_execution: boolean }[]>`
+			() => sql<{ cancel_execution: boolean }[]>`
 				select pgconductor.cancel_execution(
 					${executionId}::uuid,
 					${options?.reason || "Cancelled by user"}::text
@@ -722,8 +669,7 @@ export class DatabaseClient {
 
 	async getDatabaseTime(options?: QueryMethodOptions): Promise<Date> {
 		const result = await this.query(
-			(sql) =>
-				sql<{ now: Date }[]>`
+			() => sql<{ now: Date }[]>`
 				select pgconductor._private_current_time() as now
 			`,
 			{ label: "getDatabaseTime", ...options },
@@ -784,58 +730,56 @@ export class DatabaseClient {
 		migration: Migration,
 		opts?: { fence?: boolean } & QueryMethodOptions,
 	): Promise<"applied" | "busy"> {
-		return this.query(
-			async (sql) => {
-				return sql.begin(async (tx) => {
-					const lockResult = await tx<{ locked: boolean }[]>`
+		return this.transaction(
+			async (tx) => {
+				const lockResult = await tx.run(sql<{ locked: boolean }[]>`
 						select pg_try_advisory_xact_lock(hashtext('pgconductor:migrations')) as locked
-					`;
+					`);
 
-					if (!lockResult[0]?.locked) {
-						return "busy" as const;
-					}
+				if (!lockResult[0]?.locked) {
+					return "busy" as const;
+				}
 
-					const applied =
-						migration.version > 0
-							? (
-									await tx<{ exists: boolean }[]>`
+				const applied =
+					migration.version > 0
+						? (
+								await tx.run(sql<{ exists: boolean }[]>`
 						select exists (
 							select 1
 							from pgconductor.schema_migrations
 							where version = ${migration.version}
 						) as exists
-					`
-								).shift()?.exists
-							: false;
+					`)
+							).shift()?.exists
+						: false;
 
-					if (applied) {
-						return "applied" as const;
-					}
+				if (applied) {
+					return "applied" as const;
+				}
 
-					if (opts?.fence) {
-						await tx`lock table pgconductor._private_orchestrators in share mode`;
-						const [{ registered }] = await tx<[{ registered: boolean }]>`
+				if (opts?.fence) {
+					await tx.run(sql`lock table pgconductor._private_orchestrators in share mode`);
+					const [{ registered }] = await tx.run(sql<[{ registered: boolean }]>`
 							select exists (
 								select 1
 								from pgconductor._private_orchestrators
 								where migration_number < ${migration.version}::integer
 							) as registered
-						`;
-						if (registered) {
-							return "busy" as const;
-						}
+						`);
+					if (registered) {
+						return "busy" as const;
 					}
+				}
 
-					await tx.unsafe(migration.sql);
-					// Migration 0 creates the ledger, so it is not checked above and may already be recorded
-					await tx`
+				await tx.script(migration.sql);
+				// Migration 0 creates the ledger, so it is not checked above and may already be recorded
+				await tx.run(sql`
 						insert into pgconductor.schema_migrations (version, name, breaking)
 						values (${migration.version}, ${migration.name}, ${migration.breaking})
 						on conflict (version) do nothing
-					`;
+					`);
 
-					return "applied" as const;
-				});
+				return "applied" as const;
 			},
 			{ label: "applyMigration", ...opts },
 		);
@@ -910,7 +854,7 @@ export class DatabaseClient {
 		const rows = await this.query(() => this.builder.buildGetExecutionResult(args), {
 			label: "getExecutionResult",
 			deadline: opts?.signal,
-			// A cancel that arrives after this short read ended would hit the connection's next statement
+			// Most of these short reads end sooner than a cancel request would arrive
 			cancelAfterMs: 1000,
 			...opts,
 		});
@@ -959,8 +903,9 @@ export class DatabaseClient {
 	}
 
 	async returnExecutions(args: ReturnExecutionsArgs, opts?: QueryMethodOptions): Promise<void> {
-		// A query runs once, so every attempt builds a new one; returned as is, so a deadline cancels it
-		await this.query(() => this.builder.buildReturnExecutions(args) || Promise.resolve(), {
+		const statement = this.builder.buildReturnExecutions(args);
+		if (!statement) return;
+		await this.query(() => statement, {
 			label: "returnExecutions",
 			makesWork: true,
 			...opts,
@@ -983,25 +928,26 @@ export class DatabaseClient {
 		args: Omit<ClaimUnregisteredExecutionsArgs, "claimant">,
 		opts?: QueryMethodOptions,
 	): Promise<boolean> {
-		const claimed = await this.query(
-			(sql) =>
-				sql.begin(async (tx) => {
-					const builder = new QueryBuilder(tx);
-					const claimant = crypto.randomUUID();
-					const executions = await builder.buildClaimUnregisteredExecutions({ ...args, claimant });
-					await builder.buildReturnExecutions({
-						orchestratorId: claimant,
-						queueName: args.queueName,
-						results: executions.map((execution) => ({
-							execution_id: execution.id,
-							task_key: execution.task_key,
-							claim_token: execution.claim_token,
-							status: "permanently_failed",
-							error: `task ${execution.task_key} is not registered on queue ${args.queueName}`,
-						})),
-					});
-					return executions.length;
-				}),
+		const claimed = await this.transaction(
+			async (tx) => {
+				const claimant = crypto.randomUUID();
+				const executions = await tx.run(
+					this.builder.buildClaimUnregisteredExecutions({ ...args, claimant }),
+				);
+				const settlement = this.builder.buildReturnExecutions({
+					orchestratorId: claimant,
+					queueName: args.queueName,
+					results: executions.map((execution) => ({
+						execution_id: execution.id,
+						task_key: execution.task_key,
+						claim_token: execution.claim_token,
+						status: "permanently_failed",
+						error: `task ${execution.task_key} is not registered on queue ${args.queueName}`,
+					})),
+				});
+				if (settlement) await tx.run(settlement);
+				return executions.length;
+			},
 			{ label: "failUnregisteredExecutions", makesWork: true, ...opts },
 		);
 		return claimed >= args.batchSize;
@@ -1240,7 +1186,7 @@ export class DatabaseClient {
 	 */
 	async setFakeTime({ date }: SetFakeTimeArgs, opts?: QueryMethodOptions): Promise<void> {
 		await this.query(
-			(sql) => sql`
+			() => sql`
 				select set_config(
 					'pgconductor.fake_offset',
 					(${date.toISOString()}::timestamptz - clock_timestamp())::text,
@@ -1255,7 +1201,7 @@ export class DatabaseClient {
 	 * Clear fake time, returning to real clock_timestamp().
 	 */
 	async clearFakeTime(opts?: QueryMethodOptions): Promise<void> {
-		await this.query((sql) => sql.unsafe(`set pgconductor.fake_offset = ''`), {
+		await this.query(() => raw(`set pgconductor.fake_offset = ''`), {
 			label: "clearFakeTime",
 			...opts,
 		});

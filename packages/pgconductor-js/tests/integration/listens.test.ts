@@ -1,5 +1,5 @@
 import { z } from "zod";
-import postgres from "postgres";
+import { createSql } from "../fixtures/sql";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
 import { ListenHeldError } from "../../src/database-client";
@@ -54,7 +54,7 @@ describe("Listens", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([threadDefinition, routeDefinition]),
 			events: [message],
 			context: {},
@@ -200,7 +200,7 @@ describe("Listens", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([threadDefinition, routeDefinition]),
 			events: [message, joined],
 			context: {},
@@ -225,7 +225,7 @@ describe("Listens", () => {
 			],
 		});
 		const orchestratorId = await db.registerOrchestrator();
-		const builder = new QueryBuilder(db.sql);
+		const builder = new QueryBuilder();
 		const start = (
 			key: string,
 			listen: Parameters<typeof conductor.signalWithStart>[0]["listen"],
@@ -241,7 +241,9 @@ describe("Listens", () => {
 				batchSize: 10,
 				taskKeys: ["pgconductor.event-dispatch"],
 			});
-			const events = await builder.buildDispatchCustomEvents({ eventIds, orchestratorId });
+			const events = await db.sql.run(
+				builder.buildDispatchCustomEvents({ eventIds, orchestratorId }),
+			);
 			return {
 				listens: events.flatMap((event) => event.listens),
 				unlistened: events.flatMap((event) => event.unlistened),
@@ -262,7 +264,7 @@ describe("Listens", () => {
 		expect(unlistened).toHaveLength(1);
 
 		await db.sql`delete from pgconductor._private_executions where id = ${eventId}`;
-		const error = await builder.buildDeliverListens(listens, unlistened).then(
+		const error = await db.sql.run(builder.buildDeliverListens(listens, unlistened)).then(
 			() => null,
 			(error: unknown) => error,
 		);
@@ -275,7 +277,7 @@ describe("Listens", () => {
 		`;
 		expect(stored).toEqual({ signals: 0, routed: 0 });
 		// not_null_violation of the signal's name
-		expect(error).toMatchObject({ code: "23502", column_name: "name" });
+		expect(error).toMatchObject({ code: "23502", column: "name" });
 	});
 
 	test("each signal of a batch gets its own event, which the first statement does not return", async () => {
@@ -304,7 +306,7 @@ describe("Listens", () => {
 				"listens",
 				"queue",
 			]);
-		await builder.buildDeliverListens(listens, unlistened);
+		await db.sql.run(builder.buildDeliverListens(listens, unlistened));
 
 		const signal = (execution_id: string, event: number, names: string[]) => ({
 			execution_id,
@@ -587,10 +589,10 @@ describe("Listens", () => {
 		const total = 8;
 		const { db, conductor } = await setup(async () => {});
 		// A pool of its own, so the calls run concurrently
-		const sql = postgres(db.url, { max: total });
+		const sql = createSql(db.url, { max: total });
 		cleanups.push(() => sql.end());
 		const sender = Conductor.create({
-			sql,
+			pool: sql.pool,
 			tasks: TaskSchemas.fromSchema([threadDefinition, routeDefinition]),
 			events: [message],
 			context: {},

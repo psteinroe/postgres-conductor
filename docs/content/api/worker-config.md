@@ -65,7 +65,7 @@ Maximum tasks processed simultaneously (default: 1, for the default worker and c
 - **CPU-bound tasks:** keep it low. A process runs JavaScript on one thread, so more slots only make executions wait for each other; run more processes instead, about one per CPU core
 - **Memory-intensive tasks:** keep it low, since up to `concurrency` payloads and handlers are in memory at once. For a batched task, each slot runs a whole batch
 - **Order and shared state:** above 1, executions overlap and can finish in another order than they started. Keep 1 where handlers must not overlap within a process, or limit a single task across processes with [task-level concurrency](../task-execution/concurrency.md)
-- **Connection pool:** when handlers use the pool you pass to the Conductor as `sql`, keep the concurrency of all workers together below its size (postgres.js opens 10 connections by default). Handlers that call `ctx.step()` or another `ctx` method inside `sql.begin()` on that pool need a second connection: once they hold every one, all of them hang. With `connectionString` the Conductor has a pool of its own, which handlers do not use up
+- **Connection pool:** when handlers use the pool you pass to the Conductor, keep the concurrency of all workers together below its size (node-postgres opens up to 10 connections by default). Handlers that call `ctx.step()` or another `ctx` method inside a transaction on that pool need a second connection: once they hold every one, all of them hang. With `connectionString` the Conductor has a pool of its own, which handlers do not use up
 
 ### pollIntervalMs
 

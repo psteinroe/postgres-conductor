@@ -54,7 +54,7 @@ describe("ctx reads", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([threadDefinition, readerDefinition]),
 			events: [message],
 			context: {},

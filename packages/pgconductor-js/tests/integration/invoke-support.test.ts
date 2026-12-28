@@ -1,5 +1,5 @@
 import { z } from "zod";
-import postgres from "postgres";
+import { createSql } from "../fixtures/sql";
 import { test, expect, describe, beforeAll, afterAll, afterEach, vi } from "vitest";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
@@ -49,7 +49,7 @@ describe("Invoke Support", () => {
 		const childCompleted = new Deferred<void>();
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDefinition, childDefinition]),
 			context: {},
 		});
@@ -118,7 +118,7 @@ describe("Invoke Support", () => {
 		const parentError = vi.fn((err: Error) => err.message);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDefinition, childDefinition]),
 			context: {},
 		});
@@ -208,7 +208,7 @@ describe("Invoke Support", () => {
 		const parentCompleted = new Deferred<void>();
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDefinition, childDefinition]),
 			context: {},
 		});
@@ -286,7 +286,7 @@ describe("Invoke Support", () => {
 		const childCompleted = new Deferred<void>();
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDefinition, childDefinition]),
 			context: {},
 		});
@@ -351,7 +351,7 @@ describe("Invoke Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDefinition, childDefinition]),
 			context: {},
 		});
@@ -453,7 +453,7 @@ describe("Invoke Support", () => {
 		const childCalled = new Deferred<void>();
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDefinition, childDefinition]),
 			context: {},
 		});
@@ -518,7 +518,7 @@ describe("Invoke Support", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "workflow" }),
 				defineTask({ name: "child" }),
@@ -594,7 +594,7 @@ describe("Invoke Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDefinition, childDefinition]),
 			context: {},
 		});
@@ -695,7 +695,7 @@ describe("Invoke Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -751,7 +751,7 @@ describe("Invoke Support", () => {
 			returns: z.object({ output: z.number() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDefinition, childDefinition]),
 			context: {},
 		});
@@ -812,7 +812,7 @@ describe("Invoke Support", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "once", payload: z.object({ value: z.number() }) }),
 			]),
@@ -879,7 +879,7 @@ describe("Invoke Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -955,7 +955,7 @@ describe("Invoke Support", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "parent", returns: z.object({ n: z.number() }) }),
 				defineTask({ name: "kid", queue: "kids", returns: z.object({ n: z.number() }) }),
@@ -988,14 +988,14 @@ describe("Invoke Support", () => {
 			where id = ${parentId}
 		`;
 
-		const settling = postgres(db.url, { max: 1 });
-		const owner = postgres(db.url, { max: 1 });
-		const observer = postgres(db.url, { max: 1 });
+		const settling = createSql(db.url, { max: 1 });
+		const owner = createSql(db.url, { max: 1 });
+		const observer = createSql(db.url, { max: 1 });
 		const hasSteps: (boolean | undefined)[] = [];
 		try {
 			await settling`begin`;
 			await new DatabaseClient({
-				sql: settling,
+				pool: settling.pool,
 				logger: new DefaultLogger(),
 			}).returnExecutions({
 				orchestratorId,
@@ -1057,7 +1057,7 @@ describe("Invoke Support", () => {
 			databases.push(db);
 
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				tasks: TaskSchemas.fromSchema([]),
 				context: {},
 			});
@@ -1069,9 +1069,9 @@ describe("Invoke Support", () => {
 				insert into pgconductor._private_orchestrators default values returning id
 			`;
 
-			const worker = postgres(db.url, { max: 1 });
-			const invoker = postgres(db.url, { max: 1 });
-			const client = new DatabaseClient({ sql: invoker, logger: new DefaultLogger() });
+			const worker = createSql(db.url, { max: 1 });
+			const invoker = createSql(db.url, { max: 1 });
+			const client = new DatabaseClient({ pool: invoker.pool, logger: new DefaultLogger() });
 			let second: string | null | undefined;
 			try {
 				await worker`begin`;

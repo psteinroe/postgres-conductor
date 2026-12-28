@@ -12,7 +12,7 @@
 // it are observed as {} and the steps interleaved with it as { now, step, cancelled } (read inside
 // the lock's transaction, so in commit order); every other step is observed in full on a
 // connection of the test's own. No observation uses hidden steps or stuttering.
-import postgres, { type Sql } from "postgres";
+import { createSql, type Sql } from "../fixtures/sql";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
 import { DatabaseClient, type ClaimResult, type ExecutionResult } from "../../src/database-client";
@@ -182,10 +182,10 @@ describe("CronChain", () => {
 	async function setup(kind: Kind): Promise<Harness> {
 		const db: TestDatabase = await pool.child();
 		await db.clock.set(new Date(BASE + 1000));
-		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
-		const observer = postgres(db.url, { max: 1, onnotice: () => {} });
-		const removerSql = postgres(db.url, { max: 1, onnotice: () => {} });
-		const remover = new DatabaseClient({ sql: removerSql, logger: new DefaultLogger() });
+		await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
+		const observer = createSql(db.url, { max: 1 });
+		const removerSql = createSql(db.url, { max: 1 });
+		const remover = new DatabaseClient({ pool: removerSql.pool, logger: new DefaultLogger() });
 		const workers: Record<string, string> = {
 			w1: await db.registerOrchestrator(),
 			w2: await db.registerOrchestrator(),
@@ -294,7 +294,8 @@ describe("CronChain", () => {
 			if (!window) return db.client.returnExecutions(args);
 			await window.tx.run((tx) =>
 				withClock(tx, async () => {
-					await new QueryBuilder(tx).buildReturnExecutions(args);
+					const settlement = new QueryBuilder().buildReturnExecutions(args);
+					if (settlement) await tx.run(settlement);
 				}),
 			);
 		};
@@ -332,7 +333,7 @@ describe("CronChain", () => {
 						window && inWindow
 							? await window.tx.run((tx) =>
 									withClock(tx, async () => {
-										const [claimed] = await new QueryBuilder(tx).buildGetExecutions(args);
+										const [claimed] = await tx.run(new QueryBuilder().buildGetExecutions(args));
 										return claimed;
 									}),
 								)

@@ -102,9 +102,9 @@ import { Orchestrator } from "../src/orchestrator";
 import { defineTask } from "../src/task-definition";
 import { TaskSchemas } from "../src/schemas";
 import { z } from "zod";
-import postgres from "postgres";
+import { createSql } from "../tests/fixtures/sql";
 
-const sql = postgres("${db.url}");
+const sql = createSql("${db.url}");
 
 const taskDefinition = defineTask({
 	name: "idle-task",
@@ -112,7 +112,7 @@ const taskDefinition = defineTask({
 });
 
 const conductor = Conductor.create({
-	sql,
+	pool: sql.pool,
 	tasks: TaskSchemas.fromSchema([taskDefinition]),
 	context: {},
 });
@@ -161,9 +161,9 @@ import { Orchestrator } from "../src/orchestrator";
 import { defineTask } from "../src/task-definition";
 import { TaskSchemas } from "../src/schemas";
 import { z } from "zod";
-import postgres from "postgres";
+import { createSql } from "../tests/fixtures/sql";
 
-const sql = postgres("${db.url}");
+const sql = createSql("${db.url}");
 
 const taskDefinition = defineTask({
 	name: "idle-task",
@@ -171,7 +171,7 @@ const taskDefinition = defineTask({
 });
 
 const conductor = Conductor.create({
-	sql,
+	pool: sql.pool,
 	tasks: TaskSchemas.fromSchema([taskDefinition]),
 	context: {},
 });
@@ -219,12 +219,12 @@ import { Conductor } from "../src/conductor";
 import { Orchestrator } from "../src/orchestrator";
 import { defineTask } from "../src/task-definition";
 import { TaskSchemas } from "../src/schemas";
-import postgres from "postgres";
+import { createSql } from "../tests/fixtures/sql";
 
-const sql = postgres("${db.url}");
+const sql = createSql("${db.url}");
 const taskDefinition = defineTask({ name: "slow-stop-task" });
 const conductor = Conductor.create({
-	sql,
+	pool: sql.pool,
 	tasks: TaskSchemas.fromSchema([taskDefinition]),
 	context: {},
 });
@@ -303,9 +303,9 @@ import { Orchestrator } from "../src/orchestrator";
 import { defineTask } from "../src/task-definition";
 import { TaskSchemas } from "../src/schemas";
 import { z } from "zod";
-import postgres from "postgres";
+import { createSql } from "../tests/fixtures/sql";
 
-const sql = postgres("${db.url}", { max: 5 });
+const sql = createSql("${db.url}", { max: 5 });
 
 const taskDefinition = defineTask({
 	name: "infinite-loop-task",
@@ -313,7 +313,7 @@ const taskDefinition = defineTask({
 });
 
 const conductor = Conductor.create({
-	sql,
+	pool: sql.pool,
 	tasks: TaskSchemas.fromSchema([taskDefinition]),
 	context: {},
 });
@@ -459,12 +459,12 @@ import { Conductor } from "../src/conductor";
 import { Orchestrator } from "../src/orchestrator";
 import { defineTask } from "../src/task-definition";
 import { TaskSchemas } from "../src/schemas";
-import postgres from "postgres";
+import { createSql } from "../tests/fixtures/sql";
 
-const sql = postgres("${db.url}");
+const sql = createSql("${db.url}");
 const taskDefinition = defineTask({ name: "stuck-task" });
 const conductor = Conductor.create({
-	sql,
+	pool: sql.pool,
 	tasks: TaskSchemas.fromSchema([taskDefinition]),
 	context: {},
 });

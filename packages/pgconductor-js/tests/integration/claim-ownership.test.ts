@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "vitest";
-import postgres, { type Sql } from "postgres";
+import { createSql, type SqlPool } from "../fixtures/sql";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { DatabaseClient } from "../../src/database-client";
@@ -15,7 +15,7 @@ import { waitForCondition } from "../test-utils";
 
 let pool: TestDatabasePool;
 const databases: TestDatabase[] = [];
-const connections: Sql[] = [];
+const connections: SqlPool[] = [];
 
 beforeAll(async () => {
 	pool = await TestDatabasePool.create();
@@ -35,12 +35,12 @@ afterAll(async () => {
 async function setup(name: string) {
 	const db = await pool.child();
 	databases.push(db);
-	const sql = postgres(db.url, { max: 5, onnotice: () => {} });
+	const sql = createSql(db.url, { max: 5 });
 	connections.push(sql);
 	const def = defineTask({ name, payload: z.object({}) });
 	const heldDefinition = defineTask({ name: "held", payload: z.object({}) });
 	const conductor = Conductor.create({
-		sql,
+		pool: sql.pool,
 		tasks: TaskSchemas.fromSchema([def, heldDefinition]),
 		context: {},
 	});
@@ -288,11 +288,14 @@ test("stale recovery racing a claim leaves no execution locked to a deleted owne
 	await sql`update pgconductor._private_orchestrators set last_heartbeat_at = now() - interval '1 hour' where id = ${a}::uuid`;
 
 	// A's claim commits only after recovery started its delete
-	const claimSql = postgres(db.url, { max: 1, onnotice: () => {} });
+	const claimSql = createSql(db.url, { max: 1 });
 	connections.push(claimSql);
 	const tx = await claimSql.reserve();
 	await tx`begin`;
-	const claim = await new DatabaseClient({ sql: tx, logger: new DefaultLogger() }).getExecutions({
+	const claim = await new DatabaseClient({
+		client: tx.client,
+		logger: new DefaultLogger(),
+	}).getExecutions({
 		orchestratorId: a,
 		queueName: "default",
 		batchSize: 1,
@@ -345,11 +348,11 @@ test("a claim by an owner that recovery already deleted claims nothing", async (
 });
 
 // Whether one claim statement made its transaction a write (a row lock does)
-async function claimWrites(sql: Sql, args: GetExecutionsArgs) {
+async function claimWrites(sql: SqlPool, args: GetExecutionsArgs) {
 	const tx = await sql.reserve();
 	try {
 		await tx`begin`;
-		const [claim] = await new QueryBuilder(tx).buildGetExecutions(args);
+		const [claim] = await tx.run(new QueryBuilder().buildGetExecutions(args));
 		const [row] = await tx<{ writes: boolean }[]>`
 			select pg_current_xact_id_if_assigned() is not null as writes
 		`;

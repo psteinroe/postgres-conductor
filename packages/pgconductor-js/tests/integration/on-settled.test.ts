@@ -1,4 +1,4 @@
-import postgres from "postgres";
+import { createSql } from "../fixtures/sql";
 import { z } from "zod";
 import { afterAll, afterEach, beforeAll, describe, expect, expectTypeOf, test } from "vitest";
 import { Conductor } from "../../src/conductor";
@@ -73,7 +73,7 @@ describe("onSettled", () => {
 			error: (message: unknown) => errors.push(String(message)),
 		};
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks,
 			context: {},
 			clock: db.clock,
@@ -455,7 +455,7 @@ describe("onSettled", () => {
 
 		const id = await conductor.invoke({ name: "run" }, { mode: "block" }, { onSettled: session() });
 		await started.promise;
-		const other = postgres(db.url, { max: 1 });
+		const other = createSql(db.url, { max: 1 });
 		cleanups.push(() => other.end());
 		const cancelled = other`select pgconductor.cancel_execution(${id}::uuid, 'raced')`;
 		gate.resolve();

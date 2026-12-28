@@ -2,14 +2,12 @@ import { test, describe } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
+import { fakePool } from "../fixtures/sql";
 import type { ExecutionInfo, Payload } from "../../src/database-client";
 import { defineTask, type DefineTask, type InferState } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
 
-const mockSql = Object.assign((() => Promise.resolve([])) as any, {
-	json: (val: any) => val,
-	unsafe: () => Promise.resolve([]),
-});
+const mockPool = fakePool(() => []);
 
 type AgentState = { status: "idle" | "busy"; topics: string[] };
 
@@ -35,7 +33,7 @@ type Untyped = DefineTask<{ name: "untyped"; payload: { id: string } }>;
 
 describe("execution state types", () => {
 	const conductor = Conductor.create({
-		sql: mockSql,
+		pool: mockPool,
 		tasks: TaskSchemas.fromSchema([agent, report, plain]).fromUnion<Counter | Untyped>(),
 		context: {},
 	});
