@@ -219,7 +219,8 @@ describe("Batch Processing", () => {
 		const batchTask = conductor.createTask(
 			{
 				name: "batch-sleep-mixed",
-				batch: { size: 2, timeoutMs: 10 },
+				// The two executions arrive in separate claims, which can be far apart on a slow machine
+				batch: { size: 2, timeoutMs: 1000 },
 			},
 			{ invocable: true },
 			async (events, ctx) => {
