@@ -77,7 +77,7 @@ the conformance tests found that the model had ignored the flag there.
 | `SLocks` | `_private_complete_children` (waiting parent of a completed child), `_private_fail_waiting_parents` (ancestors, child first), `_private_resolve_result_waits` (result waiters) |
 | `SWrite` | the write CTEs: completed, orphaned, failed, released rows, woken parents, failed ancestors |
 | `SNotify` | `_private_resolve_result_waits` and `_private_signal_settled`: lock the executions that the ended rows (completed, failed, orphaned, failed ancestors) notify |
-| `Cascade` | `_private_cancel_linked_children`: children read after the writes, then `cancel_execution(child)` for each one. With several children, `_private_cancel_simple_executions` first takes the steps of the frames of those that lock and end only themselves, in one go: it locks with `skip locked`, so none of these frames waits, checks under the locks, and releases every child that is not such a one before any frame that may wait |
+| `Cascade` | `_private_cancel_linked_children`: children read after the writes, then `cancel_execution(child)` for each one. `_private_cancel_simple_executions` first takes the steps of the frames of those that lock and end only themselves, in one go: it locks with `skip locked`, so none of these frames waits, checks under the locks, and releases every child that is not such a one before any frame that may wait. A child with linked children of its own counts too: the cascade then goes on with those, holding the child, as a settlement does (grandchildren are not modelled) |
 | `StartCancel` | `cancel_execution()` called by a user, on `p`, `g` or `c1` |
 | `FRead`, `FLock`, `FWait`, `FCheck` | `cancel_execution()`'s loop (and `_private_lock_notifying`'s, which has the same shape). The first iteration locks nothing and reads the set: the graph (descendants, unclaimed ancestors, linked children), plus with `LockNotified` the executions it notifies (`Notified`). `_private_lock_executions` takes `for update nowait` on the whole set, or waits for one busy row alone (a rolled-back subtransaction) and retries. The set is read again after locking, and a changed set releases the frame's locks |
 | `FrameAct` | after the loop: a running target is only flagged; otherwise running descendants are flagged, pending rows of the graph fail, and their linked children are cascaded |
@@ -167,4 +167,4 @@ locked rows itself with `for update nowait` in a savepoint.
   concurrent transactions.
 
 Last checked against the code at 047826f, with the conformance and replay tests, and with migration 4
-(simple children as a set).
+and 5 (simple children as a set, trees level by level).

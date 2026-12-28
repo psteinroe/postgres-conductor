@@ -219,7 +219,8 @@ describe("cancelling linked children (Postgres integration)", () => {
 		await pool?.destroy();
 	});
 
-	// Migration 8 ends simple children as a set instead of one cancel_execution() call for each
+	// Migrations 8 and 9 end simple children as sets, level by level, instead of one
+	// cancel_execution() call for each
 	test("ends random graphs as one call per child did", async () => {
 		const store = new MigrationStore();
 		const at = async (latest: number) => {
@@ -246,7 +247,7 @@ describe("cancelling linked children (Postgres integration)", () => {
 			return db;
 		};
 		const perChild = await at(7);
-		const atOnce = await at(8);
+		const atOnce = await at(9);
 
 		let notified = 0;
 		let deadLettered = 0;
@@ -315,6 +316,62 @@ describe("cancelling linked children (Postgres integration)", () => {
 		expect(notified).toBeGreaterThan(10);
 		expect(deadLettered).toBeGreaterThan(10);
 	}, 120000);
+
+	test("a chain of linked children deeper than the stack allows calls ends", async () => {
+		const db = await pool.child();
+		databases.push(db);
+		await install(db);
+		await db.sql`
+			insert into pgconductor._private_executions (id, task_key, queue, parent_execution_id, cancel_with_parent)
+			select ('00000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid, 'linked', 'default',
+				case when n > 0 then ('00000000-0000-4000-8000-' || lpad((n - 1)::text, 12, '0'))::uuid end,
+				n > 0
+			from generate_series(0, 1000) n
+		`;
+
+		await db.sql`select pgconductor.cancel_execution(${idOf(0, 0)}::uuid, 'stop')`;
+
+		const [ended] = await db.sql`
+			select count(*)::int as count from pgconductor._private_executions
+			where failed_at is not null and cancelled and last_error = 'stop'
+		`;
+		expect(ended?.count).toBe(1001);
+	}, 60000);
+
+	test("a running child in a tree is flagged and its own linked children are left to its settlement", async () => {
+		const db = await pool.child();
+		databases.push(db);
+		await install(db);
+		const orchestratorId = await db.registerOrchestrator();
+		const linked = (parent: string, running = false) =>
+			insertExecution(db.sql, {
+				task_key: "linked",
+				parent_execution_id: parent,
+				cancel_with_parent: true,
+				...(running ? { locked_by: orchestratorId, claim_token: ORCHESTRATOR } : {}),
+			});
+		const P = await insertExecution(db.sql, { task_key: "parent" });
+		const pending = await linked(P);
+		const running = await linked(P, true);
+		const underPending = await linked(pending);
+		const underRunning = await linked(running);
+
+		await db.sql`select pgconductor.cancel_execution(${P}::uuid)`;
+		expect(await ending(db.sql, underPending)).toEqual({ failed: true, cancelled: true });
+		expect(await ending(db.sql, running)).toEqual({ failed: false, cancelled: true });
+		expect(await ending(db.sql, underRunning)).toEqual({ failed: false, cancelled: false });
+
+		await settle(db.sql, orchestratorId, [
+			{
+				execution_id: running,
+				task_key: "linked",
+				claim_token: ORCHESTRATOR,
+				status: "completed",
+				result: {},
+			},
+		]);
+		expect(await ending(db.sql, underRunning)).toEqual({ failed: true, cancelled: true });
+	}, 30000);
 
 	test("a settlement cancels many linked children in every state", async () => {
 		const db = await pool.child();
