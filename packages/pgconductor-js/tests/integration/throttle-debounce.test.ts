@@ -490,4 +490,38 @@ describe("Throttle and Debounce Integration", () => {
 			}
 		});
 	});
+
+	test("debounce: a running execution keeps its payload, and the new one runs in the next slot", async () => {
+		const db = await pool.child();
+		databases.push(db);
+		const conductor = Conductor.create({
+			pool: db.pool,
+			tasks: TaskSchemas.fromSchema([defineTask({ name: "sync", payload: z.any() })]),
+			context: {},
+		});
+		await conductor.ensureInstalled();
+		await db.clock.set(MID_SLOT);
+		const options = { dedupe_key: "customer-1", debounce: { seconds: 60 } };
+		const first = await conductor.invoke({ name: "sync" }, { version: 1 }, options);
+		// The next invoke read the time in this slot, but writes after a worker claimed the execution
+		// of the next one
+		await db.sql`
+			update pgconductor._private_executions
+			set locked_by = gen_random_uuid(), locked_at = now(), attempts = 1
+			where id = ${first}
+		`;
+
+		const second = await conductor.invoke({ name: "sync" }, { version: 2 }, options);
+		const third = await conductor.invoke({ name: "sync" }, { version: 3 }, options);
+
+		expect(second).not.toBe(first);
+		expect(third).toBe(second);
+		const rows = await db.sql`
+			select payload, run_at from pgconductor._private_executions order by run_at
+		`;
+		expect([...rows]).toEqual([
+			{ payload: { version: 1 }, run_at: new Date("2024-01-01T12:01:00Z") },
+			{ payload: { version: 3 }, run_at: new Date("2024-01-01T12:02:00Z") },
+		]);
+	});
 });
