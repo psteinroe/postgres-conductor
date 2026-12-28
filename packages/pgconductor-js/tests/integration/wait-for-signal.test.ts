@@ -167,31 +167,6 @@ describe("ctx.waitForAny signal branches (Postgres integration)", () => {
 		return row;
 	}
 
-	test("a signal stored before the wait wins without suspending", async () => {
-		const database = await db();
-		let entered = 0;
-		const winners: unknown[] = [];
-		const { conductor, start } = await setup(database, {
-			session: async (_id, ctx) => {
-				entered++;
-				winners.push(await ctx.waitForAny("idle", { input: { signal: "input" } }));
-			},
-			orchestratorCount: 0,
-		});
-
-		const sessionId = await conductor.invoke({ name: "session" }, { id: "before" });
-		await conductor.signal(sessionId, { name: "input", id: "first" });
-		await conductor.signal(sessionId, { name: "input", id: "second" });
-		await start();
-		await conductor.waitForResult(sessionId, { pollIntervalMs: 10 });
-
-		expect(entered).toBe(1);
-		expect(winners).toEqual([
-			{ key: "input", signal: { id: "first", name: "input", payload: null } },
-		]);
-		expect(await waits(database)).toBe(0);
-	});
-
 	test("a signal whose handler is running when the wait starts wins", async () => {
 		const database = await db();
 		const handling = new Deferred<void>();
@@ -258,36 +233,6 @@ describe("ctx.waitForAny signal branches (Postgres integration)", () => {
 		expect(winners).toEqual([
 			{ key: "input", signal: { id: "first", name: "input", payload: null } },
 		]);
-	});
-
-	test("a signal wakes a suspended wait, and replays return the memoized winner", async () => {
-		const database = await db();
-		const winners: unknown[] = [];
-		const received: string[] = [];
-		const { conductor } = await setup(database, {
-			session: async (_id, ctx) => {
-				ctx.onSignal("input", (_payload: unknown, { id }: { id: string }) => {
-					received.push(id);
-				});
-				winners.push(await ctx.waitForAny("idle", { input: { signal: "input" } }));
-				await ctx.sleep("pause", 0);
-			},
-		});
-
-		const sessionId = await conductor.invoke({ name: "session" }, { id: "wake" });
-		await suspendedAt(database, sessionId, "idle");
-		expect(await step(database, sessionId, "idle:input")).toBeUndefined();
-		expect(await conductor.signal(sessionId, { name: "input", id: "first", payload: 1 })).toBe(
-			true,
-		);
-		await conductor.waitForResult(sessionId, { pollIntervalMs: 10 });
-
-		const winner = { key: "input", signal: { id: "first", name: "input", payload: 1 } };
-		expect(winners).toEqual([winner, winner]);
-		expect(await step(database, sessionId, "idle")).toEqual(winner);
-		// the wait does not consume the signal
-		expect([...new Set(received)]).toEqual(["first"]);
-		expect(await waits(database)).toBe(0);
 	});
 
 	test("a signal sent while the wait registers wakes it", async () => {

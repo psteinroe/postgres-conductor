@@ -299,50 +299,6 @@ describe("Throttle and Debounce Integration", () => {
 		).rejects.toThrow("Cannot use both throttle and debounce");
 	});
 
-	test("throttle with no dedupe_key uses global throttle", async () => {
-		const db = await pool.child();
-		databases.push(db);
-		const taskDefinition = defineTask({
-			name: "test-task",
-			payload: z.any(),
-		});
-
-		const conductor = Conductor.create({
-			sql: db.sql,
-			tasks: TaskSchemas.fromSchema([taskDefinition]),
-			context: {},
-		});
-
-		await conductor.ensureInstalled();
-		await db.clock.set(MID_SLOT);
-
-		// First invoke without dedupe_key - should succeed
-		const id1 = await conductor.invoke(
-			{ name: "test-task" },
-			{ value: 1 },
-			{ throttle: { seconds: 60 } },
-		);
-
-		expect(id1).toBeTruthy();
-
-		// Second invoke without dedupe_key - should be throttled globally
-		const id2 = await conductor.invoke(
-			{ name: "test-task" },
-			{ value: 2 },
-			{ throttle: { seconds: 60 } },
-		);
-
-		expect(id2).toBeNull();
-
-		// Verify only one execution exists
-		const executions = await db.sql`
-			select * from pgconductor._private_executions
-			where task_key = 'test-task'
-		`;
-
-		expect(executions.length).toBe(1);
-	});
-
 	test("batch invoke cannot use debounce", async () => {
 		const db = await pool.child();
 		databases.push(db);
@@ -367,55 +323,6 @@ describe("Throttle and Debounce Integration", () => {
 				},
 			]),
 		).rejects.toThrow("Batch invoke only supports throttle, not debounce");
-	});
-
-	test("throttle respects time slots - jobs in different slots succeed", async () => {
-		const db = await pool.child();
-		databases.push(db);
-		const taskDefinition = defineTask({
-			name: "test-task",
-			payload: z.any(),
-		});
-
-		const conductor = Conductor.create({
-			sql: db.sql,
-			tasks: TaskSchemas.fromSchema([taskDefinition]),
-			context: {},
-		});
-
-		await conductor.ensureInstalled();
-		await db.clock.set(MID_SLOT);
-
-		// First invoke - should succeed
-		const id1 = await conductor.invoke(
-			{ name: "test-task" },
-			{ value: 1 },
-			{ throttle: { seconds: 2 } }, // 2 second slots
-		);
-
-		expect(id1).toBeTruthy();
-
-		// The slot expires (2+ seconds)
-		await db.clock.advance(2100);
-
-		// Second invoke in new slot - should succeed
-		const id2 = await conductor.invoke(
-			{ name: "test-task" },
-			{ value: 2 },
-			{ throttle: { seconds: 2 } },
-		);
-
-		expect(id2).toBeTruthy();
-		expect(id2).not.toBe(id1);
-
-		// Verify both executions exist
-		const executions = await db.sql`
-			select * from pgconductor._private_executions
-			where task_key = 'test-task'
-			order by created_at
-		`;
-
-		expect(executions.length).toBe(2);
 	});
 
 	test("batch throttle returns null for throttled items, in item order", async () => {

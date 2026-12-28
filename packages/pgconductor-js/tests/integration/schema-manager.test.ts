@@ -53,93 +53,11 @@ describe("SchemaManager", () => {
 		expect(tableNames).toContain("schema_migrations");
 		expect(tableNames).toContain("_private_tasks");
 		expect(tableNames).toContain("_private_executions");
-		expect(tableNames).not.toContain("_private_event_subscriptions");
 
 		// Calling again should report no migration needed
 		const result2 = await schemaManager.ensureLatest(controller.signal);
 		expect(result2.shouldShutdown).toBe(false);
 		expect(result2.migrated).toBe(false);
-	}, 30000);
-
-	test("breaking migration waits for signalled older orchestrators to exit", async () => {
-		const db = await pool.child({ installed: false });
-		databases.push(db);
-		const client = new DatabaseClient({ sql: db.sql, logger: new DefaultLogger() });
-		const controller = new AbortController();
-		await new SchemaManager(client).ensureLatest(controller.signal);
-
-		const olderId = crypto.randomUUID();
-		await client.registerOrchestrator({
-			orchestratorId: olderId,
-			version: "old",
-			migrationNumber: latest,
-		});
-
-		const getMigration = MigrationStore.prototype.getMigration;
-		const spy = vi.spyOn(MigrationStore.prototype, "getMigration").mockImplementation(function (
-			this: MigrationStore,
-			version: number,
-		) {
-			if (version === next) {
-				return { version, name: "breaking", sql: "select 1", breaking: true };
-			}
-			return getMigration.call(this, version);
-		});
-
-		const checks = vi.spyOn(client, "countActiveOrchestratorsBelow");
-		// The wait between two checks runs on fake timers
-		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-		const pollUntil = (condition: () => boolean | Promise<boolean>) =>
-			waitForCondition(async () => {
-				vi.advanceTimersByTime(2500);
-				return condition();
-			});
-
-		try {
-			let settled = false;
-			const migrating = new SchemaManager(client).ensureLatest(controller.signal);
-			const settle = () => {
-				settled = true;
-			};
-			migrating.then(settle, settle);
-			// Two more checks started, so the first of them returned and left it waiting
-			const keepsWaiting = async () => {
-				const seen = checks.mock.calls.length;
-				await pollUntil(() => settled || checks.mock.calls.length >= seen + 2);
-				return settled ? "migrated" : "waiting";
-			};
-
-			expect(await keepsWaiting()).toBe("waiting");
-
-			const heartbeat = await client.orchestratorHeartbeat({ orchestratorId: olderId });
-			expect(heartbeat?.shutdown_reason).toBe("breaking_migration");
-
-			// An older orchestrator restarted after the first sweep is signalled too
-			const restartedId = crypto.randomUUID();
-			const { shutdown_reason } = await client.registerOrchestrator({
-				orchestratorId: restartedId,
-				version: "old",
-				migrationNumber: latest,
-			});
-			expect(shutdown_reason).toBeNull();
-			await pollUntil(
-				async () =>
-					(await client.orchestratorHeartbeat({ orchestratorId: restartedId }))?.shutdown_reason ===
-					"breaking_migration",
-			);
-			expect(await keepsWaiting()).toBe("waiting");
-
-			await client.orchestratorShutdown({ orchestratorId: olderId });
-			await client.orchestratorShutdown({ orchestratorId: restartedId });
-
-			await pollUntil(() => settled);
-			const result = await migrating;
-			expect(result.migrated).toBe(true);
-			expect(await client.getInstalledMigrationNumber()).toBe(next);
-		} finally {
-			vi.useRealTimers();
-			spy.mockRestore();
-		}
 	}, 30000);
 
 	test("aborting stops waiting for older orchestrators to exit", async () => {

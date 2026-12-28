@@ -70,8 +70,19 @@ jobs:
         run: pnpm exec oxfmt --check
 
   formal:
-    name: Formal Models
+    name: Formal Models (${{ matrix.name }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The three slow models get their own jobs; a new model runs in "others"
+        include:
+          - { name: cancellation 1/2, args: --shard 1/2 cancellation }
+          - { name: cancellation 2/2, args: --shard 2/2 cancellation }
+          - { name: claims 1/2, args: --shard 1/2 claims }
+          - { name: claims 2/2, args: --shard 2/2 claims }
+          - { name: orchestrators, args: orchestrators }
+          - { name: others, args: "--except cancellation,claims,orchestrators" }
     steps:
       - name: Checkout PR branch
         uses: actions/checkout@v4
@@ -89,7 +100,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Model check
-        run: bash ./formal/verify.sh
+        run: bash ./formal/verify.sh ${{ matrix.args }}
 
   formal-drift:
     name: Formal Model Drift
@@ -117,13 +128,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # A pinned release: a script piped from raw.githubusercontent.com fails whenever that host hiccups
       - name: Download actionlint
-        id: get_actionlint
-        run: bash <(curl https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
-        shell: bash
+        env:
+          VERSION: 1.7.7
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o /tmp/actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/actionlint_${VERSION}_linux_amd64.tar.gz"
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
       - name: Check workflow files
-        run: ${{ steps.get_actionlint.outputs.executable }} -color
-        shell: bash
+        run: /tmp/actionlint -color
 
   lint:
     name: Lint

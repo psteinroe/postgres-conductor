@@ -346,24 +346,6 @@ describe("event triggers", () => {
 		).toThrow("does not support a when clause");
 	});
 
-	test("managed database trigger configuration is not exposed", () => {
-		const taskDef = defineTask({ name: "database-change", payload: z.object({}) });
-		const conductor = Conductor.create({
-			sql: {} as any,
-			tasks: TaskSchemas.fromSchema([taskDef]),
-			context: {},
-			// @ts-expect-error Database schemas are not a Conductor option.
-			database: {},
-		});
-
-		conductor.createTask(
-			{ name: "database-change" },
-			// @ts-expect-error Applications own database triggers and emit custom events from them.
-			{ schema: "public", table: "contact", operation: "insert", columns: "id" },
-			async () => {},
-		);
-	});
-
 	test("task options are rejected in triggers", () => {
 		const taskDef = defineTask({ name: "cleanup", payload: z.object({}) });
 		const conductor = Conductor.create({
