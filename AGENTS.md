@@ -249,6 +249,7 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 - A claim locks its owner row (`for key share`) and claims nothing when the row is gone. `_private_remove_orchestrators()` deletes owners first, which waits for claims in flight, and releases their executions in a second statement whose snapshot includes those claims. Direct `getExecutions` callers need a registered orchestrator (`registerOrchestrator`; tests use `db.registerOrchestrator()`)
 - `query()` retries by calling its callback again; build the query inside the callback, because a postgres.js query only runs once
 - `QueryMethodOptions.deadline` bounds a statement: when it aborts, `query()` rejects with its reason at once and cancels the statement if the callback returned a postgres.js query (return it as is, not from an `async` callback), and does not retry. `signal` alone only ends retries and never cancels a running statement
+- Retries back off to at most 5s plus jitter, so a flush that failed through an outage does not hold up its worker long after it; the number of connections, and postgres.js's own backoff per connection, bound what replicas send to a database that is starting
 
 **Middleware**
 - `Conductor.create({ middleware })` wraps every attempt of non-batch, non-internal tasks in `worker.ts`
