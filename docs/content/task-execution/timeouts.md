@@ -29,7 +29,7 @@ The timer covers a single run of the handler. When a task resumes after `ctx.sle
 
 JavaScript cannot stop a running function. A handler that ignores `ctx.signal` keeps running after the timeout and may overlap with its own retry. Pass `ctx.signal` to I/O that supports it, or check `ctx.signal.aborted` in long loops. `ctx.step()` does not start new steps once the signal is aborted.
 
-During shutdown, `stop()` waits for running handlers. The timeout still applies, so a handler that ignores `ctx.signal` delays shutdown by at most `timeoutMs`.
+During shutdown, `stop()` waits for running handlers. The timeout still applies, so a handler that ignores `ctx.signal` delays shutdown by at most `timeoutMs`. [Cancelling](cancellation.md) its execution, before or during `stop()`, ends the wait as well.
 
 The timeout is enforced by the worker that runs the handler. If the worker process dies, the execution stays locked until stale orchestrator recovery releases it, within about 35 seconds (see [Crash Recovery](../scaling/horizontal.md#crash-recovery)).
 

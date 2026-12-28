@@ -522,7 +522,7 @@ describe("ClaimFencing", () => {
 		}
 
 		test("simulated behaviours replay on the real code", async () => {
-			const behaviors = simulate({ ...MODEL, num: 200, depth: 18, seed: 7 })
+			const behaviors = simulate({ ...MODEL, num: 200, depth: 18, seed: 1 })
 				.filter(replayable)
 				.slice(0, 4);
 			const labels = behaviors.map((steps) => steps.map(stepLabel).join(" "));
