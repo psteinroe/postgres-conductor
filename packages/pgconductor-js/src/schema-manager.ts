@@ -5,6 +5,8 @@ import type { DatabaseClient } from "./database-client.js";
 
 const POLL_INTERVAL_MS = 2000;
 const POLL_JITTER_MS = 500;
+/** First wait for another process's migration; it doubles up to `POLL_INTERVAL_MS`. */
+const MIN_POLL_INTERVAL_MS = 100;
 
 /**
  * Handles all schema-related operations:
@@ -37,14 +39,12 @@ export class SchemaManager {
 		let installedVersion = await this.db.getInstalledMigrationNumber({ signal });
 		const ourLatest = this.migrationStore.getLatestMigrationNumber();
 
-		if (installedVersion > ourLatest) {
-			this.logger.error(
-				`Database has migrations up to version ${installedVersion}, but this binary only knows ${ourLatest}. Please deploy a newer orchestrator first.`,
-			);
+		if (this.isNewer(installedVersion, ourLatest)) {
 			return { migrated: false, shouldShutdown: true };
 		}
 
 		let migrated = false;
+		let pollIntervalMs = MIN_POLL_INTERVAL_MS;
 
 		while (true) {
 			signal.throwIfAborted();
@@ -65,11 +65,29 @@ export class SchemaManager {
 				continue;
 			}
 
-			await waitFor(POLL_INTERVAL_MS, {
-				jitter: POLL_JITTER_MS,
-				signal,
-			});
+			await waitFor(pollIntervalMs, { jitter: pollIntervalMs / 4, signal });
+			signal.throwIfAborted();
+
+			// Another process may have applied it meanwhile. Reading the version tells without the lock,
+			// which processes waiting together would find busy again because of each other
+			const version = await this.db.getInstalledMigrationNumber({ signal });
+			if (this.isNewer(version, ourLatest)) {
+				return { migrated, shouldShutdown: true };
+			}
+			pollIntervalMs =
+				version > installedVersion
+					? MIN_POLL_INTERVAL_MS
+					: Math.min(pollIntervalMs * 2, POLL_INTERVAL_MS);
+			installedVersion = version;
 		}
+	}
+
+	private isNewer(installedVersion: number, ourLatest: number): boolean {
+		if (installedVersion <= ourLatest) return false;
+		this.logger.error(
+			`Database has migrations up to version ${installedVersion}, but this binary only knows ${ourLatest}. Please deploy a newer orchestrator first.`,
+		);
+		return true;
 	}
 
 	private async waitForOlderOrchestratorsToExit(

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Pool, QueryConfig, QueryResult } from "pg";
+import type { Sql } from "./fixtures/sql";
 
 // Random text of the given length, which Postgres stores out of line (TOAST) above about 2 KB
 export function incompressible(length: number): string {
@@ -18,6 +19,17 @@ export async function waitForCondition(
 		}
 		await sleep(25);
 	}
+}
+
+// Waits until the executions completed or failed for good
+export async function waitForSettled(sql: Sql, ids: (string | null)[]): Promise<void> {
+	await waitForCondition(async () => {
+		const [row] = await sql<{ open: number }[]>`
+			select count(*)::integer as open from pgconductor._private_executions
+			where id = any(${ids}::uuid[]) and completed_at is null and failed_at is null
+		`;
+		return row?.open === 0;
+	});
 }
 
 type Intercept = (

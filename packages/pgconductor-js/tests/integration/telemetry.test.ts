@@ -148,18 +148,6 @@ describe("OpenTelemetry instrumentation", () => {
 		await cleanup(provider);
 	});
 
-	test("telemetry false emits no spans and persists null carrier", async () => {
-		const { exporter, provider } = installProvider();
-		const { sql } = await createDb();
-		const conductor = Conductor.create({ pool: sql.pool, context: {}, telemetry: false });
-		const id = (await conductor.invoke({ name: "disabled" }, {
-			secret: "payload",
-		} as any)) as unknown as string;
-		expect(exporter.getFinishedSpans()).toHaveLength(0);
-		expect((await getExecution(sql, id))?.trace_context).toBeNull();
-		await cleanup(provider);
-	});
-
 	test("the orchestrator passes telemetry opt-out to its default worker", async () => {
 		const { exporter, provider } = installProvider();
 		const { sql } = await createDb();

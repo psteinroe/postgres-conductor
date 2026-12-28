@@ -20,7 +20,7 @@ export class BenchmarkDatabase {
 	static async create() {
 		const postgres = await startPostgres();
 		const pool = await TestDatabasePool.create(postgres.url);
-		const db = await pool.child();
+		const db = await pool.child({ installed: false });
 
 		// The test fixture's single connection serializes every worker; benchmark with a real pool
 		const sql = connect(db.url, {

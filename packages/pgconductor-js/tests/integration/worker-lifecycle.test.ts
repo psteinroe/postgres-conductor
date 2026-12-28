@@ -1,7 +1,6 @@
 import type { Pool, QueryResult } from "pg";
 import { setTimeout as sleep } from "node:timers/promises";
-import { type Sql } from "../fixtures/sql";
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import type { JsonValue } from "../../src/database-client";
@@ -27,6 +26,7 @@ beforeAll(async () => {
 }, 60000);
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	await Promise.all(databases.map((db) => db.destroy()));
 	databases.length = 0;
 });
@@ -962,6 +962,9 @@ describe("orchestrator cleanup", () => {
 	test("stop() finishes when the database stays unreachable", async () => {
 		const { orchestrator, attempts } = await setup(() => connectionError("ECONNREFUSED"));
 		await orchestrator.start();
+		// Cleanup gives up after 10 seconds; here after one
+		const timeout = AbortSignal.timeout.bind(AbortSignal);
+		vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => timeout(Math.min(ms, 1000)));
 		expect(await within(orchestrator.stop(), 20_000)).toBe("done");
 		expect(attempts()).toBeGreaterThan(1);
 	});

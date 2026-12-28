@@ -56,25 +56,4 @@ describe("mapConcurrent", () => {
 		queue.close();
 		expect(await results).toHaveLength(101);
 	});
-
-	test("a rejected mapper throws once every other mapper settled", async () => {
-		const queue = new AsyncQueue<number>(10);
-		const slow = new Deferred<void>();
-		let slowDone = false;
-		const results = collect(
-			mapConcurrent(queue, 2, async (n) => {
-				if (n === 0) throw new Error("boom");
-				await slow.promise;
-				slowDone = true;
-				return n;
-			}),
-		);
-		await queue.push(1);
-		await queue.push(0);
-		queue.close();
-		setTimeout(() => slow.resolve(), 10);
-
-		await expect(results).rejects.toThrow("boom");
-		expect(slowDone).toBe(true);
-	});
 });

@@ -1,3 +1,4 @@
+import { connect } from "../fixtures/sql";
 import { afterAll, afterEach, beforeAll, test, expect, vi } from "vitest";
 import { TestDatabasePool } from "../fixtures/test-database";
 import type { TestDatabase } from "../fixtures/test-database";
@@ -8,7 +9,7 @@ import { Deferred } from "../../src/lib/deferred";
 import { defineTask } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
 import { z } from "zod";
-import { connect } from "../fixtures/sql";
+import { waitForCondition } from "../test-utils";
 
 let pool: TestDatabasePool;
 const databases: TestDatabase[] = [];
@@ -70,83 +71,10 @@ test("cleanup removes orchestrator from database", async () => {
 	expect(rows.length).toBe(0);
 });
 
-test("cleanup releases locked executions", async () => {
-	const db = await pool.child();
-	databases.push(db);
-
-	const conductorSql = connect(db.url, { max: 5 }); // Allow concurrent queries
-
-	// Define task
-	const taskDefinition = defineTask({
-		name: "blocking-task",
-		payload: z.object({}),
-	});
-
-	const conductor = Conductor.create({
-		pool: conductorSql.pool,
-		tasks: TaskSchemas.fromSchema([taskDefinition]),
-		context: {},
-	});
-
-	await conductor.ensureInstalled();
-
-	// Create task handler that blocks until shutdown
-	const task = conductor.createTask(taskDefinition, { invocable: true }, async (_event, ctx) => {
-		await new Promise((_resolve, reject) => {
-			ctx.signal.addEventListener("abort", () => reject(new Error("Task was stopped")));
-		});
-	});
-
-	const orch = Orchestrator.create({
-		conductor,
-		tasks: [task],
-		defaultWorker: { pollIntervalMs: 100 },
-	});
-
-	await orch.start();
-
-	// Invoke task (will be picked up by worker and block)
-	await conductor.invoke(taskDefinition, {});
-
-	// Wait for worker to claim the execution
-	await new Promise((r) => setTimeout(r, 2000));
-
-	// Verify execution is locked by our orchestrator
-	let locked = await db.sql`
-		SELECT * FROM pgconductor._private_executions
-		WHERE locked_by = ${orch.info.id}
-	`;
-	expect(locked.length).toBe(1);
-
-	// Stop orchestrator (should release locks via cleanup)
-	await orch.stop();
-
-	// Verify locks released (locked_by should be NULL)
-	locked = await db.sql`
-		SELECT * FROM pgconductor._private_executions
-		WHERE locked_by = ${orch.info.id}
-	`;
-	expect(locked.length).toBe(0);
-
-	// Verify execution still exists but unlocked
-	const executions = await db.sql`
-		SELECT * FROM pgconductor._private_executions
-		WHERE task_key = 'blocking-task'
-	`;
-	expect(executions.length).toBe(1);
-	const execution = executions[0];
-	expect(execution).toBeDefined();
-	expect(execution?.locked_by).toBe(null);
-
-	// Cleanup
-	await conductorSql.end();
-});
-
 test("cleanup runs when worker crashes during running phase", async () => {
 	const db = await pool.child();
 	databases.push(db);
 
-	// Define task that throws error
 	const taskDefinition = defineTask({
 		name: "crash-task",
 		payload: z.object({}),
@@ -160,42 +88,46 @@ test("cleanup runs when worker crashes during running phase", async () => {
 
 	await conductor.ensureInstalled();
 
-	// Create task handler
-	conductor.createTask(taskDefinition, { invocable: true }, async (event, _ctx) => {
-		if (event.name === "pgconductor.invoke") {
-			throw new Error("Task failed");
-		}
+	const handler = vi.fn(async () => {});
+	const task = conductor.createTask(taskDefinition, { invocable: true }, handler);
+	const orch = Orchestrator.create({
+		conductor,
+		tasks: [task],
+		defaultWorker: { pollIntervalMs: 50 },
 	});
 
-	const orch = Orchestrator.create({ conductor });
-
 	await orch.start();
+	const stopped = expect(orch.stopped).rejects.toThrow("unregistered task unknown-task");
 
-	// Verify orchestrator registered
-	let rows = await db.sql`
-		SELECT * FROM pgconductor._private_orchestrators
-		WHERE id = ${orch.info.id}
+	const registered = () => db.sql`
+		select id from pgconductor._private_orchestrators where id = ${orch.info.id}
 	`;
-	expect(rows.length).toBe(1);
+	expect(await registered()).toHaveLength(1);
 
-	// Invoke task (will cause worker to crash)
-	await conductor.invoke(taskDefinition, {});
+	// A handler that throws only fails its attempt. A claimed execution of a task the worker does not
+	// know breaks its pipeline
+	const getExecutions = conductor.db.getExecutions.bind(conductor.db);
+	vi.spyOn(conductor.db, "getExecutions").mockImplementation(async (...args) => {
+		const claimed = await getExecutions(...args);
+		return {
+			...claimed,
+			executions: claimed.executions.map((exec) => ({ ...exec, task_key: "unknown-task" })),
+		};
+	});
+	const id = await conductor.invoke(taskDefinition, {});
 
-	// Wait for task to fail and be retried
-	await new Promise((r) => setTimeout(r, 2000));
-
-	// Stop orchestrator
-	await orch.stop();
-
-	// Cleanup should still run - orchestrator removed
-	rows = await db.sql`
-		SELECT * FROM pgconductor._private_orchestrators
-		WHERE id = ${orch.info.id}
-	`;
-	expect(rows.length).toBe(0);
-
+	// Nobody calls stop(): the crash ends the orchestrator, which reports it and cleans up
+	await stopped;
 	expect(orch.isStopped).toBe(true);
-});
+	expect(handler).not.toHaveBeenCalled();
+	expect(await registered()).toHaveLength(0);
+
+	// The execution it had claimed is free for another orchestrator
+	const [execution] = await db.sql`
+		select locked_by, failed_at from pgconductor._private_executions where id = ${id}::uuid
+	`;
+	expect(execution).toMatchObject({ locked_by: null, failed_at: null });
+}, 20_000);
 
 test("multiple orchestrators cleanup independently", async () => {
 	const db = await pool.child();
@@ -321,8 +253,8 @@ function holdTimeForHeartbeats(beforeHeartbeat = async (): Promise<void> => {}):
 }
 
 // Small steps keep the fake time a query takes close to the real time
-async function advance(db: TestDatabase, ms: number, until = () => false): Promise<void> {
-	for (let elapsed = 0; elapsed < ms && !until(); elapsed += 100) {
+async function advance(db: TestDatabase, ms: number): Promise<void> {
+	for (let elapsed = 0; elapsed < ms; elapsed += 100) {
 		vi.advanceTimersByTime(100);
 		await db.sql`select 1`;
 		while (inFlight.size > 0) {
@@ -331,6 +263,13 @@ async function advance(db: TestDatabase, ms: number, until = () => false): Promi
 			await new Promise((resolve) => setImmediate(resolve));
 		}
 	}
+}
+
+// Advances until the condition holds, for at most 10 real seconds. A bound in fake time would pass
+// in a few real milliseconds, before the orchestrator's round trips on its own connection finish
+async function advanceUntil(db: TestDatabase, condition: () => boolean): Promise<void> {
+	const deadline = performance.now() + 10_000;
+	while (!condition() && performance.now() < deadline) await advance(db, 100);
 }
 
 async function claimAsCrashedOrchestrator(db: TestDatabase, taskKey: string): Promise<string> {
@@ -393,7 +332,7 @@ test("a starting orchestrator waits the stale age before recovering others", asy
 	expect(crashed).toBeDefined();
 
 	// the first heartbeat after the stale age recovers it, and the next poll claims it
-	await advance(db, 12_000, () => runs > 0);
+	await advanceUntil(db, () => runs > 0);
 	expect(runs).toBe(1);
 
 	await orch.stop();
@@ -429,7 +368,7 @@ test("a live orchestrator recovers a crashed one once it is stale", async () => 
 
 	await missHeartbeats(db, crashedId, 30);
 	// the next heartbeat recovers it, and the next poll claims it
-	await advance(db, 12_000, () => runs > 0);
+	await advanceUntil(db, () => runs > 0);
 	expect(runs).toBe(1);
 
 	await orch.stop();
@@ -476,7 +415,7 @@ test("the heartbeat interval and the stale age are options", async () => {
 	const crashedId = await claimAsCrashedOrchestrator(db, "orphaned-task");
 	await missHeartbeats(db, crashedId, 9);
 	// with the defaults this takes over 30 seconds
-	await advance(db, 15_000, () => runs > 0);
+	await advanceUntil(db, () => runs > 0);
 	expect(runs).toBe(1);
 
 	await orch.stop();
@@ -520,7 +459,7 @@ test("after missing heartbeats an orchestrator waits the stale age before recove
 	await advance(db, 25_000);
 	expect(runs).toBe(0);
 
-	await advance(db, 20_000, () => runs > 0);
+	await advanceUntil(db, () => runs > 0);
 	expect(runs).toBe(1);
 
 	await orch.stop();
@@ -559,7 +498,7 @@ test("a heartbeat cycle longer than a third of the stale age makes an orchestrat
 	// Each round trip is shorter than the interval, but the cycle from sending the first to the reply
 	// of the second takes 3s + 5s + 3s, more than a third of the stale age (10s)
 	slowHeartbeats = 2;
-	await advance(db, 20_000, () => slowHeartbeats === 0);
+	await advanceUntil(db, () => slowHeartbeats === 0);
 	await advance(db, 4000);
 
 	await conductor.invoke(taskDefinition, {});
@@ -568,7 +507,7 @@ test("a heartbeat cycle longer than a third of the stale age makes an orchestrat
 	await advance(db, 20_000);
 	expect(runs).toBe(0);
 
-	await advance(db, 20_000, () => runs > 0);
+	await advanceUntil(db, () => runs > 0);
 	expect(runs).toBe(1);
 
 	await orch.stop();
@@ -734,8 +673,7 @@ test.each(["stop()", "a shutdown signal"])(
 		finishHandler.resolve();
 		// Stopping cancels a heartbeat in flight, and that cancel can land on the shutdown statement
 		// instead, which is retried after a backoff on the faked timers
-		const stopDeadline = performance.now() + 10_000;
-		while (!orch.isStopped && performance.now() < stopDeadline) await advance(db, 1000);
+		await advanceUntil(db, () => orch.isStopped);
 		await orch.stopped;
 		expect(orch.info.stopReason).toBe(
 			trigger === "stop()" ? "stop_requested" : "breaking_migration",

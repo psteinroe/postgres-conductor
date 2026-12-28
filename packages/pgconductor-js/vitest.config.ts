@@ -17,7 +17,7 @@ export default defineConfig({
 	},
 	test: {
 		// Integration test files share one Postgres; each test creates its own database
-		maxWorkers: 2,
+		maxWorkers: process.env.CI ? 4 : 2,
 		// pg hands results over in process.nextTick and setImmediate, so faking them would stall every query
 		fakeTimers: { toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] },
 		projects: [

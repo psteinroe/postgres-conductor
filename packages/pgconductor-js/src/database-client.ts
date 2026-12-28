@@ -1,5 +1,11 @@
 import type { ClientBase, Pool } from "pg";
-import { Connections, createPool, isPrepared, type RunStatement } from "./lib/connections.js";
+import {
+	Connections,
+	createPool,
+	isPrepared,
+	type RunScript,
+	type RunStatement,
+} from "./lib/connections.js";
 import { sql, type Statement } from "./lib/sql.js";
 import { waitFor } from "./lib/wait-for.js";
 import type { Migration } from "./migration-store.js";
@@ -28,6 +34,10 @@ import {
 	type GetStepsArgs,
 	type StepsInfo,
 	type LoadStepArgs,
+	type ListStepsArgs,
+	type SavedStep,
+	type LoadStepsArgs,
+	type LoadedStep,
 	type CountStepsArgs,
 	type SaveStepArgs,
 	type StartExecutionArgs,
@@ -321,6 +331,9 @@ export type StoredSignal = {
 	trace_context?: TraceContextCarrier | null;
 };
 
+/** SQLSTATE of a statement that waited longer than its `lock_timeout` */
+const LOCK_NOT_AVAILABLE = "55P03";
+
 /** SQLSTATE `_private_put_listens()` raises for an exclusive listen another execution holds */
 const LISTEN_HELD = "PGC02";
 
@@ -367,6 +380,8 @@ export type ClaimResult = {
 	cancelled: string[];
 	/** Milliseconds until the next execution is due, at most `dueWithinMs`; set only with it */
 	due_in_ms?: number;
+	/** The queue's partition while the planner's statistics of it are far out of date */
+	stale_statistics?: { partition: string; reason: "grown" | "sparse" } | null;
 };
 
 export type EventWaitResult =
@@ -540,7 +555,7 @@ export class DatabaseClient {
 	}
 
 	private transaction<T>(
-		run: (run: RunStatement, client: ClientBase) => Promise<T>,
+		run: (run: RunStatement, script: RunScript) => Promise<T>,
 		options?: QueryOptions,
 	): Promise<T> {
 		return this.retry(() => this.connections.transaction(run, options), options);
@@ -750,7 +765,7 @@ export class DatabaseClient {
 		opts?: { fence?: boolean } & QueryMethodOptions,
 	): Promise<"applied" | "busy"> {
 		return this.transaction(
-			async (run, client) => {
+			async (run, script) => {
 				const lockResult = await run(sql<{ locked: boolean }[]>`
 						select pg_try_advisory_xact_lock(hashtext('pgconductor:migrations')) as locked
 					`);
@@ -790,8 +805,19 @@ export class DatabaseClient {
 					}
 				}
 
-				// Many statements, which only a text without parameters may hold
-				await client.query(migration.sql);
+				try {
+					await script("savepoint migration");
+					await script(migration.sql);
+					await script("release savepoint migration");
+				} catch (err) {
+					// It gave up on a lock (its lock_timeout), so statements queued behind it can run
+					if ((err as { code?: string })?.code !== LOCK_NOT_AVAILABLE) throw err;
+					await script("rollback to savepoint migration");
+					this.logger.warn(
+						`Migration ${migration.version} is waiting for a lock and will be tried again`,
+					);
+					return "busy" as const;
+				}
 				// Migration 0 creates the ledger, so it is not checked above and may already be recorded
 				await run(sql`
 						insert into pgconductor.schema_migrations (version, name, breaking)
@@ -846,11 +872,24 @@ export class DatabaseClient {
 
 	// Without a signal a claim is never retried: one whose response was lost may have committed.
 	// The next poll claims again, and the heartbeat releases the orphaned claim.
-	async getExecutions(args: GetExecutionsArgs): Promise<ClaimResult> {
+	/** Never retried: a failed claim is followed by the next one */
+	async getExecutions(
+		args: GetExecutionsArgs,
+		opts?: Pick<QueryMethodOptions, "deadline">,
+	): Promise<ClaimResult> {
 		const [result] = await this.query(() => this.builder.buildGetExecutions(args), {
 			label: "getExecutions",
+			...opts,
 		});
 		return result;
+	}
+
+	/** Refreshes the statistics of a queue's partition, which discards every cached plan that reads it */
+	async analyzePartition(partition: string, opts?: QueryMethodOptions): Promise<void> {
+		await this.query(() => this.builder.buildAnalyzePartition(partition), {
+			label: "analyzePartition",
+			...opts,
+		});
 	}
 
 	/** Cancels the read when the signal aborts, so a read blocked on a lock does not outlive it */
@@ -932,14 +971,18 @@ export class DatabaseClient {
 		});
 	}
 
-	async removeExecutions(args: RemoveExecutionsArgs, opts?: QueryMethodOptions): Promise<boolean> {
+	/** Removes one batch; while `hasMore`, pass its `upTo` as `from` of the next */
+	async removeExecutions(
+		args: RemoveExecutionsArgs,
+		opts?: QueryMethodOptions,
+	): Promise<{ hasMore: boolean; upTo: string | null }> {
 		const result = await this.query(() => this.builder.buildRemoveExecutions(args), {
 			label: "removeExecutions",
 			...opts,
 		});
 
-		const deletedCount = result[0]?.deleted_count ?? 0;
-		return deletedCount >= args.batchSize;
+		const deletedCount = result[0]?.deleted_count || 0;
+		return { hasMore: deletedCount >= args.batchSize, upTo: result[0]?.up_to || null };
 	}
 
 	// Fails the claimed executions through settlement, like a worker would, so they dead-letter,
@@ -1050,6 +1093,20 @@ export class DatabaseClient {
 			return undefined;
 		}
 		return rows[0].result;
+	}
+
+	/** The steps saved after one, in saved order; null when the execution has too many to scan */
+	async listSteps(args: ListStepsArgs, opts?: QueryMethodOptions): Promise<SavedStep[] | null> {
+		const [row] = await this.query(() => this.builder.buildListSteps(args), {
+			label: "listSteps",
+			...opts,
+		});
+		return row.steps;
+	}
+
+	/** Those of `keys` that exist, in their order */
+	async loadSteps(args: LoadStepsArgs, opts?: QueryMethodOptions): Promise<LoadedStep[]> {
+		return this.query(() => this.builder.buildLoadSteps(args), { label: "loadSteps", ...opts });
 	}
 
 	async countSteps(args: CountStepsArgs, opts?: QueryMethodOptions): Promise<number> {

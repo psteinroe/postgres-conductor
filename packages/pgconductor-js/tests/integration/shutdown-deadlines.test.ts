@@ -128,10 +128,17 @@ test("a final flush waiting on a lock does not hold up stop()", async () => {
 	const id = await conductor.invoke(definition, {});
 	await started.promise;
 	const unlock = await lockRow(db, "_private_executions", id);
+	// The final flush gives up after 10 seconds; here after half a second
+	const realSetTimeout = globalThis.setTimeout;
+	vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+		fn: (...args: unknown[]) => void,
+		ms?: number,
+		...args: unknown[]
+	) => realSetTimeout(fn, ms === 10_000 ? 500 : ms, ...args)) as typeof setTimeout);
 	try {
 		finish.resolve();
 		await finished.promise;
-		// The final flush is cancelled after 10 seconds, then cleanup releases the lock
+		// The final flush is cancelled at its deadline, then cleanup releases the lock
 		expect(await within(orch.stop(), 15_000)).toBe("done");
 	} finally {
 		await unlock();
@@ -144,3 +151,61 @@ test("a final flush waiting on a lock does not hold up stop()", async () => {
 	`;
 	expect(row?.locked).toBe(false);
 });
+
+// Runs a handler that ignores ctx.signal and only returns when the test ends it
+async function runDeafHandler(pollIntervalMs: number) {
+	const db = await child();
+	const definition = defineTask({ name: "deaf" });
+	const conductor = Conductor.create({
+		pool: db.pool,
+		tasks: TaskSchemas.fromSchema([definition]),
+		context: {},
+	});
+	const started = new Deferred<void>();
+	const finish = new Deferred<void>();
+	const task = conductor.createTask({ name: "deaf" }, { invocable: true }, async () => {
+		started.resolve();
+		await finish.promise;
+	});
+	const orchestrator = Orchestrator.create({
+		conductor,
+		tasks: [task],
+		defaultWorker: { pollIntervalMs, flushIntervalMs: 50 },
+	});
+	await conductor.ensureInstalled();
+	const id = await conductor.invoke({ name: "deaf" }, {});
+	await orchestrator.start();
+	await started.promise;
+	return { conductor, orchestrator, id, finish };
+}
+
+test("an execution cancelled just before stop() does not hold it up", async () => {
+	// Only the poll that stopping sends can see the cancellation
+	const { conductor, orchestrator, id, finish } = await runDeafHandler(60_000);
+	try {
+		await conductor.cancel(id, { reason: "not needed" });
+		expect(await within(orchestrator.stop(), 5000)).toBe("done");
+		expect(await conductor.getExecution(id)).toMatchObject({
+			status: "cancelled",
+			error: "not needed",
+		});
+	} finally {
+		finish.resolve();
+		await orchestrator.stop();
+	}
+}, 30_000);
+
+test("an execution cancelled while stop() waits for it ends the wait", async () => {
+	const { conductor, orchestrator, id, finish } = await runDeafHandler(50);
+	try {
+		const stopping = orchestrator.stop();
+		// Without a cancellation, stop() waits for the handler
+		expect(await within(stopping, 500)).toBe("timeout");
+		await conductor.cancel(id);
+		expect(await within(stopping, 5000)).toBe("done");
+		expect((await conductor.getExecution(id))?.status).toBe("cancelled");
+	} finally {
+		finish.resolve();
+		await orchestrator.stop();
+	}
+}, 30_000);

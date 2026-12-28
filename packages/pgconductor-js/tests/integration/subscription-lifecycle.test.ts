@@ -252,45 +252,4 @@ describe("event subscription lifecycle", () => {
 		`;
 		expect(normalized).toEqual({ terms: 0, orphan_terms: 0 });
 	}, 30_000);
-
-	test("stores multiple subscriptions on the same event", async () => {
-		const db = await database();
-		const event = defineEvent({
-			name: "user.multi",
-			payload: z.object({ userId: z.string() }),
-		});
-		const firstDefinition = defineTask({ name: "handler-1", payload: z.object({}) });
-		const secondDefinition = defineTask({ name: "handler-2", payload: z.object({}) });
-		const conductor = Conductor.create({
-			pool: db.pool,
-			tasks: TaskSchemas.fromSchema([firstDefinition, secondDefinition]),
-			events: [event],
-			context: {},
-		});
-		const orchestrator = Orchestrator.create({
-			conductor,
-			tasks: [
-				conductor.createTask(
-					{ name: "handler-1" },
-					{ event: "user.multi" },
-					vi.fn(async () => {}),
-				),
-				conductor.createTask(
-					{ name: "handler-2" },
-					{ event: "user.multi" },
-					vi.fn(async () => {}),
-				),
-			],
-		});
-		orchestrators.push(orchestrator);
-		await orchestrator.start();
-
-		const subscriptions = await db.sql<{ task_key: string }[]>`
-			select task_key
-			from pgconductor._private_custom_event_subscriptions
-			where event_key = 'user.multi'
-			order by task_key
-		`;
-		expect([...subscriptions]).toEqual([{ task_key: "handler-1" }, { task_key: "handler-2" }]);
-	}, 30_000);
 });

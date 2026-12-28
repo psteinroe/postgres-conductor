@@ -70,8 +70,19 @@ jobs:
         run: pnpm exec oxfmt --check
 
   formal:
-    name: Formal Models
+    name: Formal Models (${{ matrix.name }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The three slow models get their own jobs; a new model runs in "others"
+        include:
+          - { name: cancellation 1/2, args: --shard 1/2 cancellation }
+          - { name: cancellation 2/2, args: --shard 2/2 cancellation }
+          - { name: claims 1/2, args: --shard 1/2 claims }
+          - { name: claims 2/2, args: --shard 2/2 claims }
+          - { name: orchestrators, args: orchestrators }
+          - { name: others, args: "--except cancellation,claims,orchestrators" }
     steps:
       - name: Checkout PR branch
         uses: actions/checkout@v4
@@ -89,7 +100,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Model check
-        run: bash ./formal/verify.sh
+        run: bash ./formal/verify.sh ${{ matrix.args }}
 
   formal-drift:
     name: Formal Model Drift
@@ -117,13 +128,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # A pinned release: a script piped from raw.githubusercontent.com fails whenever that host hiccups
       - name: Download actionlint
-        id: get_actionlint
-        run: bash <(curl https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
-        shell: bash
+        env:
+          VERSION: 1.7.7
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o /tmp/actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v${VERSION}/actionlint_${VERSION}_linux_amd64.tar.gz"
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
       - name: Check workflow files
-        run: ${{ steps.get_actionlint.outputs.executable }} -color
-        shell: bash
+        run: /tmp/actionlint -color
 
   lint:
     name: Lint
@@ -186,10 +200,10 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_DB: postgres
         options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
+          --health-cmd "pg_isready -h 127.0.0.1"
+          --health-interval 1s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 60
         ports:
           - 5432:5432
 
@@ -238,13 +252,14 @@ jobs:
         working-directory: packages/pgconductor-js
         run: pnpm run test:unit
 
-  integration-test:
-    name: Integration Test (Postgres ${{ matrix.pg }})
+  integration-shard:
+    name: Integration Shard (Postgres ${{ matrix.pg }}, ${{ matrix.shard }}/3)
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
         pg: [15, 16, 17]
+        shard: [1, 2, 3]
 
     services:
       postgres:
@@ -254,10 +269,10 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_DB: postgres
         options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
+          --health-cmd "pg_isready -h 127.0.0.1"
+          --health-interval 1s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 60
         ports:
           - 5432:5432
 
@@ -277,10 +292,34 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # Every test creates and drops a database, and nothing survives the job
+      - name: Turn off Postgres durability
+        run: |
+          docker exec "$POSTGRES" psql -U postgres \
+            -c "alter system set fsync = off" \
+            -c "alter system set full_page_writes = off" \
+            -c "alter system set synchronous_commit = off" \
+            -c "select pg_reload_conf()"
+        env:
+          POSTGRES: ${{ job.services.postgres.id }}
+
       - name: Integration Tests
         working-directory: packages/pgconductor-js
-        run: pnpm run test:integration
+        run: pnpm run test:integration --shard ${{ matrix.shard }}/3
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
 
-
+  # The ruleset of main requires these names, so resharding needs no ruleset change. always(),
+  # because a skipped job counts as passed: a failed or cancelled shard must fail this one
+  integration-test:
+    name: Integration Test (Postgres ${{ matrix.pg }})
+    if: always()
+    needs: integration-shard
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [15, 16, 17]
+    steps:
+      - name: Every shard passed
+        run: test "${{ needs.integration-shard.result }}" = success

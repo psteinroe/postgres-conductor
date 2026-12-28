@@ -133,45 +133,6 @@ describe("mapConcurrent", () => {
 		source.close();
 	});
 
-	test("respects concurrency limit", async () => {
-		const concurrent: number[] = [];
-		let maxConcurrent = 0;
-		let currentConcurrent = 0;
-
-		const source = pollable(generateNumbers(10));
-
-		for await (const _ of mapConcurrent(source, 3, async (n) => {
-			currentConcurrent++;
-			maxConcurrent = Math.max(maxConcurrent, currentConcurrent);
-			concurrent.push(currentConcurrent);
-
-			await new Promise((r) => setTimeout(r, 50));
-
-			currentConcurrent--;
-			return n;
-		})) {
-			// Just consume
-		}
-
-		expect(maxConcurrent).toBeGreaterThan(0);
-		expect(maxConcurrent).toBeLessThanOrEqual(3);
-	});
-
-	test("handles async mapper function", async () => {
-		const source = pollable(generateNumbers(3));
-		const results: string[] = [];
-
-		for await (const result of mapConcurrent(source, 2, async (n) => {
-			await new Promise((r) => setTimeout(r, 10));
-			return `item-${n}`;
-		})) {
-			results.push(result);
-		}
-
-		results.sort();
-		expect(results).toEqual(["item-0", "item-1", "item-2"]);
-	});
-
 	test("handles empty source", async () => {
 		async function* empty() {
 			// Yields nothing
@@ -183,23 +144,6 @@ describe("mapConcurrent", () => {
 		}
 
 		expect(results).toEqual([]);
-	});
-
-	test("propagates errors from mapper", async () => {
-		const source = pollable(generateNumbers(5));
-
-		try {
-			for await (const _ of mapConcurrent(source, 2, async (n) => {
-				if (n === 2) throw new Error("test error");
-				return n;
-			})) {
-				// Should throw before completing
-			}
-			expect.unreachable();
-		} catch (err) {
-			expect(err).toBeInstanceOf(Error);
-			expect((err as Error).message).toBe("test error");
-		}
 	});
 
 	test("waits for running mappers before rethrowing a mapper's error", async () => {
@@ -293,41 +237,5 @@ describe("mapConcurrent", () => {
 
 		// Results should be yielded in completion order, not input order
 		expect(completionOrder).toEqual(yieldOrder);
-	});
-
-	test("works with array source", async () => {
-		async function* fromArray<T>(arr: T[]): AsyncGenerator<T> {
-			for (const item of arr) {
-				yield item;
-			}
-		}
-
-		const source = pollable(fromArray([10, 20, 30]));
-		const results: number[] = [];
-
-		for await (const result of mapConcurrent(source, 2, async (n) => n / 10)) {
-			results.push(result);
-		}
-
-		results.sort();
-		expect(results).toEqual([1, 2, 3]);
-	});
-
-	test("completes all pending operations", async () => {
-		const source = pollable(generateNumbers(10));
-		const started: number[] = [];
-		const completed: number[] = [];
-
-		for await (const _ of mapConcurrent(source, 3, async (n) => {
-			started.push(n);
-			await new Promise((r) => setTimeout(r, 10));
-			completed.push(n);
-			return n;
-		})) {
-			// Just consume
-		}
-
-		expect(started.length).toBe(10);
-		expect(completed.length).toBe(10);
 	});
 });

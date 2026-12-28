@@ -283,7 +283,9 @@ async function migrationHarness(): Promise<MigrationHarness> {
 		const [lock] = await observer<{ locked: boolean }[]>`
 			select exists (
 				select 1 from pg_locks
-				where relation = 'pgconductor._private_orchestrators'::regclass
+				-- clones of one template have the same table oids, so a lock may be another database's
+				where database = (select oid from pg_database where datname = current_database())
+					and relation = 'pgconductor._private_orchestrators'::regclass
 					and mode = 'ShareLock' and granted
 			) as locked
 		`;
@@ -448,7 +450,7 @@ async function migrationHarness(): Promise<MigrationHarness> {
 			const [row] = await observer<{ blocked: boolean }[]>`
 				select exists (
 					select 1 from pg_stat_activity
-					where wait_event_type = 'Lock'
+					where datname = current_database() and wait_event_type = 'Lock'
 						and query like '%insert into pgconductor._private_orchestrators%'
 				) as blocked
 			`;

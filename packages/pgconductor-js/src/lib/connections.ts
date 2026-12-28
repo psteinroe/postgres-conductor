@@ -6,6 +6,8 @@ import type { Statement } from "./sql.js";
 import { statementTypes } from "./statement-types.js";
 
 export type RunStatement = <Rows>(statement: Statement<Rows>) => Promise<Rows>;
+/** Runs a text without parameters, which may hold many statements. */
+export type RunScript = (text: string) => Promise<unknown>;
 
 const CLOSE_TIMEOUT_MS = 1_000;
 const CONNECT_TIMEOUT_MS = 30_000;
@@ -157,14 +159,17 @@ export class Connections {
 	 * a caller's `client`: it would commit the caller's transaction.
 	 */
 	async transaction<T>(
-		run: (run: RunStatement, client: ClientBase) => Promise<T>,
+		run: (run: RunStatement, script: RunScript) => Promise<T>,
 		bounds?: Bounds,
 	): Promise<T> {
 		if ("client" in this.source) throw clientError();
 		return this.use(async (session) => {
 			await session.send({ text: "begin" });
 			try {
-				const result = await run((statement) => session.send(statement.toQuery()), session.client);
+				const result = await run(
+					(statement) => session.send(statement.toQuery()),
+					(text) => session.send({ text }),
+				);
 				await session.send({ text: "commit" });
 				return result;
 			} catch (error) {

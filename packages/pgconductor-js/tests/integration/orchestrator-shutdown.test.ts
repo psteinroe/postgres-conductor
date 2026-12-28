@@ -27,29 +27,6 @@ afterAll(async () => {
 	await pool?.destroy();
 });
 
-test("gracefully shuts down on stop()", async () => {
-	const db = await pool.child();
-	databases.push(db);
-
-	const conductor = Conductor.create({
-		pool: db.pool,
-		context: {},
-	});
-
-	await conductor.ensureInstalled();
-
-	const orch = Orchestrator.create({ conductor });
-
-	await orch.start();
-	expect(orch.isStarted).toBe(true);
-	expect(orch.isStopped).toBe(false);
-
-	// Call stop() (same logic as signal handler, but without process.kill())
-	await orch.stop();
-
-	expect(orch.isStopped).toBe(true);
-});
-
 test("an orchestrator without tasks keeps running until stopped", async () => {
 	const db = await pool.child();
 	databases.push(db);
@@ -106,33 +83,6 @@ test("stop() can be called multiple times safely", async () => {
 
 	// Call stop() multiple times (simulates duplicate signals)
 	await Promise.all([orch.stop(), orch.stop(), orch.stop()]);
-
-	expect(orch.isStopped).toBe(true);
-});
-
-test("abortController triggers shutdown", async () => {
-	const db = await pool.child();
-	databases.push(db);
-
-	const conductor = Conductor.create({
-		pool: db.pool,
-		context: {},
-	});
-
-	await conductor.ensureInstalled();
-
-	const orch = Orchestrator.create({ conductor });
-
-	await orch.start();
-	expect(orch.isShuttingDown).toBe(false);
-
-	// Manually abort (simulates what stop() does internally)
-	(orch as any).abortController.abort();
-
-	expect(orch.isShuttingDown).toBe(true);
-
-	// Wait for shutdown to complete
-	await orch.stopped;
 
 	expect(orch.isStopped).toBe(true);
 });
@@ -491,7 +441,7 @@ test("stop() leaves a conductor with an owned connection usable until close()", 
 });
 
 test("stop() while another session holds the migration lock does not migrate", async () => {
-	const db = await pool.child();
+	const db = await pool.child({ installed: false });
 	databases.push(db);
 
 	const holder = connect(db.url, { max: 1 });

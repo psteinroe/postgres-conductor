@@ -164,3 +164,20 @@ test("the type parsers an app sets for itself do not reach a conductor's results
 		for (const [oid, parser] of parsers) pg.types.setTypeParser(oid, parser);
 	}
 });
+
+test("fake time outlives the connection it was set on, which a cancelled statement closes", async () => {
+	const db = await databases.child();
+	await db.clock.set(new Date("2024-01-01T12:00:00Z"));
+	const [before] = await db.sql<{ pid: number }[]>`select pg_backend_pid() as pid`;
+	const connections = Connections.of(db.pool, options);
+	const cancelled = connections.run(sql`select pg_sleep(30)`, {
+		deadline: AbortSignal.timeout(100),
+	});
+	await expect(cancelled).rejects.toThrow("timeout");
+	const [after] = await db.sql<{ pid: number; year: number }[]>`
+		select pg_backend_pid() as pid,
+			extract(year from pgconductor._private_current_time())::int as year
+	`;
+	expect(after?.pid).not.toBe(before?.pid);
+	expect(after?.year).toBe(2024);
+});

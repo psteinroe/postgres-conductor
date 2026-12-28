@@ -20,21 +20,33 @@ export type TestClock = {
  */
 export function createTestClock(pool: Pool): TestClock {
 	let offsetMs = 0;
+	let current = "";
 
 	// the database clock keeps the offset, so database and worker time run on together
 	const setOffset = async (offset: Statement) => {
-		const { rows } = await pool.query<{ offset_ms: number }>({
+		const { rows } = await pool.query<{ current: string; offset_ms: number }>({
 			types: statementTypes,
 			...sql`
 			with o as materialized (select ${offset} as value)
 			select
-				set_config('pgconductor.fake_offset', coalesce(o.value::text, ''), false),
+				set_config('pgconductor.fake_offset', coalesce(o.value::text, ''), false) as current,
 				coalesce(extract(epoch from o.value) * 1000, 0)::float8 as offset_ms
 			from o
 		`.toQuery(),
 		});
+		current = rows[0]?.current || "";
 		// Date has millisecond precision; rounding up keeps now() from reading before the time set
 		offsetMs = Math.ceil(rows[0]?.offset_ms || 0);
+	};
+
+	// A connection is replaced after it broke, was idle for long or a statement on it was cancelled
+	const { onConnect } = pool.options;
+	pool.options.onConnect = async (client) => {
+		// It may return a promise, which its type does not say
+		await Promise.resolve(onConnect?.(client));
+		if (current) {
+			await client.query("select set_config('pgconductor.fake_offset', $1, false)", [current]);
+		}
 	};
 
 	return {

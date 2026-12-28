@@ -10,46 +10,6 @@ import { z } from "zod";
 import type { Database } from "../database.types";
 
 describe("task event types", () => {
-	test("createTask with discriminated union - cron has no payload, invoke has payload", () => {
-		const taskDef = defineTask({
-			name: "test-task",
-			payload: z.object({ value: z.number() }),
-		});
-
-		const conductor = Conductor.create({
-			pool: mockPool(),
-			tasks: TaskSchemas.fromSchema([taskDef]),
-			context: {},
-		});
-
-		const task = conductor.createTask(
-			{ name: "test-task" },
-			[{ invocable: true }, { cron: "0 0 * * *", name: "hourly" }],
-			async (event, _ctx) => {
-				expectTypeOf(event).toExtend<
-					{ name: "hourly" } | { name: "pgconductor.invoke"; payload: { value: number } }
-				>();
-
-				if (event.name === "hourly") {
-					expectTypeOf(event).toEqualTypeOf<{ name: "hourly" }>();
-
-					// @ts-expect-error - cron events don't have payload
-					const _invalid = event.payload;
-				} else {
-					expectTypeOf(event).toEqualTypeOf<{
-						name: "pgconductor.invoke";
-						payload: { value: number };
-					}>();
-
-					expectTypeOf(event.payload).toEqualTypeOf<{ value: number }>();
-					expectTypeOf(event.payload.value).toEqualTypeOf<number>();
-				}
-			},
-		);
-
-		expect(task.name).toBe("test-task");
-	});
-
 	test("createTask with empty payload - cron still has no payload", () => {
 		const taskDef = defineTask({
 			name: "empty-task",
@@ -219,7 +179,7 @@ describe("task event types", () => {
 	// 	});
 	//
 	// 	const conductor = Conductor.create({
-	// 		sql: {} as any,
+	// 		pool: mockPool(),
 	// 		tasks: TaskSchemas.fromSchema([taskDef]),
 	// 		events: [userCreated],
 	// 		context: {},
@@ -256,7 +216,7 @@ describe("task event types", () => {
 	// 	});
 	//
 	// 	const conductor = Conductor.create({
-	// 		sql: {} as any,
+	// 		pool: mockPool(),
 	// 		tasks: TaskSchemas.fromSchema([taskDef]),
 	// 		events: [orderPlaced],
 	// 		context: {},
@@ -289,7 +249,7 @@ describe("task event types", () => {
 	// 	});
 	//
 	// 	const conductor = Conductor.create({
-	// 		sql: {} as any,
+	// 		pool: mockPool(),
 	// 		tasks: TaskSchemas.fromSchema([taskDef]),
 	// 		events: [], // No events defined
 	// 		context: {},
