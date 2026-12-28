@@ -55,7 +55,7 @@
 		"test": "vitest run",
 		"test:unit": "vitest run --project unit",
 		"test:integration": "vitest run --project integration",
-		"typecheck": "tsc --noEmit",
+		"typecheck": "tsrs --noEmit",
 		"perf": "tsx perf/run.ts"
 	},
 	"devDependencies": {
@@ -65,6 +65,7 @@
 		"@types/node": "catalog:",
 		"everystate": "catalog:",
 		"expect-type": "catalog:",
+		"tsrs": "catalog:",
 		"tsx": "catalog:",
 		"typescript": "catalog:",
 		"vite": "catalog:",

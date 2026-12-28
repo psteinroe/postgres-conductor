@@ -9,7 +9,7 @@ import { TaskSchemas } from "../../src/schemas";
 import { Deferred } from "../../src/lib/deferred";
 import { DefaultLogger } from "../../src/lib/logger";
 import { MigrationStore } from "../../src/migration-store";
-import type { GetExecutionsArgs } from "../../src/query-builder";
+import { QueryBuilder, type GetExecutionsArgs } from "../../src/query-builder";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { waitForCondition } from "../test-utils";
 
@@ -343,6 +343,122 @@ test("a claim by an owner that recovery already deleted claims nothing", async (
 	});
 	expect(claim.executions).toEqual([]);
 });
+
+// Whether one claim statement made its transaction a write (a row lock does)
+async function claimWrites(sql: Sql, args: GetExecutionsArgs) {
+	const tx = await sql.reserve();
+	try {
+		await tx`begin`;
+		const [claim] = await new QueryBuilder(tx).buildGetExecutions(args);
+		const [row] = await tx<{ writes: boolean }[]>`
+			select pg_current_xact_id_if_assigned() is not null as writes
+		`;
+		await tx`commit`;
+		return { claim, writes: row?.writes };
+	} finally {
+		tx.release();
+	}
+}
+
+for (const concurrency of [undefined, 5]) {
+	const limits = concurrency ? "with" : "without";
+
+	test(`a poll writes only when it claims or releases something, ${limits} limits`, async () => {
+		const { db, sql, def, conductor, lockedBy } = await setup("read-only-poll");
+		await db.client.registerWorker({
+			queueName: "default",
+			taskSpecs: [{ key: "read-only-poll", queue: "default", maxAttempts: 3, concurrency }],
+			cronSchedules: [],
+			eventSubscriptions: [],
+		});
+		const orchestratorId = await db.registerOrchestrator();
+		let generation = 0;
+		const poll = (args: Partial<GetExecutionsArgs> = {}) =>
+			claimWrites(sql, {
+				orchestratorId,
+				queueName: "default",
+				batchSize: 5,
+				taskKeys: ["read-only-poll"],
+				held: { ids: [], generation: ++generation },
+				...args,
+			});
+
+		await conductor.invoke(def, {}, { run_at: new Date(Date.now() + 3_600_000) });
+		expect(await poll()).toMatchObject({ claim: { executions: [] }, writes: false });
+		// Nor does one that looks up the next due row, before a long wait
+		const lookup = await poll({ dueWithinMs: 7_200_000 });
+		expect(lookup.writes).toBe(false);
+		expect(lookup.claim.due_in_ms).toBeGreaterThan(3_000_000);
+		expect(lookup.claim.due_in_ms).toBeLessThanOrEqual(3_600_000);
+
+		await conductor.invoke(def, {});
+		const claimed = await poll();
+		const execution = claimed.claim.executions[0];
+		if (!execution) throw new Error("nothing claimed");
+		expect(claimed.writes).toBe(true);
+
+		// A poll that only reads still delivers signals, delayed ones that came due included
+		await conductor.signal(execution.id, { name: "now", id: "1" });
+		const at = new Date(Date.now() + 300);
+		await conductor.signal(execution.id, { name: "later", id: "2" }, { at });
+		const held = { ids: [execution.id], generation: ++generation };
+		const running = [
+			{ execution_id: execution.id, claim_token: execution.claim_token, after_seq: 0 },
+		];
+		await waitForCondition(async () => {
+			const { claim, writes } = await poll({ held, running });
+			expect(writes).toBe(false);
+			return claim.signals.map(({ name }) => name).join() === "now,later";
+		});
+
+		// The worker does not hold it: nothing to claim, but a claim to release
+		expect(await poll({ batchSize: 0, taskKeys: [] })).toMatchObject({ writes: true });
+		expect(await lockedBy(execution.id)).toBeNull();
+	});
+
+	// Recovery locks the owner row, then executions. A claim that locked them the other way round
+	// deadlocked with it, and the dead orchestrators stayed registered.
+	test(`a claim waiting for a recovery of its owner locks no execution, ${limits} limits`, async () => {
+		const { db, sql, def, conductor, lockedBy } = await setup("owner-first");
+		await db.client.registerWorker({
+			queueName: "default",
+			taskSpecs: [{ key: "owner-first", queue: "default", maxAttempts: 3, concurrency }],
+			cronSchedules: [],
+			eventSubscriptions: [],
+		});
+		const id = await conductor.invoke(def, {});
+		const orchestratorId = await db.registerOrchestrator();
+		const race = async (end: "commit" | "rollback") => {
+			const recovery = await sql.reserve();
+			await recovery`begin`;
+			await recovery`select pgconductor._private_remove_orchestrators(p_id := ${orchestratorId}::uuid)`;
+			const claim = conductor.db.getExecutions({
+				orchestratorId,
+				queueName: "default",
+				batchSize: 1,
+				taskKeys: ["owner-first"],
+			});
+			await waitForCondition(async () => {
+				const [row] = await sql<{ waiting: number }[]>`
+					select count(*)::int as waiting from pg_stat_activity
+					where datname = current_database() and wait_event_type = 'Lock'
+				`;
+				return row?.waiting === 1;
+			});
+			const free = await sql`
+				select id from pgconductor._private_executions where id = ${id}::uuid for update skip locked
+			`;
+			await (end === "commit" ? recovery`commit` : recovery`rollback`);
+			recovery.release();
+			return { free: free.length, claimed: (await claim).executions.length };
+		};
+
+		expect(await race("rollback")).toEqual({ free: 1, claimed: 1 });
+		await sql`update pgconductor._private_executions set locked_by = null, locked_at = null`;
+		expect(await race("commit")).toEqual({ free: 1, claimed: 0 });
+		expect(await lockedBy(id)).toBeNull();
+	});
+}
 
 test("an orchestrator recovered as stale still learns it after one lost heartbeat response", async () => {
 	const { db, sql, conductor } = await setup("recovered");

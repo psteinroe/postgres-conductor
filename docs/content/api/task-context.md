@@ -290,6 +290,7 @@ const result = await ctx.invokeAndWait(
   options?: {
     timeout?: DurationInput, // milliseconds, or a string such as "30s"
     group?: string,
+    priority?: number, // defaults to the priority of this execution
     metadata?: Metadata | ((metadata: Metadata | undefined) => Metadata),
   }
 ): Promise<TResult> // inferred from the task's return type
@@ -326,6 +327,8 @@ const parent = conductor.createTask(
   `invokeAndWait()` does not see it. Use `ctx.invoke()` and
   [`ctx.waitForResult()`](#ctxwaitforresult) to handle a failed child as a value
 - The child inherits `ctx.metadata` unless `metadata` overrides it for that child
+- The child runs at this execution's [priority](../task-execution/priority.md#child-priority)
+  unless `priority` sets its own
 
 ## ctx.invoke()
 

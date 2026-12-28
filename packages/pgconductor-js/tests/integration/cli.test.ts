@@ -16,7 +16,7 @@ afterAll(async () => {
 });
 
 test("generates types for tables named like Object.prototype properties", async () => {
-	const db = await pool.child();
+	const db = await pool.child({ installed: false });
 	await db.sql.unsafe(`
 		create table public."constructor" (id int4 not null);
 		create table public."__proto__" (name text);

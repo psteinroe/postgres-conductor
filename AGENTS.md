@@ -26,6 +26,7 @@ pgconductor/
         │   ├── task-definition.ts    # Standard Schema / type-only task definitions (payload, returns, state, signals)
         │   ├── reads.ts              # Execution, listener and event reads of Conductor and TaskContext
         │   ├── task-context.ts       # Context API (step, sleep, invoke, invokeAndWait, waitForResult, waitForEvent, waitForAny, onSignal)
+        │   ├── step-reader.ts        # Reads an attempt's saved steps, ahead while it replays
         │   ├── signal-inbox.ts       # In-process delivery of signals to ctx.onSignal handlers
         │   ├── permanent-error.ts    # PermanentError: fails an execution without retries
         │   ├── middleware.ts         # Per-attempt middleware types
@@ -54,7 +55,7 @@ Use `just` for all project commands (defined in `justfile`):
 
 ```bash
 just build-migrations              # Rebuild src/generated/sql.ts from migrations
-just lint                          # oxlint + typecheck
+just lint                          # type-aware oxlint + typecheck, both on tsrs
 just format                        # oxfmt
 just verify                        # model-check the TLA+ models in formal/
 ```
@@ -72,7 +73,11 @@ pnpm vitest run tests/integration/<file>       # One file
 
 `vitest.config.ts` has a `unit` and an `integration` project. The integration project's global setup starts one Postgres container (or uses `DATABASE_URL`) and provides its URL to every test file; `TestDatabasePool.create()` reads it with `inject("databaseUrl")`. Files run in parallel on 2 workers, each test in its own database.
 
+The global setup also installs the schema once into a template database, which `pool.child()` clones, so a test's database has the latest schema from the start and `ensureInstalled()` finds nothing to do. Tests of installing or migrating, or that need a database without the schema, use `pool.child({ installed: false })`. The container runs without durability (`fsync=off`); a server given by `DATABASE_URL` keeps its settings, and the template is dropped from it at the end.
+
 `tests/integration/testing.test.ts` imports `pgconductor-js` and `pgconductor-js/testing` like a consumer (aliased to `src/` in `vitest.config.ts` and `tsconfig.json`) and reads `DATABASE_URL`, which the global setup also sets. `scripts/check-package.sh` runs it against the packed tarball, so it may only use the public API.
+
+CI splits the integration tests of each Postgres version into 3 shards (`--shard`); the `Integration Test (Postgres …)` jobs, which the ruleset of main requires, pass when every shard did.
 
 **Unit Tests** (`tests/unit/`)
 - Test utilities and type-level APIs in isolation (no database required)
@@ -97,7 +102,7 @@ afterAll(async () => {
 });
 
 test("example", async () => {
-  const db = await pool.child();  // Isolated database
+  const db = await pool.child();  // Isolated database with the schema installed
 
   const conductor = Conductor.create({
     sql: db.sql,
@@ -113,14 +118,12 @@ test("example", async () => {
 
   const orchestrator = Orchestrator.create({ conductor, tasks: [task] });
 
-  // Initialize schema before invoking tasks
-  await conductor.ensureInstalled();
   await conductor.invoke({ name: "example-task" }, {});
   await orchestrator.drain();
 });
 ```
 
-**Important**: Integration tests must call `await conductor.ensureInstalled()` before invoking tasks. Without this, `conductor.invoke()` will fail with "schema pgconductor does not exist".
+**Important**: With `pool.child({ installed: false })`, call `await conductor.ensureInstalled()` before invoking tasks. Without this, `conductor.invoke()` will fail with "schema pgconductor does not exist".
 
 ### Modifying Migrations
 
@@ -153,7 +156,7 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 - Claims only tasks inside their time window (`WindowChecker`, also used by checkpoints); a window whose start is after its end spans midnight
 - Executes tasks with concurrency control (via `mapConcurrent`). A claim takes at most one execution per free slot, or a whole batch per free slot when every task of the queue (the maintenance task aside) is batched, so a mixed queue never holds executions of unbatched tasks it cannot run
 - `fetchBatchSize` defaults to the worker's `concurrency` and `flushBatchSize` to `concurrency`, at least 10, so a statement claims or settles many executions
-- Batches and flushes results back to the database, adapting to the backlog: while claims come back full, a flush runs when `flushBatchSize` results wait or `flushIntervalMs` after the first. After a claim comes back short (`eagerFlush`: nothing more is ready), buffered results flush at once (`flushNow`) and each later result flushes as it arrives unless a flush is running, whose successor takes what arrived meanwhile; settling then unblocks concurrency limits, waiting parents and drains. Flushes run one at a time, so the final flush follows every earlier one; it retries with its own 10s deadline, since the worker signal is already aborted on stop, and a result it cannot settle rejects the worker's `stopped`. The deadline starts when the pipeline ends and cancels the settlement statements of the final flush and of one still in flight (`deadline` of `returnExecutions`), so a settlement waiting on a lock cannot hold up the stop
+- Batches and flushes results back to the database, adapting to the backlog: while claims come back full, a flush runs when `flushBatchSize` results wait, when none arrived for 200ms (`MIN_FLUSH_QUIET_MS`; a tenth of `flushIntervalMs` if longer), so results of slow handlers do not wait for a batch that fills slowly, or `flushIntervalMs` after the first. After a claim comes back short (`eagerFlush`: nothing more is ready), buffered results flush at once (`flushNow`) and each later result flushes as it arrives unless a flush is running, whose successor takes what arrived meanwhile; settling then unblocks concurrency limits, waiting parents and drains. Flushes run one at a time, so the final flush follows every earlier one; it retries with its own 10s deadline, since the worker signal is already aborted on stop, and a result it cannot settle rejects the worker's `stopped`. The deadline starts when the pipeline ends and cancels the settlement statements of the final flush and of one still in flight (`deadline` of `returnExecutions`), so a settlement waiting on a lock cannot hold up the stop
 - Each attempt races the handler, and then the draining of its signals, against an abort promise that resolves with `{ abort: reason }`. Abort reasons (`TaskAbortReasons`) are read only from the attempt's abort controller, never from handler or middleware output
 - Claiming returns each execution's undelivered signals, which prime its `SignalInbox` before the handler runs
 - The claim statement also reads the cancellation flag and newer undelivered signals of the worker's running executions (`running` in `getExecutions`), aborts cancelled ones and hands signals to their `SignalInbox`. While all slots are busy the worker still runs it every `pollIntervalMs` (counted from the last claim statement, which reads them too), with a batch size of 0, as long as an execution runs. Batch members are polled too and share the batch's controller; cancelling one releases the others without spending their attempt. A drain stops claiming after a claim that finds nothing while the worker holds nothing and nothing settled since the claim was sent; while it holds executions, it waits for a settlement (which can free a concurrency limit or wake a parent) and claims again. After that last empty claim the worker keeps these zero-sized polls until its pipeline ends, then joins the fetch loop before resetting
@@ -208,6 +211,7 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 
 **DatabaseClient** (`database-client.ts`)
 - All database access goes through this interface
+- `openPool()` opens every pool made from `connectionString`: postgres.js 3 keeps `max` from the URL or `PGMAX` a string, which gives one connection, so it converts it
 - Queries are built in `query-builder.ts` or call SQL functions from the migration
 - Example: `db.getExecutions()`, `db.returnExecutions()`, `db.invoke()`
 
@@ -217,7 +221,7 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 
 - Claiming (`buildGetExecutions`) and settlement (`buildReturnExecutions`) are single statements in `query-builder.ts`
 - A claim reads one queue, whose name is inlined as a literal (`queueLiteral()`) for the same reason as in settlement: a cached plan then covers one partition
-- Settlement settles executions of one queue (`returnExecutions` takes the worker's `queueName`) and narrows every reference to the executions table to its partition. The queue is inlined as a literal, because a cached generic plan prunes partitions only by constants: each queue gets its own prepared statement, planned once per connection, whatever the number of queues. Reads of executions in other queues (waiting parents) run in functions called only when a settled execution has a parent: `_private_complete_children()` wakes the parents of completed children and returns the children no parent waits on, `_private_fail_waiting_parents()` fails waiting ancestors. Their statements reach every partition, so they force generic plans, made once per connection, and look rows up by arrays of ids to stay on indexes. They read with fresh snapshots, so they come first in `writes`. A new reference to executions in settlement must be narrowed to the queue or go into such a function
+- Settlement settles executions of one queue (`returnExecutions` takes the worker's `queueName`) and narrows every reference to the executions table to its partition. The queue is inlined as a literal, because a cached generic plan prunes partitions only by constants: each queue gets its own prepared statement, planned once per connection, whatever the number of queues. Reads of executions in other queues (waiting parents) run in functions called only when a settled execution has a parent: `_private_complete_children()` wakes the parents of completed children and returns the children no parent waits on, `_private_fail_waiting_parents()` fails waiting ancestors. Their statements reach every partition, so they force generic plans, made once per connection, and look rows up by arrays of ids to stay on indexes. `_private_lock_notifying()` and `_private_notified_executions()` do the same, with sequential scans off, so a plan made while the tables were small stays on indexes as they grow; the latter is plpgsql, because Postgres before 18 plans a sql function on every call, and `stable`, because a volatile one would see rows committed after its caller's snapshot. The first two read with fresh snapshots, so they come first in `writes`. A new reference to executions in settlement must be narrowed to the queue or go into such a function
 - SQL functions in the migration: `invoke()`, `invoke_batch()`, `cancel_execution()`, `_private_signal_settled()`, `signal_execution()`, `signal_execution_by_key()`, `signal_with_start()`, `emit_event()`, `drop_queue()`, `_private_register_worker()`, `_private_current_time()`, `_private_portable_uuidv7()`, ...
 
 ### Key Design Patterns
@@ -233,6 +237,8 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 - If exists, returns cached result
 - If not, executes fn and saves result
 - Claims return `has_steps` (whether the execution has any saved step). Without any, `ctx.step()` skips the read for keys the attempt has not saved yet; a key another writer stored meanwhile still wins, because `saveStep` returns the stored result on conflict. `ctx.invoke()` skips it too, because `startExecution` reads the step again under the row lock. `has_steps` comes from the claim's snapshot and can be stale, so a method whose write does not recheck the step (`invokeAndWait()`, `sleep()`) must read it
+- `TaskContext` reads steps through `StepReader.load()` (`step-reader.ts`), one per attempt. The first 10 steps an attempt finds are read one by one. Then it lists the keys and stored sizes of the steps saved after the last one (`buildListSteps`, up to 2000) and reads those in pages by primary key (`buildLoadSteps`) as the handler asks for them. Listing scans the execution's whole history, so it is refused for more than 500 steps per step found since the last list. A page grows to 4 times what was used of the last one; at most 256 KB of json text is held for steps not asked for, and results over 64 KB are read when asked for. If listing or a page fails, the attempt reads its steps one by one
+- The reader answers from memory only with results it read. A key it does not have is always read from the database, never answered from `has_steps` or the list: other writers store steps during an attempt, and `invokeAndWait()` and `sleep()` do not recheck. A key whose stored value can change must not be read through it
 - A saved result is never recomputed. A step is at least once around `fn`: an attempt that ends after `fn`'s side effect but before the save runs `fn` again, so docs recommend idempotency keys for external side effects
 - Handlers replay from the start on every retry and resume; only memoized operations are skipped
 
@@ -247,9 +253,10 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 - Writes from a running execution that start or signal another one are replay-safe by memoizing in the same statement: `startExecution` (`ctx.invoke()`), `signalWithStartStep` (`ctx.signalWithStart()`) and `_private_schedule_next_occurrence` (the next cron occurrence, stored under the `pgconductor.next-occurrence` step) lock the claimed row, return or skip when the step key is stored, and otherwise write and store it
 - Each worker tracks the claim token of every execution it holds (claimed and not yet settled) and removes an entry only for the token of the attempt that settled or suspended, so a late acknowledgement of an earlier attempt cannot drop a newer claim
 - A claim whose response was lost is released by the worker's next claim: the claim statement releases rows of its queue locked by its orchestrator that the worker does not hold (`held` in `getExecutions`) and that an earlier claim statement claimed. Every claim statement carries the worker's next `generation` and stores it in `claim_generation` of the rows it claims; it releases only rows with a lower one. A claim statement the worker gave up on (a connection error) may still commit after later ones, with the held list it was sent with, so without the generation it would release an execution the worker claimed since and still runs. The counter lives on the `Worker`, which an orchestrator keeps for its lifetime
-- A claim locks its owner row (`for key share`) and claims nothing when the row is gone. `_private_remove_orchestrators()` deletes owners first, which waits for claims in flight, and releases their executions in a second statement whose snapshot includes those claims. Direct `getExecutions` callers need a registered orchestrator (`registerOrchestrator`; tests use `db.registerOrchestrator()`)
+- A claim locks its owner row (`for key share`) and claims nothing when the row is gone. It takes the lock only when its snapshot has an execution to claim or release, so an idle poll writes nothing (no transaction id, no WAL), and before it locks any execution, the order `_private_remove_orchestrators()` uses: a claim that waits for its owner row while holding executions deadlocks with a recovery. Every write of the statement needs the row of `claim_clock`, which is empty without the lock, so what a poll reads without claiming (signals of running executions, `due_in_ms`) takes the time from `clock`. `_private_remove_orchestrators()` deletes owners first, which waits for claims in flight, and releases their executions in a second statement whose snapshot includes those claims. Direct `getExecutions` callers need a registered orchestrator (`registerOrchestrator`; tests use `db.registerOrchestrator()`)
 - `query()` retries by calling its callback again; build the query inside the callback, because a postgres.js query only runs once
-- `QueryMethodOptions.deadline` bounds a statement: when it aborts, `query()` rejects with its reason at once and cancels the statement if the callback returned a postgres.js query (return it as is, not from an `async` callback), and does not retry. `signal` alone only ends retries and never cancels a running statement
+- `QueryMethodOptions.deadline` bounds a statement: when it aborts, `query()` rejects with its reason at once and cancels the statement if the callback returned a postgres.js query (return it as is, not from an `async` callback), and does not retry. A cancel request that arrives after its statement ended hits the connection's next one, so `getExecutionResult()`, which `conductor.waitForResult()` polls often, cancels only a read still running a second later (`cancelAfterMs`). `signal` alone only ends retries and never cancels a running statement
+- Retries back off to at most 5s plus jitter, so a flush that failed through an outage does not hold up its worker long after it; the number of connections, and postgres.js's own backoff per connection, bound what replicas send to a database that is starting
 
 **Middleware**
 - `Conductor.create({ middleware })` wraps every attempt of non-batch, non-internal tasks in `worker.ts`
@@ -285,6 +292,7 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 
 **Migrations**
 - `SchemaManager.ensureLatest()` applies each missing migration in its own transaction under the `pgconductor:migrations` advisory lock. Migration 0 creates the ledger (`schema_migrations`), so it is repeatable and its ledger row is inserted `on conflict do nothing`; later migrations check the ledger under the lock
+- A process that finds the lock busy waits (100 ms, doubling up to 2 s, from 100 ms again after progress) and reads the installed version before it tries the lock again. The read needs no lock, so processes starting together do not find it busy because of each other, and one that meanwhile became older than the database refuses to start
 - A database newer than the code makes `conductor.ensureInstalled()` throw and an orchestrator refuse to start
 - A breaking migration (`--!breaking`) signals older orchestrators to shut down and waits until none is registered (at most 4h). It signals them on every poll of the wait (`sweepOrchestrators`), so an older orchestrator that registers meanwhile (restarted by its platform) is signalled too. `SchemaManager` logs through the conductor's logger. Its transaction then locks `_private_orchestrators` in share mode and is admitted only if still none is registered, so an older orchestrator registering concurrently waits for the commit, and `registerOrchestrator` then reports `newer_migration_detected`
 
@@ -308,6 +316,10 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 - The unique index on `(task_key, dedupe_key, queue)` covers only rows with `singleton_on is null`, so its conflict targets and lookups by `dedupe_key` need `singleton_on is null` to use it
 - A held `dedupe_key` never starts a second execution: an ordinary `invoke()` updates the payload and options of the execution holding it, and returns a claimed one as it is. `ctx.invoke()` (`startExecution`) changes nothing in any state
 - Throttled and debounced rows set `singleton_on` to their slot and are unique per `(task_key, singleton_on, dedupe_key, queue)` while non-terminal. Ordinary invokes never update them
+
+**Priority**
+- A child of `ctx.invokeAndWait()` gets its parent's priority on any queue, unless `priority` sets its own (`inserted_children` in settlement); `ctx.invoke()` children default to `0`
+- A child and a woken parent get `run_at = now`, so they queue behind older ready work of their priority. Backdating `run_at` to keep the workflow's place inflates `oldest_ready_age` and makes bursts of workflows finish later at the default poll interval: the last chains run alone, one poll per transition
 
 **Execution Metadata**
 - `metadata jsonb` on `_private_executions` follows the same paths as `trace_context`: event → triggered executions, parent → child, terminal failure → dead-letter delivery, cron occurrence → next occurrence; `trace_context` also goes to signals (see Signals)
@@ -457,7 +469,7 @@ Cron scheduling and time windows (worker fetch filtering, `ctx.step()` and `ctx.
 
 ## Development Environment
 
-This project uses Node (LTS), pnpm for package management and Vitest for tests. The package builds with plain `tsc` (`tsconfig.build.json`, NodeNext), so relative imports in `src/` and `cli/` need a `.js` extension; `scripts/check-package.sh` packs the package and checks it from a Node consumer. Scripts that run TypeScript directly (`pnpm perf`, subprocess tests) use `tsx`, because the source uses parameter properties that Node's type stripping does not support.
+This project uses Node (LTS), pnpm for package management and Vitest for tests. `pnpm typecheck` and type-aware oxlint run on tsrs, the Rust port of the TypeScript checker (oxlint finds its `tsrs-lint` binary by itself); keep the `tsrs` and `typescript` versions in the catalog on the same TypeScript minor. The package builds with plain `tsc` (`tsconfig.build.json`, NodeNext), so relative imports in `src/` and `cli/` need a `.js` extension; `scripts/check-package.sh` packs the package and checks it from a Node consumer. Scripts that run TypeScript directly (`pnpm perf`, subprocess tests) use `tsx`, because the source uses parameter properties that Node's type stripping does not support.
 
 ### Code Quality
 
