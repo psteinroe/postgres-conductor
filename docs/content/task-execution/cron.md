@@ -17,7 +17,7 @@ const dailyReport = conductor.createTask(
 );
 ```
 
-Cron expressions are evaluated in UTC, regardless of the timezone of the worker process.
+Cron expressions are evaluated in UTC, regardless of the timezone of the worker process. The name of a schedule cannot contain `::`.
 
 The orchestrator schedules the next execution when an execution starts, before its handler runs, so a failing or retrying execution does not stop the schedule. It does so once per execution: a retried attempt keeps the next execution the first attempt scheduled.
 
