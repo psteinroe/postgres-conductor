@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vite
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import type { JsonValue } from "../../src/database-client";
+import { defineEvent } from "../../src/event-definition";
 import { Orchestrator } from "../../src/orchestrator";
 import { defineTask } from "../../src/task-definition";
 import type { TaskContext } from "../../src/task-context";
@@ -988,4 +989,68 @@ describe("orchestrator cleanup", () => {
 		await orchestrator.start();
 		await orchestrator.stop();
 	});
+});
+
+describe("an attempt that ends after the next one started", () => {
+	test("leaves the newer attempt cancellable and its signals delivered", async () => {
+		const db = await child();
+		const resume = defineEvent({ name: "resume", payload: z.object({}) });
+		const conductor = Conductor.create({
+			pool: db.pool,
+			tasks: TaskSchemas.fromSchema([sessionDefinition]),
+			events: [resume],
+			context: {},
+		});
+		const slowStep = new Deferred<void>();
+		const slowStepEnded = new Deferred<void>();
+		const secondStarted = new Deferred<void>();
+		const signalled = new Deferred<void>();
+		let attempts = 0;
+		const task = conductor.createTask(
+			{ name: "session" },
+			{ invocable: true },
+			async (_event, ctx) => {
+				if (++attempts === 1) {
+					// The wait releases the claim while the step still runs
+					await Promise.all([
+						ctx.step("slow", async () => {
+							await slowStep.promise;
+							slowStepEnded.resolve();
+						}),
+						ctx.waitForEvent("wait", { event: resume }),
+					]);
+				}
+				ctx.onSignal("ping", () => signalled.resolve());
+				secondStarted.resolve();
+				await new Promise((_, reject) => ctx.signal.addEventListener("abort", reject));
+			},
+		);
+		const orchestrator = Orchestrator.create({
+			conductor,
+			tasks: [task],
+			defaultWorker: { concurrency: 2, pollIntervalMs: 50, flushIntervalMs: 50 },
+		});
+		await orchestrator.start();
+		try {
+			const id = await conductor.invoke({ name: "session" }, {});
+			await waitForCondition(async () => {
+				const execution = await conductor.getExecution(id);
+				return execution?.waitingStepKey === "wait";
+			});
+			await conductor.emit("resume", {});
+			await secondStarted.promise;
+			slowStep.resolve();
+			await slowStepEnded.promise;
+			// The first attempt saves nothing any more and ends
+			await sleep(300);
+
+			await conductor.signal(id, { name: "ping", id: "p1" });
+			expect(await within(signalled.promise, 5000)).toBe("done");
+			await conductor.cancel(id);
+			await waitForCondition(async () => (await row(db, id))?.failed === true, 5000);
+		} finally {
+			slowStep.resolve();
+			await orchestrator.stop();
+		}
+	}, 30000);
 });

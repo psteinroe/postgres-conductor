@@ -755,6 +755,11 @@ export class Worker<
 	 * @param task - The task to execute
 	 * @param exec - The execution details
 	 */
+	// A suspended attempt gave up its claim before it ended, so a newer attempt may run by now
+	private untrack({ id, claim_token }: Execution): void {
+		if (this._running.get(id)?.claimToken === claim_token) this._running.delete(id);
+	}
+
 	private async executeSingleTask(
 		task: AnyTask,
 		exec: Execution,
@@ -1005,8 +1010,9 @@ export class Worker<
 			} as const;
 		} finally {
 			// Steps and a signal handler still running when a sibling hung up or threw end with the
-			// attempt, unless the worker aborted it, so the next attempt never runs beside them. Steps
-			// save their results before the attempt settles. A hung-up or failed attempt leaves
+			// attempt, unless the worker aborted it. Steps save their results before the attempt
+			// settles, but one that suspended gave up its claim: the next attempt may already run beside
+			// them. A hung-up or failed attempt leaves
 			// undelivered signals for the next one.
 			const reason = taskAbortController.signal.reason?.reason;
 			if (reason !== "timed-out" && reason !== "cancelled" && reason !== "signal-failed") {
@@ -1017,7 +1023,7 @@ export class Worker<
 			}
 			void signals.close({ drain: false });
 			clearTimeout(timeout);
-			this._running.delete(exec.id);
+			this.untrack(exec);
 		}
 	}
 
@@ -1212,7 +1218,7 @@ export class Worker<
 			}));
 		} finally {
 			clearTimeout(timeout);
-			for (const exec of executions) this._running.delete(exec.id);
+			for (const exec of executions) this.untrack(exec);
 		}
 	}
 
