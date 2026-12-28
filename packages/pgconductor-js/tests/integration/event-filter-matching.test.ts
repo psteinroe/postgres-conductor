@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
+import postgres from "postgres";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { defineEvent } from "../../src/event-definition";
@@ -7,7 +8,9 @@ import {
 	compileListens,
 	type EventFilter,
 } from "../../src/event-trigger-validation";
+import { MigrationStore } from "../../src/migration-store";
 import { QueryBuilder } from "../../src/query-builder";
+import { SchemaManager } from "../../src/schema-manager";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 
 type Scalar = string | number | boolean | null;
@@ -256,4 +259,40 @@ describe("matching events to filters", () => {
 			expect(triggered.map((row) => row.delivery).toSorted()).toEqual(expected);
 		});
 	});
+
+	test("the migration gives up on a held lock, and filters from before it still match", async () => {
+		const migration = 11;
+		db = await pool.child({ installed: false });
+		const store = new MigrationStore();
+		const migrate = async (version: number) => {
+			const found = store.getMigration(version);
+			if (!found) throw new Error(`no migration ${version}`);
+			return db.client.applyMigration(found);
+		};
+		for (let version = 0; version < migration; version++) await migrate(version);
+		orchestratorId = await db.registerOrchestrator();
+		await subscribe(
+			[],
+			[
+				{ tenant: ["v0"], orderId: [1] },
+				{ tenant: ["v0"], orderId: [2] },
+			],
+		);
+
+		const other = postgres(db.url, { max: 1 });
+		await other.begin(async (tx) => {
+			await tx`select 1 from pgconductor._private_event_filter_terms`;
+			expect(await migrate(migration)).toBe("busy");
+		});
+		await other.end();
+		expect(await migrate(migration)).toBe("applied");
+		await new SchemaManager(db.client).ensureLatest(new AbortController().signal);
+
+		const eventIds = await emit([{ tenant: "v0", orderId: 1 }]);
+		const [event] = await new QueryBuilder(db.sql).buildDispatchCustomEvents({
+			eventIds,
+			orchestratorId,
+		});
+		expect(event?.listens.map((delivery) => delivery.listens)).toEqual([["0"]]);
+	}, 30_000);
 });
