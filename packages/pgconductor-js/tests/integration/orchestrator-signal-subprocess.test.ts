@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, test, expect } from "vitest";
-import { spawn } from "child_process";
+import { spawn, type ChildProcess } from "child_process";
 import { writeFileSync, unlinkSync, existsSync, mkdirSync } from "fs";
 import { join } from "path";
 import { TestDatabasePool } from "../fixtures/test-database";
@@ -28,6 +28,14 @@ afterAll(async () => {
 });
 
 /**
+ * How the process ends. Call it right after the spawn: a process that ended before anyone listened
+ * would look like one that never stops.
+ */
+function exitOf(child: ChildProcess): Promise<{ code: number | null; signal: string | null }> {
+	return new Promise((resolve) => child.on("exit", (code, signal) => resolve({ code, signal })));
+}
+
+/**
  * Helper to run a subprocess script and collect output.
  */
 async function runSubprocess(scriptPath: string, signal: string): Promise<string> {
@@ -36,6 +44,7 @@ async function runSubprocess(scriptPath: string, signal: string): Promise<string
 		env: process.env,
 	});
 
+	const exited = exitOf(child);
 	let stdout = "";
 	let stderr = "";
 
@@ -67,24 +76,13 @@ async function runSubprocess(scriptPath: string, signal: string): Promise<string
 		}, 100);
 	});
 
-	// Give it time to initialize
-	await new Promise((r) => setTimeout(r, 500));
-
-	// Send signal
 	child.kill(signal as any);
-
-	// Wait for process to exit
-	await new Promise<void>((resolve, reject) => {
-		const timeout = setTimeout(() => {
-			child.kill("SIGKILL");
-			reject(new Error(`Process did not exit within 5s after ${signal}`));
-		}, 5000);
-
-		child.on("exit", () => {
-			clearTimeout(timeout);
-			resolve();
-		});
-	});
+	const exit = await Promise.race([
+		exited,
+		new Promise<"running">((r) => setTimeout(() => r("running"), 10_000)),
+	]);
+	child.kill("SIGKILL");
+	expect(exit, `Stdout: ${stdout}\nStderr: ${stderr}`).toEqual({ code: 0, signal: null });
 
 	return stdout;
 }
@@ -128,9 +126,11 @@ const task = conductor.createTask(
 
 const orch = Orchestrator.create({ conductor, tasks: [task] });
 
+await orch.start();
+
 console.log("ORCHESTRATOR_STARTED");
 
-await orch.run();
+await orch.stopped;
 
 console.log("ORCHESTRATOR_STOPPED");
 
@@ -200,9 +200,7 @@ process.exit(0);
 	child.stdout?.on("data", (data) => {
 		stdout += data.toString();
 	});
-	const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
-		child.on("exit", (code, signal) => resolve({ code, signal })),
-	);
+	const exited = exitOf(child);
 	async function output(text: string) {
 		const deadline = Date.now() + 15_000;
 		while (!stdout.includes(text)) {
@@ -312,6 +310,7 @@ process.exit(0);
 		env: process.env,
 	});
 
+	const exited = exitOf(child);
 	let stdout = "";
 	child.stdout?.on("data", (data) => {
 		stdout += data.toString();
@@ -349,18 +348,12 @@ process.exit(0);
 	// Send SIGTERM - task should abort at next checkpoint
 	child.kill("SIGTERM");
 
-	// Wait for process to exit
-	await new Promise<void>((resolve, reject) => {
-		const timeout = setTimeout(() => {
-			child.kill("SIGKILL");
-			reject(new Error(`Process did not exit within 3s after SIGTERM.\nStdout: ${stdout}`));
-		}, 3000);
-
-		child.on("exit", () => {
-			clearTimeout(timeout);
-			resolve();
-		});
-	});
+	const exit = await Promise.race([
+		exited,
+		new Promise<"running">((r) => setTimeout(() => r("running"), 3000)),
+	]);
+	child.kill("SIGKILL");
+	expect(exit, `Stdout: ${stdout}`).toEqual({ code: 0, signal: null });
 
 	const exitTime = Date.now();
 	const shutdownDuration = exitTime - signalTime;
