@@ -51,9 +51,17 @@ test("a conductor on a client does not migrate, which would commit the caller's 
 	expect(await db.sql`select id from orders`).toEqual([]);
 });
 
-test("a missing password fails start() instead of being retried", async () => {
+test("a missing password fails start() instead of being retried", async ({ skip }) => {
 	const db = await databases.child();
 	const url = new URL(db.url);
+	url.password = "wrong";
+	const probe = new pg.Client({ connectionString: url.href });
+	const isAccepted = await probe.connect().then(
+		() => true,
+		() => false,
+	);
+	await probe.end();
+	skip(isAccepted, "this server asks for no password, like the shared one of tools/devenv");
 	url.password = "";
 	const conductor = Conductor.create({ connectionString: url.href, context: {} });
 	const orchestrator = Orchestrator.create({ conductor, handleSignals: false });
