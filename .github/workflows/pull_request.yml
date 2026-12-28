@@ -238,13 +238,14 @@ jobs:
         working-directory: packages/pgconductor-js
         run: pnpm run test:unit
 
-  integration-test:
-    name: Integration Test (Postgres ${{ matrix.pg }})
+  integration-shard:
+    name: Integration Shard (Postgres ${{ matrix.pg }}, ${{ matrix.shard }}/3)
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
         pg: [15, 16, 17]
+        shard: [1, 2, 3]
 
     services:
       postgres:
@@ -290,8 +291,21 @@ jobs:
 
       - name: Integration Tests
         working-directory: packages/pgconductor-js
-        run: pnpm run test:integration
+        run: pnpm run test:integration --shard ${{ matrix.shard }}/3
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
 
-
+  # The ruleset of main requires these names, so resharding needs no ruleset change. always(),
+  # because a skipped job counts as passed: a failed or cancelled shard must fail this one
+  integration-test:
+    name: Integration Test (Postgres ${{ matrix.pg }})
+    if: always()
+    needs: integration-shard
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [15, 16, 17]
+    steps:
+      - name: Every shard passed
+        run: test "${{ needs.integration-shard.result }}" = success
