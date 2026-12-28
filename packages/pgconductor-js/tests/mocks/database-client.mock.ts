@@ -39,6 +39,8 @@ export class MockDatabaseClient implements IDatabaseClient {
 	invokeChild = vi.fn(async () => "mock-child-id");
 	invokeBatch = vi.fn(async () => ["mock-id"]);
 	loadStep = vi.fn(async () => null);
+	listSteps = vi.fn(async () => []);
+	loadSteps = vi.fn(async () => []);
 	countSteps = vi.fn(async () => 0);
 	getSteps = vi.fn(async () => ({ count: 0, recent: [] }));
 	saveStep = vi.fn(async (_args) => ({ existing: null }));
