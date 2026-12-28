@@ -8,13 +8,14 @@
 //                       or one TypeScript function or method (to the `}` at its indentation)
 // The check fails when a change touches a covered block and neither the model's directory
 // changed nor a commit since base carries the trailer `Model-Unaffected: <model>`. It also fails
-// when an entry no longer resolves, so a rename cannot silently drop coverage.
+// when an entry no longer resolves, so a rename cannot silently drop coverage, and when a later
+// migration redefines a covered SQL function: migrations never change, so the entry would check
+// a definition that no longer runs.
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const root = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
-const base = process.argv[2] || "origin/main";
 const git = (...args) =>
 	execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 
@@ -36,7 +37,9 @@ function block(text, path, symbol) {
 	if (!symbol) return [1, lines.length];
 	if (path.endsWith(".sql")) {
 		const start = lines.findIndex((l) =>
-			new RegExp(`function\\s+pgconductor\\.${escape(symbol)}\\s*\\(`).test(l),
+			new RegExp(
+				`create\\s+(or\\s+replace\\s+)?function\\s+pgconductor\\.${escape(symbol)}\\s*\\(`,
+			).test(l),
 		);
 		if (start < 0) return null;
 		const end = lines.findIndex((l, i) => i > start && l.includes("$function$;"));
@@ -102,6 +105,11 @@ if (process.argv[2] === "--self-test") {
 
 const overlaps = (r, b) => b && r.some(([s, e]) => s <= b[1] && e >= b[0]);
 
+// Where the branch started: changes on base since then are not the branch's
+const base = git("merge-base", process.argv[2] || "origin/main", "HEAD").trim();
+const migrations = git("ls-tree", "--name-only", "HEAD", "migrations/")
+	.split("\n")
+	.filter((path) => path.endsWith(".sql"));
 const changed = new Set(git("diff", "--name-only", `${base}...HEAD`).split("\n").filter(Boolean));
 const messages = git("log", "--format=%B", `${base}..HEAD`);
 const formal = join(root, "formal");
@@ -123,6 +131,16 @@ for (const model of readdirSync(formal).sort()) {
 		if (!range) {
 			problems.push(
 				`${model}: covers entry "${line}" no longer resolves; update formal/${model}/covers`,
+			);
+			continue;
+		}
+		const later =
+			symbol &&
+			path.startsWith("migrations/") &&
+			migrations.findLast((file) => file > path && block(show("HEAD", file), file, symbol));
+		if (later) {
+			problems.push(
+				`${model}: ${later} redefines ${symbol}; check the model and point formal/${model}/covers at it`,
 			);
 			continue;
 		}
