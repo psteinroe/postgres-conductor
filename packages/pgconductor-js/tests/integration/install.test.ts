@@ -232,3 +232,148 @@ test("an older orchestrator that registers during a breaking migration does not 
 	await orchestrator.stopped.catch(() => {});
 	expect(await db.sql`select id from pgconductor._private_orchestrators`).toEqual([]);
 }, 30000);
+
+/** Another process with the migration lock, which its own connection can take again to migrate. */
+async function lockHolder(db: TestDatabase) {
+	const sql = connect(db);
+	await sql`select pg_advisory_lock(hashtext('pgconductor:migrations'))`;
+	return {
+		sql,
+		client: client(sql),
+		release: () => sql`select pg_advisory_unlock(hashtext('pgconductor:migrations'))`,
+	};
+}
+
+/** Resolves once the client found the migration lock busy. */
+function foundBusy(db: DatabaseClient) {
+	const busy = new Deferred<void>();
+	const applyMigration = db.applyMigration.bind(db);
+	vi.spyOn(db, "applyMigration").mockImplementation(async (...args) => {
+		const status = await applyMigration(...args);
+		if (status === "busy") busy.resolve();
+		return status;
+	});
+	return busy.promise;
+}
+
+test("a waiting process sees that another one migrated without taking the lock", async () => {
+	const db = await child();
+	const holder = await lockHolder(db);
+	const waiter = client(connect(db));
+	const busy = foundBusy(waiter);
+
+	const waiting = new SchemaManager(waiter).ensureLatest(new AbortController().signal);
+	await busy;
+	await new SchemaManager(holder.client).ensureLatest(new AbortController().signal);
+
+	// The lock is still held, as by one of many processes that wait together
+	expect(await waiting).toEqual({ migrated: false, shouldShutdown: false });
+	expect(await waiter.getInstalledMigrationNumber()).toBe(latest);
+}, 15000);
+
+test("a schema that becomes newer than the code during the wait is rejected", async () => {
+	const db = await child();
+	const holder = await lockHolder(db);
+	const conductor = Conductor.create({ sql: connect(db), context: {} });
+	const busy = foundBusy(conductor.db);
+	const waiting = conductor.ensureInstalled();
+	waiting.catch(() => {});
+	await busy;
+
+	// In one transaction, so the waiting process never reads its own latest version
+	await holder.sql.begin(async (tx) => {
+		for (const migration of new MigrationStore().getAllMigrations()) {
+			await tx.unsafe(migration.sql);
+			await tx`
+				insert into pgconductor.schema_migrations (version, name)
+				values (${migration.version}, ${migration.name})
+			`;
+		}
+		await tx`
+			insert into pgconductor.schema_migrations (version, name) values (${latest + 1}, 'future')
+		`;
+	});
+
+	await expect(waiting).rejects.toThrow(
+		"The database schema is newer than this version of Postgres Conductor",
+	);
+}, 15000);
+
+test("a waiting process migrates when the one holding the lock did not", async () => {
+	const db = await child();
+	const holder = await lockHolder(db);
+	const waiter = client(connect(db));
+	const busy = foundBusy(waiter);
+
+	const waiting = new SchemaManager(waiter).ensureLatest(new AbortController().signal);
+	await busy;
+	expect(await holder.client.getInstalledMigrationNumber()).toBe(-1);
+	await holder.release();
+
+	expect(await waiting).toEqual({ migrated: true, shouldShutdown: false });
+	expect(await waiter.getInstalledMigrationNumber()).toBe(latest);
+}, 15000);
+
+test("aborting ends the wait for another process's migration without another statement", async () => {
+	const db = await child();
+	await lockHolder(db);
+	const waiter = client(connect(db));
+	const reads = vi.spyOn(waiter, "getInstalledMigrationNumber");
+	const controller = new AbortController();
+	const applyMigration = waiter.applyMigration.bind(waiter);
+	vi.spyOn(waiter, "applyMigration").mockImplementation(async (...args) => {
+		const status = await applyMigration(...args);
+		setImmediate(() => controller.abort());
+		return status;
+	});
+
+	await expect(new SchemaManager(waiter).ensureLatest(controller.signal)).rejects.toThrow();
+
+	expect(reads).toHaveBeenCalledTimes(1);
+	expect(waiter.applyMigration).toHaveBeenCalledTimes(1);
+}, 15000);
+
+test("a current schema takes one read", async () => {
+	const db = await child();
+	const current = client(connect(db));
+	await new SchemaManager(current).ensureLatest(new AbortController().signal);
+	const reads = vi.spyOn(current, "getInstalledMigrationNumber");
+	const applies = vi.spyOn(current, "applyMigration");
+
+	await new SchemaManager(current).ensureLatest(new AbortController().signal);
+
+	expect(reads).toHaveBeenCalledTimes(1);
+	expect(applies).not.toHaveBeenCalled();
+});
+
+test("newer orchestrators that wait together apply a breaking migration once, after the older one exits", async () => {
+	const db = await child();
+	const migrators = [client(connect(db)), client(connect(db)), client(connect(db))];
+	const older = client(connect(db));
+	await new SchemaManager(older).ensureLatest(new AbortController().signal);
+	const olderId = crypto.randomUUID();
+	await older.registerOrchestrator({
+		orchestratorId: olderId,
+		version: "old",
+		migrationNumber: latest,
+	});
+	await db.sql`create table public.applied (at timestamptz default clock_timestamp())`;
+	breakingMigration("insert into public.applied default values");
+	vi.spyOn(MigrationStore.prototype, "getLatestMigrationNumber").mockReturnValue(latest + 1);
+
+	const migrating = Promise.all(
+		migrators.map((db) => new SchemaManager(db).ensureLatest(new AbortController().signal)),
+	);
+	migrating.catch(() => {});
+	await until(
+		async () =>
+			(await older.orchestratorHeartbeat({ orchestratorId: olderId }))?.shutdown_reason ===
+			"breaking_migration",
+	);
+	expect(await older.getInstalledMigrationNumber()).toBe(latest);
+	await older.orchestratorShutdown({ orchestratorId: olderId });
+
+	for (const { shouldShutdown } of await migrating) expect(shouldShutdown).toBe(false);
+	expect(await older.getInstalledMigrationNumber()).toBe(latest + 1);
+	expect(await db.sql`select 1 from public.applied`).toHaveLength(1);
+}, 30000);

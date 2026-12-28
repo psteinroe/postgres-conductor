@@ -286,6 +286,7 @@ Tables live in the `pgconductor` schema with a `_private_` prefix (`_private_exe
 
 **Migrations**
 - `SchemaManager.ensureLatest()` applies each missing migration in its own transaction under the `pgconductor:migrations` advisory lock. Migration 0 creates the ledger (`schema_migrations`), so it is repeatable and its ledger row is inserted `on conflict do nothing`; later migrations check the ledger under the lock
+- A process that finds the lock busy waits (100 ms, doubling up to 2 s, from 100 ms again after progress) and reads the installed version before it tries the lock again. The read needs no lock, so processes starting together do not find it busy because of each other, and one that meanwhile became older than the database refuses to start
 - A database newer than the code makes `conductor.ensureInstalled()` throw and an orchestrator refuse to start
 - A breaking migration (`--!breaking`) signals older orchestrators to shut down and waits until none is registered (at most 4h). It signals them on every poll of the wait (`sweepOrchestrators`), so an older orchestrator that registers meanwhile (restarted by its platform) is signalled too. `SchemaManager` logs through the conductor's logger. Its transaction then locks `_private_orchestrators` in share mode and is admitted only if still none is registered, so an older orchestrator registering concurrently waits for the commit, and `registerOrchestrator` then reports `newer_migration_detected`
 
