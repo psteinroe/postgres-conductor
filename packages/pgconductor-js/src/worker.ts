@@ -1217,7 +1217,8 @@ export class Worker<
 				}),
 			);
 		} catch (err) {
-			if (this.signal.aborted) {
+			// No attempt can fix a PermanentError, so it fails the batch even during shutdown
+			if (this.signal.aborted && !isPermanentError(err)) {
 				return executions.map((exec) => ({
 					execution_id: exec.id,
 					claim_token: exec.claim_token,
