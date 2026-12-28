@@ -14,12 +14,17 @@ import { defineTask } from "../../src/task-definition";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { waitForCondition } from "../test-utils";
 
+// In the statement of a heartbeat, and in no other
+const HEARTBEAT = "last_heartbeat_at = clock_timestamp()";
+
 async function startProxy(target: URL) {
 	const sockets = new Set<net.Socket>();
 	const open: [client: net.Socket, upstream: net.Socket][] = [];
 	const silent = new Set<net.Socket>();
 	// Connections that sent something nobody will answer
 	const waiting = new Set<net.Socket>();
+	// Told by what they sent: the port Postgres sees is another one when its own is mapped (Docker)
+	const heartbeats = new Set<net.Socket>();
 	const server = net.createServer((client) => {
 		const upstream = net.connect(Number(target.port || 5432), target.hostname);
 		open.push([client, upstream]);
@@ -30,6 +35,7 @@ async function startProxy(target: URL) {
 		for (const [from, to] of pairs) {
 			sockets.add(from);
 			from.on("data", (data) => {
+				if (from === client && data.includes(HEARTBEAT)) heartbeats.add(client);
 				if (!silent.has(from)) to.write(data);
 				else if (from === client) waiting.add(client);
 			});
@@ -48,12 +54,11 @@ async function startProxy(target: URL) {
 	url.port = String(address.port);
 	return {
 		url: url.toString(),
-		/** Of all connections, or of the one Postgres sees coming from `port` */
-		silence: (port?: number) => {
-			for (const pair of open) {
-				if (port && pair[1].localPort !== port) continue;
-				for (const socket of pair) silent.add(socket);
-			}
+		/** All connections, or only those that sent heartbeats. Returns how many */
+		silence: ({ onlyHeartbeats = false } = {}) => {
+			const pairs = open.filter(([client]) => !onlyHeartbeats || heartbeats.has(client));
+			for (const socket of pairs.flat()) silent.add(socket);
+			return pairs.length;
 		},
 		waiting: () => waiting.size,
 		close: () => {
@@ -202,16 +207,15 @@ describe("silent connections", () => {
 		const t = await setup(db, async () => {});
 		await t.orchestrator.start();
 		const backends = (heartbeat: boolean) =>
-			db.sql<{ pid: number; port: number }[]>`
-				select pid, client_port as port from pg_stat_activity
+			db.sql<{ pid: number }[]>`
+				select pid from pg_stat_activity
 				where datname = current_database() and pid <> pg_backend_pid()
-					and (query like '%last_heartbeat_at = clock_timestamp()%') = ${heartbeat}
+					and (query like ${`%${HEARTBEAT}%`}) = ${heartbeat}
 			`;
 		await waitForCondition(async () => (await backends(true)).length === 1);
-		const [heartbeat] = await backends(true);
 		const before = (await backends(false)).map(({ pid }) => pid);
 
-		t.proxy.silence(heartbeat?.port);
+		expect(t.proxy.silence({ onlyHeartbeats: true })).toBe(1);
 		await waitForCondition(() => t.closed());
 		await t.invoke();
 		await waitForCondition(async () => (await t.count())?.done === 1);
