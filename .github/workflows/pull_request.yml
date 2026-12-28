@@ -186,10 +186,10 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_DB: postgres
         options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
+          --health-cmd "pg_isready -h 127.0.0.1"
+          --health-interval 1s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 60
         ports:
           - 5432:5432
 
@@ -254,10 +254,10 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_DB: postgres
         options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
+          --health-cmd "pg_isready -h 127.0.0.1"
+          --health-interval 1s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 60
         ports:
           - 5432:5432
 
@@ -276,6 +276,17 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      # Every test creates and drops a database, and nothing survives the job
+      - name: Turn off Postgres durability
+        run: |
+          docker exec "$POSTGRES" psql -U postgres \
+            -c "alter system set fsync = off" \
+            -c "alter system set full_page_writes = off" \
+            -c "alter system set synchronous_commit = off" \
+            -c "select pg_reload_conf()"
+        env:
+          POSTGRES: ${{ job.services.postgres.id }}
 
       - name: Integration Tests
         working-directory: packages/pgconductor-js
