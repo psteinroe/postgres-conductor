@@ -141,7 +141,7 @@ const dbMaintenance = conductor.createTask(
     name: "vacuum-database",
     window: ["02:00", "04:00"],  // 2-4 AM only
   },
-  { cron: "0 2 * * *" },
+  { cron: "0 2 * * *", name: "nightly" },
   async (event, ctx) => {
     await ctx.step("vacuum", async () => {
       await vacuumDatabase();

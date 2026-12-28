@@ -16,7 +16,8 @@ Postgres Conductor manages the `pgconductor` schema itself. All you have to do i
 
 ```typescript
 const conductor = Conductor.create({
-    connectionString: "postgres://localhost:5432/mydb"
+    connectionString: "postgres://localhost:5432/mydb",
+    context: {},
 });
 
 const orchestrator = Orchestrator.create({
