@@ -641,6 +641,14 @@ export class QueryBuilder {
 		`);
 	}
 
+	/**
+	 * The queue name as an escaped SQL literal. A cached generic plan prunes partitions only by
+	 * constants; with a parameter it covers every queue's partition.
+	 */
+	private queueLiteral(queueName: string) {
+		return this.sql.unsafe(`E'${queueName.replaceAll("\\", "\\\\").replaceAll("'", "''")}'::text`);
+	}
+
 	buildGetExecutions({
 		orchestratorId,
 		queueName,
@@ -650,12 +658,14 @@ export class QueryBuilder {
 		held,
 		dueWithinMs,
 	}: GetExecutionsArgs): PendingQuery<[ClaimResult]> {
+		// A literal, as in settlement, so a cached plan covers only this partition
+		const queue = this.queueLiteral(queueName);
 		// Claims the worker does not hold, such as one whose response was lost. Only claims of earlier
 		// statements: this one may commit after the worker gave up on it (a connection error while it
 		// waited on a lock) and claimed again with a newer statement.
 		const orphaned = () =>
 			held
-				? this.sql`e.queue = ${queueName}::text
+				? this.sql`e.queue = ${queue}
 					and e.locked_by = ${orchestratorId}::uuid
 					and not (e.id = any(${this.sql.array(held.ids, 2951)}::uuid[]))
 					and coalesce(e.claim_generation, 0) < ${held.generation}::bigint`
@@ -666,7 +676,7 @@ export class QueryBuilder {
 				select exists (
 					select 1
 					from pgconductor._private_tasks t
-					where t.queue = ${queueName}::text
+					where t.queue = ${queue}
 						and (t.concurrency_limit is not null or t.group_concurrency_limit is not null)
 				) as enabled
 			),
@@ -689,7 +699,7 @@ export class QueryBuilder {
 						(
 							select true
 							from pgconductor._private_executions e
-							where e.queue = ${queueName}::text
+							where e.queue = ${queue}
 								and e.run_at <= (select now_ts from clock)
 								and e.run_at < 'infinity'::timestamptz
 								and e.is_available = true
@@ -704,7 +714,7 @@ export class QueryBuilder {
 				select e.id
 				from pgconductor._private_executions e
 				where not (select enabled from task_limits)
-					and e.queue = ${queueName}::text
+					and e.queue = ${queue}
 					and e.run_at <= (select now_ts from claim_clock)
 					-- Matches the partial index, which leaves out idle actors and waits without a timeout
 					and e.run_at < 'infinity'::timestamptz
@@ -717,7 +727,7 @@ export class QueryBuilder {
 				select e.task_key, e."group"
 				from pgconductor._private_executions e
 				where (select enabled from task_limits)
-					and e.queue = ${queueName}::text
+					and e.queue = ${queue}
 					and e.locked_at is not null
 					and e.failed_at is null
 					and e.completed_at is null
@@ -741,7 +751,7 @@ export class QueryBuilder {
 				from pgconductor._private_tasks t
 				left join active_tasks at on at.task_key = t.key
 				where (select enabled from task_limits)
-					and t.queue = ${queueName}::text
+					and t.queue = ${queue}
 					and (t.concurrency_limit is null
 						or coalesce(at.active_count, 0) < t.concurrency_limit)
 					and t.key = any(${this.sql.array(taskKeys, 1009)}::text[])
@@ -762,7 +772,7 @@ export class QueryBuilder {
 						coalesce(ag.active_count, 0) as active_group_count
 					from pgconductor._private_executions e
 					left join active_groups ag on ag.task_key = e.task_key and ag."group" = e."group"
-					where e.queue = ${queueName}::text
+					where e.queue = ${queue}
 						and e.task_key = t.key
 						and e.run_at <= (select now_ts from claim_clock)
 						and e.run_at < 'infinity'::timestamptz
@@ -815,7 +825,7 @@ export class QueryBuilder {
 					claim_token = gen_random_uuid(),
 					claim_generation = ${held ? held.generation : null}::bigint
 				from claimable c
-				where e.id = c.id and e.queue = ${queueName}::text and e.is_available = true
+				where e.id = c.id and e.queue = ${queue} and e.is_available = true
 				returning e.id, e.task_key, e.queue, e.payload, e.waiting_on_execution_id,
 					e.waiting_step_key, e.cancelled, e.last_error, e.dedupe_key, e.cron_expression,
 					e.locked_by, e.claim_token, e."group", e.priority, e.run_at, e.created_at,
@@ -874,7 +884,7 @@ export class QueryBuilder {
 					as r(execution_id uuid, claim_token uuid, after_seq bigint)
 				join pgconductor._private_executions e
 					on e.id = r.execution_id
-					and e.queue = ${queueName}::text
+					and e.queue = ${queue}
 					and e.locked_by = ${orchestratorId}::uuid
 					and e.claim_token = r.claim_token
 			), running_signals as (
@@ -937,7 +947,7 @@ export class QueryBuilder {
 						${dueWithinMs}::float8
 					), 0)::float8
 					from pgconductor._private_executions e
-					where e.queue = ${queueName}::text
+					where e.queue = ${queue}
 						and e.run_at <= (select now_ts from clock)
 							+ ${dueWithinMs}::float8 * interval '1 millisecond'
 						and e.run_at < 'infinity'::timestamptz
@@ -966,11 +976,8 @@ export class QueryBuilder {
 
 		// Every reference to the executions table is narrowed to the worker's queue, so it is planned
 		// for one partition; parents may be in any queue, so functions look them up only when needed.
-		// The queue is a literal rather than a parameter, because a cached generic plan prunes only by
-		// constants: each queue gets its own prepared statement, planned once per connection.
-		const queue = this.sql.unsafe(
-			`E'${queueName.replaceAll("\\", "\\\\").replaceAll("'", "''")}'::text`,
-		);
+		// Each queue gets its own prepared statement, planned once per connection.
+		const queue = this.queueLiteral(queueName);
 		// An update or delete that joins a CTE carries a copy of the CTE's whole row for its recheck, and
 		// building it reads every TOASTed column (payload, metadata, last error). Writes therefore join
 		// a subquery of the columns they use; "offset 0" keeps the planner from flattening it.
@@ -2600,6 +2607,7 @@ export class QueryBuilder {
 	 * rows for its size, as after an analyze during an uncommitted insert.
 	 */
 	private staleStatistics(queueName: string) {
+		const queue = this.queueLiteral(queueName);
 		return this.sql`(
 			select jsonb_build_object(
 				'partition', format('pgconductor.%I', c.relname),
@@ -2611,8 +2619,8 @@ export class QueryBuilder {
 			) p
 			where c.oid = to_regclass(format('pgconductor.%I',
 					'executions_'
-					|| left(regexp_replace(lower(${queueName}::text), '[^a-z0-9]+', '_', 'g'), 15)
-					|| '_' || left(md5(${queueName}::text), 8)))
+					|| left(regexp_replace(lower(${queue}), '[^a-z0-9]+', '_', 'g'), 15)
+					|| '_' || left(md5(${queue}), 8)))
 				and p.pages >= ${STALE_STATISTICS_MIN_PAGES}
 				and (p.pages >= c.relpages::bigint * 2 or p.pages > c.reltuples * 64)
 				-- only an owner may analyze it
