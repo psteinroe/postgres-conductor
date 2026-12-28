@@ -4703,7 +4703,197 @@ begin
 end;
 $function$;
 `,
-  "0000000007_event_filter_field_count.sql": String.raw`
+  "0000000007_queue_stats_open_executions.sql": String.raw`
+-- queue_stats finds available executions through the index of open executions. The indexes on
+-- is_available also require run_at < 'infinity', which idle actors and waits without a deadline do
+-- not meet, so filtering on is_available read every row of a queue, its history included.
+
+create or replace view pgconductor.queue_stats as
+with clock as materialized (
+    select pgconductor._private_current_time() as ts
+),
+available as (
+    select e.queue,
+        count(*) filter (where e.run_at <= clock.ts) as ready,
+        min(e.run_at) filter (where e.run_at <= clock.ts) as oldest_ready_at,
+        count(*) filter (
+            where e.run_at > clock.ts and e.waiting_step_key is distinct from 'pgconductor.idle'
+        ) as suspended,
+        count(*) filter (
+            where e.run_at > clock.ts and e.waiting_step_key = 'pgconductor.idle'
+        ) as idle
+    from pgconductor._private_executions e, clock
+    -- is_available spelled out, because the planner does not match the generated column to the index
+    where e.locked_at is null and e.completed_at is null and e.failed_at is null
+    group by e.queue
+),
+running as (
+    select e.queue, count(*)
+    from pgconductor._private_executions e
+    where e.locked_at is not null and e.failed_at is null and e.completed_at is null
+    group by e.queue
+),
+failed as (
+    select e.queue, count(*)
+    from pgconductor._private_executions e
+    where e.failed_at between (select ts from clock) - interval '1 hour' and (select ts from clock)
+      and not e.cancelled
+    group by e.queue
+)
+select
+    q.name as queue,
+    coalesce(available.ready, 0) as ready,
+    clock.ts - available.oldest_ready_at as oldest_ready_age,
+    coalesce(running.count, 0) as running,
+    coalesce(available.suspended, 0) as suspended,
+    coalesce(available.idle, 0) as idle,
+    coalesce(failed.count, 0) as failed_last_hour
+from pgconductor._private_queues q
+cross join clock
+left join available on available.queue = q.name
+left join running on running.queue = q.name
+left join failed on failed.queue = q.name;
+`,
+  "0000000008_cancel_simple_children_at_once.sql": String.raw`
+-- The cancel cascade ends linked children that nothing hangs on in one step. Before, it called
+-- cancel_execution() for every child, which locks and walks a graph each time: a parent with 1,000
+-- children took seconds to fail.
+
+-- cancels the executions in p_ids that are simple, each with the reason at its position in
+-- p_reasons, and returns them. an open execution is simple when cancel_execution() would lock and
+-- end only itself: it waits on no execution, none waits on it or for its result, it has no
+-- onSettled and no open linked children. a sleep or a wait for an event, a signal or a result does
+-- not matter. it never waits for a lock: a busy execution is left to the caller, like one that is
+-- not simple. plans are generic, as executions may be in any queue.
+create or replace function pgconductor._private_cancel_simple_executions(p_ids uuid[], p_reasons text[])
+returns uuid[]
+language plpgsql
+volatile
+set search_path to ''
+set plan_cache_mode to force_generic_plan
+as $function$
+declare
+  v_ids uuid[] := p_ids;
+  v_locked_ids uuid[];
+begin
+  -- whether an execution is simple is read once it is locked: starting a child, waiting and
+  -- registering a waiter all lock its row. the locks of the others are released by rolling back,
+  -- since cancel_execution() must not hold them while it waits for the executions they wait on.
+  loop
+    begin
+      v_locked_ids := array(
+        select e.id
+        from pgconductor._private_executions e
+        where e.id = any(v_ids)
+        for update of e skip locked
+      );
+      v_ids := array(
+        select e.id
+        from pgconductor._private_executions e
+        where e.id = any(v_locked_ids)
+          and e.completed_at is null
+          and e.failed_at is null
+          and e.waiting_on_execution_id is null
+          and coalesce(jsonb_array_length(e.result_waiters), 0) = 0
+          and e.on_settled is null
+          and e.id <> all(array(
+            select waiting.waiting_on_execution_id
+            from pgconductor._private_executions waiting
+            where waiting.waiting_on_execution_id = any(v_locked_ids)
+          ))
+          and e.id <> all(array(
+            select child.parent_execution_id
+            from pgconductor._private_executions child
+            where child.parent_execution_id = any(v_locked_ids)
+              and child.cancel_with_parent
+              and child.completed_at is null
+              and child.failed_at is null
+          ))
+      );
+      exit when cardinality(v_ids) = cardinality(v_locked_ids);
+      raise exception using errcode = 'PGC01';
+    exception when sqlstate 'PGC01' then
+      null;
+    end;
+  end loop;
+
+  if cardinality(v_ids) = 0 then
+    return v_ids;
+  end if;
+
+  -- as cancel_execution() does: a running execution is flagged, a pending one fails
+  with simple as materialized (
+    select e.id, e.queue, r.reason, e.locked_by is not null as running,
+      t.remove_on_fail_days = 0 as should_remove
+    from unnest(p_ids, p_reasons) as r(id, reason)
+    join pgconductor._private_executions e on e.id = r.id
+    left join pgconductor._private_tasks t on t.key = e.task_key and t.queue = e.queue
+    where e.id = any(v_ids)
+      and (e.locked_by is null or e.cancelled = false)
+  ),
+  flagged as (
+    update pgconductor._private_executions e
+    set cancelled = true, last_error = s.reason
+    from simple s
+    where e.id = s.id and e.queue = s.queue and s.running
+  ),
+  removed as (
+    delete from pgconductor._private_executions e
+    using simple s
+    where e.id = s.id and e.queue = s.queue and not s.running and s.should_remove
+  ),
+  failed as (
+    update pgconductor._private_executions e
+    set
+      failed_at = pgconductor._private_current_time(),
+      last_error = s.reason,
+      cancelled = true,
+      waiting_step_key = null
+    from simple s
+    where e.id = s.id and e.queue = s.queue and not s.running and s.should_remove is not true
+  )
+  -- waits and listens end with the execution
+  delete from pgconductor._private_custom_event_subscriptions subscription
+  using simple s
+  where subscription.execution_id = s.id;
+
+  return v_ids;
+end;
+$function$;
+
+-- cancels the linked children of ended executions ([{execution_id, reason}]) with the reason
+-- their parent ended with. callers run it after their own writes, and it reads the children
+-- with a fresh snapshot, so it also finds the ones started while the caller waited for a lock.
+create or replace function pgconductor._private_cancel_linked_children(p_parents jsonb)
+returns void
+language plpgsql
+volatile
+set search_path to ''
+as $function$
+declare
+  v_ids uuid[];
+  v_reasons text[];
+  v_done uuid[] := '{}';
+begin
+  select array_agg(child.id), array_agg(parent.reason)
+  into v_ids, v_reasons
+  from jsonb_to_recordset(p_parents) as parent(execution_id uuid, reason text)
+  join pgconductor._private_executions child on child.parent_execution_id = parent.execution_id
+  where child.cancel_with_parent
+    and child.completed_at is null
+    and child.failed_at is null;
+
+  if cardinality(v_ids) > 1 then
+    v_done := pgconductor._private_cancel_simple_executions(v_ids, v_reasons);
+  end if;
+
+  perform pgconductor.cancel_execution(child.id, child.reason)
+  from unnest(v_ids, v_reasons) as child(id, reason)
+  where child.id <> all(v_done);
+end;
+$function$;
+`,
+  "0000000009_event_filter_field_count.sql": String.raw`
 -- The number of fields of a term's filter, or fewer: 1 has dispatch look the filter up by this
 -- term whatever else the event matches, as before. Terms that exist already, of waits and listens
 -- that end sooner or later, keep that.
