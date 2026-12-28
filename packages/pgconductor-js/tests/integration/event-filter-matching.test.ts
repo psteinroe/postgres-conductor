@@ -164,7 +164,7 @@ describe("matching events to filters", () => {
 			),
 			unlisten: [],
 		});
-		await db.sql`vacuum analyze`;
+		await db.sql`analyze`;
 	}
 
 	async function emit(payloads: Payload[]): Promise<string[]> {
@@ -184,7 +184,8 @@ describe("matching events to filters", () => {
 
 	describe.each(["force_custom_plan", "force_generic_plan"])("%s", (mode) => {
 		test("does not read every filter that shares a field with the event", async () => {
-			const count = 1_000;
+			// with fewer, the planner may read and sort all of them to count up to 100
+			const count = 5_000;
 			await subscribe(
 				[],
 				Array.from({ length: count }, (_, index) => ({
