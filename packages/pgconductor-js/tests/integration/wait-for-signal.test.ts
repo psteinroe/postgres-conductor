@@ -651,4 +651,24 @@ describe("ctx.waitForAny signal branches (Postgres integration)", () => {
 		});
 		expect(handled).toEqual(expect.arrayContaining(["early", "late"]));
 	});
+
+	test("a delayed signal due after the deadline does not win a wait that resumes late", async () => {
+		const database = await db();
+		await database.clock.set(new Date("2024-01-01T12:00:00Z"));
+		const { conductor } = await setup(database, {
+			session: async (_id, ctx) => {
+				await ctx.waitForAny("idle", { input: { signal: "input" } }, { timeout: "10h" });
+			},
+			clock: true,
+		});
+		const id = await conductor.invoke({ name: "session" }, { id: "late" });
+		await suspendedAt(database, id, "idle");
+		const at = new Date(database.clock.now().getTime() + 11 * 60 * 60 * 1000);
+		await conductor.signal(id, { name: "input", id: "after-deadline" }, { at });
+
+		// No worker is free until both have passed
+		await database.clock.advance("12h");
+		await conductor.waitForResult(id, { pollIntervalMs: 10 });
+		expect(await step(database, id, "idle")).toEqual({ key: "timeout" });
+	});
 });
