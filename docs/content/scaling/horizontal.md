@@ -103,6 +103,17 @@ A heartbeat can still be late when the process is blocked: a handler that keeps 
 
 After a database outage, every orchestrator's last heartbeat is old. An orchestrator recovers others only once its heartbeats have succeeded for the stale age (30 seconds), counting from when it registered, its last failed heartbeat, or its last heartbeat cycle (from sending one heartbeat to the reply of the next) that took more than a third of the stale age (10 seconds). This holds for an orchestrator that just started too, so the others have that long to reconnect: an orchestrator that was removed stops for good. An outage short enough to fall between two of its heartbeats goes unnoticed, so another orchestrator is safe from it as long as its own heartbeat cycles take at most a third of the stale age as well.
 
+### Connections That Fall Silent
+
+After a failover, or when a host or a network device dies, connections can fall silent: nothing is answered, but no error arrives either. Without help, statements on them wait until the operating system gives up, about 15 minutes on Linux.
+
+Postgres Conductor sends a heartbeat that gets no answer for a third of the stale age (10 seconds) again on a new connection. If only that one is answered, it closes the connections that have not answered anything since, and its statements run again on new ones. Workers continue about 11 to 18 seconds after the connections fell silent. This works with `connectionString` and with a `pool` you pass in.
+
+Two kinds of statements are left waiting, and keep their connection of the pool until they end:
+
+- Statements that must not run twice, such as a `conductor.invoke()` outside a task, since it may have arrived.
+- Your own statements on a `pool` you pass in. Set node-postgres's `query_timeout` to bound them, but above your longest statement: it also bounds those of Postgres Conductor on that pool, which may wait on locks.
+
 Liveness uses the database's real time, so the fake time of [tests](../crafting-tasks/testing.md#controlling-time) does not make orchestrators stale.
 
 ## Postgres Version

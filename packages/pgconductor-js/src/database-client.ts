@@ -1,5 +1,6 @@
 import type { ClientBase, Pool } from "pg";
 import {
+	type Bounds,
 	Connections,
 	createPool,
 	isPrepared,
@@ -481,6 +482,8 @@ type QueryOptions = {
 	cancelAfterMs?: number;
 	/** The statement can make executions claimable, so its success calls the `onWork` listeners */
 	makesWork?: boolean;
+	/** The caller copes with a connection error although it is not retried; implied by a `signal` */
+	repeatable?: boolean;
 };
 
 // A connection error is ambiguous: the statement may have committed. Only methods whose
@@ -490,6 +493,11 @@ type QueryOptions = {
 type QueryMethodOptions = Pick<QueryOptions, "signal" | "deadline">;
 
 type ErrorWithOptionalCode = Error & { code?: string; detail?: string };
+
+const boundsOf = (options: QueryOptions = {}): Bounds => ({
+	...options,
+	repeatable: options.repeatable || options.signal !== undefined,
+});
 
 export type SetFakeTimeArgs = {
 	date: Date;
@@ -542,6 +550,14 @@ export class DatabaseClient {
 	}
 
 	/**
+	 * Closes the pool's connections that Postgres sent nothing on since `since` (`performance.now()`).
+	 * Statements that can run again do so on other connections
+	 */
+	closeSilentConnections(since: number): void {
+		this.connections.closeSilent(since);
+	}
+
+	/**
 	 * Calls the listener after each write of this client that can make executions claimable.
 	 * Returns a function that removes it.
 	 */
@@ -551,14 +567,16 @@ export class DatabaseClient {
 	}
 
 	private query<Rows>(build: () => Statement<Rows>, options?: QueryOptions): Promise<Rows> {
-		return this.retry(() => this.connections.run(build(), options), options);
+		const bounds = boundsOf(options);
+		return this.retry(() => this.connections.run(build(), bounds), options);
 	}
 
 	private transaction<T>(
 		run: (run: RunStatement, script: RunScript) => Promise<T>,
 		options?: QueryOptions,
 	): Promise<T> {
-		return this.retry(() => this.connections.transaction(run, options), options);
+		const bounds = boundsOf(options);
+		return this.retry(() => this.connections.transaction(run, bounds), options);
 	}
 
 	private async retry<T>(attemptOnce: () => Promise<T>, options?: QueryOptions): Promise<T> {
@@ -879,6 +897,8 @@ export class DatabaseClient {
 	): Promise<ClaimResult> {
 		const [result] = await this.query(() => this.builder.buildGetExecutions(args), {
 			label: "getExecutions",
+			// Not retried, but the worker's next claim has a higher generation, which fences a late commit
+			repeatable: true,
 			...opts,
 		});
 		return result;

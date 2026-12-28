@@ -801,6 +801,14 @@ async function staleHarness(options: Nodes): Promise<StaleHarness> {
 			},
 		});
 	}
+	// A heartbeat the test holds back for a third of the stale age is sent again on a connection of its
+	// own. The model has one statement per heartbeat, so that one never gets through
+	const spare = new DatabaseClient({ pool: sql.pool, logger: silent });
+	intercept(spare, "orchestratorHeartbeat", {
+		around: async () => {
+			throw new Error("the test answers only the first heartbeat");
+		},
+	});
 	const nodeOf = (name: string): Node => {
 		const node = nodes.get(name);
 		if (!node) throw new Error(`no orchestrator ${name}`);
@@ -825,6 +833,7 @@ async function staleHarness(options: Nodes): Promise<StaleHarness> {
 			return done;
 		});
 		await within(starting, `starting ${node.name}`);
+		conductor.db.withOwnConnection = () => spare;
 		node.started = true;
 	};
 	for (const name of options.running) await start(nodeOf(name));

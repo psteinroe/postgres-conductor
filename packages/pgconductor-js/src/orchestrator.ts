@@ -57,6 +57,8 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;
 const DEFAULT_STALE_AFTER_MS = 30_000;
 // How long shutdown retries removing the orchestrator; stale recovery releases what it leaves behind
 const CLEANUP_TIMEOUT_MS = 10_000;
+// How long an unanswered heartbeat may still be answered after a new connection answered one
+const LAST_CHANCE_MS = 1_000;
 
 /**
  * Orchestrator manages the worker pool and handles:
@@ -77,6 +79,7 @@ export class Orchestrator {
 	private readonly handleSignals: boolean;
 
 	private heartbeats: Promise<void> | null = null;
+	private _heartbeatDb: DatabaseClient | null = null;
 	private heartbeatController: AbortController | null = null;
 	private _stopDeferred: Deferred<void> | null = null;
 	private _startDeferred: Deferred<void> | null = null;
@@ -215,7 +218,7 @@ export class Orchestrator {
 		if (this.handleSignals) this.registerSignalHandlers();
 		// Heartbeats run on a connection of their own, so handlers holding every pool connection cannot
 		// make the orchestrator look stale
-		const heartbeatDb = this.db.withOwnConnection();
+		this._heartbeatDb = this.db.withOwnConnection();
 
 		(async () => {
 			let error: Error | undefined;
@@ -236,7 +239,7 @@ export class Orchestrator {
 
 				// Registration is the first heartbeat: the first cycle starts when it is sent
 				const registrationSentAt = Date.now();
-				const { shutdown_reason } = await heartbeatDb.registerOrchestrator(
+				const { shutdown_reason } = await this.heartbeatDb.registerOrchestrator(
 					{
 						orchestratorId: this.orchestratorId,
 						version: PACKAGE_VERSION,
@@ -250,11 +253,7 @@ export class Orchestrator {
 				}
 
 				this.heartbeatController = new AbortController();
-				this.heartbeats = this.runHeartbeats(
-					heartbeatDb,
-					this.heartbeatController.signal,
-					registrationSentAt,
-				);
+				this.heartbeats = this.runHeartbeats(this.heartbeatController.signal, registrationSentAt);
 
 				const shutdown = this.waitForShutdownSignal();
 				const workerLifecycles: Promise<void>[] = [];
@@ -295,7 +294,7 @@ export class Orchestrator {
 				const stopDeferred = this._stopDeferred;
 
 				try {
-					await this.cleanup(heartbeatDb);
+					await this.cleanup();
 				} catch (cleanupErr) {
 					this.logger.error("Cleanup failed:", cleanupErr);
 					error = coerceError(cleanupErr);
@@ -355,11 +354,7 @@ export class Orchestrator {
 	 * cycles keep the same bound heartbeats again within the stale age. A longer cycle starts the
 	 * stale age anew, like a failed heartbeat (formal/orchestrators/StaleRecovery.tla)
 	 */
-	private async runHeartbeats(
-		db: DatabaseClient,
-		signal: AbortSignal,
-		registrationSentAt: number,
-	): Promise<void> {
+	private async runHeartbeats(signal: AbortSignal, registrationSentAt: number): Promise<void> {
 		// Whole milliseconds, as AbortSignal.timeout() takes no others
 		const maxCycleMs = Math.floor(this.staleAfterMs / 3);
 		// Registration heartbeated. Null after a failed heartbeat
@@ -376,9 +371,9 @@ export class Orchestrator {
 			try {
 				// A heartbeat that takes the stale age is cancelled, so the next one can find out that the
 				// orchestrator was recovered; stopping cancels it at once
-				const heartbeat = await db.orchestratorHeartbeat(
-					{ orchestratorId: this.orchestratorId },
-					{ deadline: AbortSignal.any([signal, AbortSignal.timeout(this.staleAfterMs)]) },
+				const heartbeat = await this.sendHeartbeat(
+					AbortSignal.any([signal, AbortSignal.timeout(this.staleAfterMs)]),
+					maxCycleMs,
 				);
 
 				// Our row is gone, so another orchestrator recovered our executions
@@ -414,7 +409,7 @@ export class Orchestrator {
 						signal,
 						AbortSignal.timeout(Math.max(0, sentAt + maxCycleMs - now)),
 					]);
-					await db.recoverStaleOrchestrators(
+					await this.heartbeatDb.recoverStaleOrchestrators(
 						{ maxAge: `${this.staleAfterMs} milliseconds` },
 						{ signal, deadline },
 					);
@@ -425,6 +420,59 @@ export class Orchestrator {
 				// Not retried for the stale age, so heartbeats that succeed meanwhile do not mean it recovered
 				this.logger.error("Stale recovery error:", err);
 			}
+		}
+	}
+
+	/**
+	 * Send a heartbeat. One that is not answered within `spareAfterMs` is sent again on a new connection.
+	 * If only that one is answered, the database works and the old connection is silent: its peer is
+	 * gone without a word, as after a failover. So are likely those of the pool, whose statements would
+	 * wait about 15 minutes; the ones nothing arrived on since the heartbeat was sent are closed. A
+	 * database or a process that was only paused finds the answer to the first one waiting, and
+	 * statements waiting on locks do not delay heartbeats, so none of these closes anything.
+	 */
+	private async sendHeartbeat(deadline: AbortSignal, spareAfterMs: number) {
+		const args = { orchestratorId: this.orchestratorId };
+		const sentAt = performance.now();
+		const current = this.heartbeatDb;
+		const first = current.orchestratorHeartbeat(args, { deadline });
+		const settled = new AbortController();
+		let answered = false;
+		first.then(
+			() => {
+				answered = true;
+				settled.abort();
+			},
+			() => settled.abort(),
+		);
+		await waitFor(spareAfterMs, { signal: settled.signal });
+		if (settled.signal.aborted) return first;
+
+		const spare = this.db.withOwnConnection();
+		const decided = new AbortController();
+		const spareDeadline = AbortSignal.any([deadline, decided.signal]);
+		let unused = spare;
+		try {
+			const { heartbeat, db } = await Promise.any([
+				first.then((heartbeat) => ({ heartbeat, db: current })),
+				spare
+					.orchestratorHeartbeat(args, { signal: spareDeadline, deadline: spareDeadline })
+					.then((heartbeat) => ({ heartbeat, db: spare })),
+			]);
+			if (db === spare) await waitFor(LAST_CHANCE_MS, { signal: settled.signal });
+			if (db === spare && !answered) {
+				this.logger.warn("Connections stopped answering, closing them");
+				this._heartbeatDb = spare;
+				unused = current;
+				this.db.closeSilentConnections(sentAt);
+			}
+			return heartbeat;
+		} catch {
+			// Both failed
+			return first;
+		} finally {
+			decided.abort();
+			await unused.close();
 		}
 	}
 
@@ -528,7 +576,7 @@ export class Orchestrator {
 	 * - Stop heartbeat
 	 * - Remove orchestrator from database and release locked executions
 	 */
-	private async cleanup(heartbeatDb: DatabaseClient): Promise<void> {
+	private async cleanup(): Promise<void> {
 		try {
 			// Stop heartbeat; stopping cancels a statement in flight
 			this.heartbeatController?.abort();
@@ -537,12 +585,13 @@ export class Orchestrator {
 			// Remove ourselves from orchestrators table and release locked executions, retrying until the
 			// deadline, which also cancels a statement still running
 			const deadline = AbortSignal.timeout(CLEANUP_TIMEOUT_MS);
-			await heartbeatDb.orchestratorShutdown(
+			await this.heartbeatDb.orchestratorShutdown(
 				{ orchestratorId: this.orchestratorId },
 				{ signal: deadline, deadline },
 			);
 		} finally {
-			await heartbeatDb.close();
+			await this.heartbeatDb.close();
+			this._heartbeatDb = null;
 			this.heartbeats = null;
 			this.heartbeatController = null;
 			this._stopDeferred = null;
@@ -563,6 +612,14 @@ export class Orchestrator {
 			/** Set once shutdown started, and kept after it; undefined when a drain finished by itself */
 			stopReason: this.stopReason,
 		};
+	}
+
+	/** The connection of its own that registration, heartbeats, stale recovery and shutdown run on */
+	private get heartbeatDb(): DatabaseClient {
+		if (!this._heartbeatDb) {
+			throw new Error("Orchestrator is not running");
+		}
+		return this._heartbeatDb;
 	}
 
 	private get startDeferred(): Deferred<void> {

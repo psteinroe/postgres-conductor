@@ -18,7 +18,13 @@ export type Bounds = {
 	deadline?: AbortSignal;
 	/** Cancels only a statement still running this long after the deadline */
 	cancelAfterMs?: number;
+	/** It can run again without a second effect, so `closeSilent()` may end it */
+	repeatable?: boolean;
 };
+
+/** When Postgres last sent something on each connection, as far as we know. */
+const heardAt = new WeakMap<ClientBase, number>();
+const hear = (client: ClientBase) => heardAt.set(client, performance.now());
 
 /** A connection while a call has it. */
 class Session {
@@ -30,9 +36,11 @@ class Session {
 	async send<Rows>(query: pg.QueryConfig): Promise<Rows> {
 		try {
 			const { rows } = await this.client.query({ ...query, types: statementTypes });
+			hear(this.client);
 			return rows as Rows;
 		} catch (error) {
-			if (!isUsableAfter(error)) this.isDiscarded = true;
+			if (isUsableAfter(error)) hear(this.client);
+			else this.isDiscarded = true;
 			throw connectionError(error);
 		}
 	}
@@ -67,6 +75,14 @@ function timedClient(timeoutMs: number) {
 			// then waits a minute for the login, and nobody can create or drop a database meanwhile
 			this.connection.once("error", () => this.connection.stream.destroy());
 		}
+
+		override end(): Promise<void>;
+		override end(callback: (error: Error) => void): void;
+		override end(callback?: (error: Error) => void): Promise<void> | void {
+			// Nobody may be left to answer the goodbye, and the socket would keep the process alive
+			setTimeout(() => this.connection.stream.destroy(), CLOSE_TIMEOUT_MS).unref();
+			return callback ? super.end(callback) : super.end();
+		}
 	};
 }
 
@@ -89,8 +105,10 @@ export function createPool(connectionString: string, connectTimeoutMs = CONNECT_
 
 // A connection that fails while nobody listens would end the process. Postgres can end one in the
 // same packet that opens it, before its user could listen, so each is listened to from the start
+const ignoreError = () => {};
 const listenToErrors = (client: PoolClient): void => {
-	client.on("error", () => {});
+	hear(client);
+	client.on("error", ignoreError);
 };
 
 /** Runs statements on the connections of a pool, one statement at a time on each. */
@@ -99,6 +117,10 @@ export class Connections {
 	private readonly names = new Map<string, string>();
 	/** Gives up on each call that waits for a connection or an answer */
 	private readonly waiting = new Set<(reason: unknown) => void>();
+	/** The connections on which a statement runs that can run again */
+	private readonly repeatable = new Set<PoolClient>();
+	/** Connections last heard before are silent, see `closeSilent()` */
+	private silentBefore = 0;
 
 	private constructor(
 		/** A pool, or the one connection of a caller, which stays the caller's */
@@ -193,6 +215,39 @@ export class Connections {
 		await Promise.race([ended, sleep(CLOSE_TIMEOUT_MS, undefined, { ref: false })]);
 	}
 
+	/**
+	 * Closes the connections on which nothing arrived since `since`, for when the network or a host
+	 * dropped them without a word: their statements would wait until the kernel gives up, about 15
+	 * minutes. Statements that can run again fail as on a lost connection. The others, and what the
+	 * app runs on its pool, are left alone.
+	 */
+	closeSilent(since: number): void {
+		const { pool } = this;
+		if (pool.ending) return;
+		this.silentBefore = since;
+		for (const client of this.repeatable) {
+			if (!this.isSilent(client)) continue;
+			// It may be alive after all
+			cancelStatement(client);
+			client.connection.stream.destroy();
+		}
+		// The pool hands out first what it got back last, so none goes back before all were taken
+		for (let n = pool.idleCount; n > 0; n--) {
+			void pool.connect().then(
+				(client) => {
+					if (this.isSilent(client)) return discard(client);
+					client.on("error", ignoreError);
+					setImmediate(() => client.release());
+				},
+				() => {},
+			);
+		}
+	}
+
+	private isSilent(client: PoolClient): boolean {
+		return (heardAt.get(client) || 0) < this.silentBefore;
+	}
+
 	private get pool(): Pool {
 		if ("pool" in this.source) return this.source.pool;
 		throw clientError();
@@ -203,7 +258,11 @@ export class Connections {
 			const { client } = this.source;
 			return this.wait(run(new Session(client)), bounds.deadline, () => {});
 		}
-		const client = await this.connect(bounds.deadline);
+		let client = await this.connect(bounds.deadline);
+		while (this.isSilent(client)) {
+			discard(client);
+			client = await this.connect(bounds.deadline);
+		}
 		const session = new Session(client);
 		let released = false;
 		// For one the pool opened before it was given to us
@@ -212,6 +271,7 @@ export class Connections {
 			if (released) return;
 			released = true;
 			client.off("error", onError);
+			this.repeatable.delete(client);
 			client.release(session.isDiscarded);
 		};
 		// Closes the connection at once: its answer may never come
@@ -223,6 +283,7 @@ export class Connections {
 			client.connection.stream.destroy();
 		};
 		client.on("error", onError);
+		if (bounds.repeatable) this.repeatable.add(client);
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const work = async () => {
 			try {
@@ -289,6 +350,12 @@ export class Connections {
 		}
 		return name;
 	}
+}
+
+/** Closes a connection without a goodbye, which a silent one would never answer. */
+function discard(client: PoolClient): void {
+	client.release(true);
+	client.connection.stream.destroy();
 }
 
 /** Not one of the codes that are retried: a closed pool stays closed. */

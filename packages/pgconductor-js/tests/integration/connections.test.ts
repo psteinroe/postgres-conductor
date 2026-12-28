@@ -300,3 +300,63 @@ test("own() connects like the pool, with its password", async () => {
 	await own.close();
 	await configured.end();
 });
+
+describe("closeSilent()", () => {
+	const pidOf = async () =>
+		(await connections.run(sql<[{ pid: number }]>`select pg_backend_pid() as pid`))[0].pid;
+	test("closes idle connections nothing arrived on since, and keeps the others", async () => {
+		const [quiet, heard] = await Promise.all([pool.connect(), pool.connect()]);
+		heard.release();
+		const pid = await pidOf();
+		const since = performance.now();
+		expect(await pidOf()).toBe(pid);
+		quiet.release();
+		expect(pool.idleCount).toBe(2);
+
+		connections.closeSilent(since);
+		await waitForCondition(() => pool.totalCount === 1 && pool.idleCount === 1);
+		expect(await pidOf()).toBe(pid);
+	});
+
+	test("closes one the app gives back later, once a statement gets it", async () => {
+		const client = await pool.connect();
+		const { rows } = await client.query("select pg_backend_pid() as pid");
+		connections.closeSilent(performance.now());
+		client.release();
+		expect(await pidOf()).not.toBe(rows[0].pid);
+	});
+
+	test("ends only the statement that can run again", async () => {
+		await db.sql`insert into notes (id) values (1)`;
+		const locked = sql<{ id: number }[]>`select id from notes for update`;
+		let once: Promise<unknown> | undefined;
+		let repeatable: Promise<unknown> | undefined;
+		await db.sql.begin(async (tx) => {
+			await tx`select id from notes for update`;
+			once = connections.run(locked);
+			repeatable = connections.run(locked, { repeatable: true });
+			const failed = expect(repeatable).rejects.toMatchObject({ code: "CONNECTION_CLOSED" });
+			await waitForCondition(async () => {
+				// A transaction sees the same activity until it clears it
+				await tx`select pg_stat_clear_snapshot()`;
+				const waiting = await tx`
+					select pid from pg_stat_activity
+					where datname = current_database() and wait_event_type = 'Lock'
+				`;
+				return waiting.length === 2;
+			});
+			connections.closeSilent(performance.now());
+			await failed;
+		});
+		expect(await once).toEqual([{ id: 1 }]);
+	});
+
+	test("leaves a statement alone whose connection was heard since", async () => {
+		await connections.run(value(1));
+		const since = performance.now();
+		await connections.run(value(1));
+		const running = connections.run(sql`select pg_sleep(0.3)`, { repeatable: true });
+		connections.closeSilent(since);
+		await expect(running).resolves.toHaveLength(1);
+	});
+});
