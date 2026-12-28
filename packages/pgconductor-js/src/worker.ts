@@ -551,6 +551,9 @@ export class Worker<
 						// found nothing with nothing held and nothing settled since it started.
 						if (this.settlements !== settlementsBefore) continue;
 						if (this.held.size > 0) {
+							// With nothing running or settling, no execution can become claimable and fill
+							// the batches still open, so they run as they are instead of timing out
+							if (queue.accumulating === this.held.size) queue.flushBatches();
 							await Promise.race([
 								this.waitForSettlement(),
 								waitFor(this.pollIntervalMs, { signal: this.signal }),
