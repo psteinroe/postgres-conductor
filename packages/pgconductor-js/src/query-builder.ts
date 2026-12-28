@@ -1514,6 +1514,8 @@ export class QueryBuilder {
 	// registrations left out, or never included, for graceDays. The worker's own tasks are never
 	// claimed: a replica of an older version registering last marks them, but they still run. The
 	// claim is settled in the same transaction, so nothing else sees its claimant.
+	// The filter spells out is_available: only so does it match the index of open executions. The
+	// indexes on is_available leave out run_at = 'infinity', where idle actors sleep.
 	buildClaimUnregisteredExecutions({
 		claimant,
 		queueName,
@@ -1533,7 +1535,7 @@ export class QueryBuilder {
 				left join pgconductor._private_tasks t on t.key = e.task_key and t.queue = e.queue
 				cross join claim_clock c
 				where e.queue = ${queueName}
-					and e.is_available
+					and e.locked_at is null and e.completed_at is null and e.failed_at is null
 					and e.task_key <> all(${taskKeys}::text[])
 					and (t.unregistered_at < c.now_ts - ${graceDays} * interval '1 day'
 						or t.key is null and e.created_at < c.now_ts - ${graceDays} * interval '1 day')
