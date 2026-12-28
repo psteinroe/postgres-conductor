@@ -186,10 +186,10 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_DB: postgres
         options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
+          --health-cmd "pg_isready -h 127.0.0.1"
+          --health-interval 1s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 60
         ports:
           - 5432:5432
 
@@ -238,13 +238,14 @@ jobs:
         working-directory: packages/pgconductor-js
         run: pnpm run test:unit
 
-  integration-test:
-    name: Integration Test (Postgres ${{ matrix.pg }})
+  integration-shard:
+    name: Integration Shard (Postgres ${{ matrix.pg }}, ${{ matrix.shard }}/3)
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
         pg: [15, 16, 17]
+        shard: [1, 2, 3]
 
     services:
       postgres:
@@ -254,10 +255,10 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_DB: postgres
         options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
+          --health-cmd "pg_isready -h 127.0.0.1"
+          --health-interval 1s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 60
         ports:
           - 5432:5432
 
@@ -277,10 +278,34 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # Every test creates and drops a database, and nothing survives the job
+      - name: Turn off Postgres durability
+        run: |
+          docker exec "$POSTGRES" psql -U postgres \
+            -c "alter system set fsync = off" \
+            -c "alter system set full_page_writes = off" \
+            -c "alter system set synchronous_commit = off" \
+            -c "select pg_reload_conf()"
+        env:
+          POSTGRES: ${{ job.services.postgres.id }}
+
       - name: Integration Tests
         working-directory: packages/pgconductor-js
-        run: pnpm run test:integration
+        run: pnpm run test:integration --shard ${{ matrix.shard }}/3
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
 
-
+  # The ruleset of main requires these names, so resharding needs no ruleset change. always(),
+  # because a skipped job counts as passed: a failed or cancelled shard must fail this one
+  integration-test:
+    name: Integration Test (Postgres ${{ matrix.pg }})
+    if: always()
+    needs: integration-shard
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [15, 16, 17]
+    steps:
+      - name: Every shard passed
+        run: test "${{ needs.integration-shard.result }}" = success

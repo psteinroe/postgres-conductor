@@ -65,6 +65,8 @@ export type GetExecutionsArgs = {
 export type RemoveExecutionsArgs = {
 	queueName: string;
 	batchSize: number;
+	/** `upTo` of the previous batch of the same run: nothing removable is older, except rows it skipped as locked */
+	from?: string | null;
 };
 
 export type ClaimUnregisteredExecutionsArgs = {
@@ -79,8 +81,6 @@ export type ClaimUnregisteredExecutionsArgs = {
 export type DispatchCustomEventsArgs = {
 	eventIds: string[];
 	orchestratorId: string;
-	/** The names of the events. `DatabaseClient` picks the statement by them */
-	eventKeys?: string[];
 };
 
 /**
@@ -173,7 +173,10 @@ export type ScheduleNextCronExecutionArgs = {
 };
 
 /** What a poll for an execution's result reads; `error` only once the execution failed */
-export type ExecutionResultInfo = Pick<ExecutionInfo, "status" | "result" | "error">;
+export type ExecutionResultInfo = Pick<
+	ExecutionInfo,
+	"taskKey" | "queue" | "status" | "result" | "error"
+>;
 
 /** An execution by id (of `task` when given), the open one holding `key`, or the one with `dedupeKey` */
 export type GetExecutionArgs =
@@ -185,6 +188,43 @@ export type LoadStepArgs = {
 	executionId: string;
 	queue: string;
 	key: string;
+};
+
+export type ListStepsArgs = {
+	executionId: string;
+	queue: string;
+	/** Lists the steps saved after this one */
+	after: string;
+	limit: number;
+	/** Lists nothing when the execution has more steps than this */
+	maxScanned: number;
+};
+
+export type SavedStep = {
+	key: string;
+	/** Stored size of the result */
+	bytes: number;
+	compressed: boolean;
+};
+
+export type LoadStepsArgs = {
+	executionId: string;
+	queue: string;
+	/** The first one is always returned, the others while they fit */
+	keys: string[];
+	/** Limit of the json text of the others */
+	maxBytes: number;
+	maxResultBytes: number;
+};
+
+export type LoadedStep = {
+	key: string;
+	/** Null when it is not included */
+	result: Payload | null;
+	/** Stored size, or the size of the json text of a compressed result */
+	bytes: number;
+	/** False when the result did not fit */
+	included: boolean;
 };
 
 export type CountStepsArgs = {
@@ -361,11 +401,6 @@ export type RegisterEventRaceArgs = {
 
 /** Why the database tells an orchestrator to stop */
 export type ShutdownReason = "breaking_migration" | "newer_migration_detected";
-
-/** This many exact matches of one event field make it crowded for `skipCrowdedFields()` */
-const CROWDED_FIELD_MATCHES = 100;
-/** ... and this many make skipping it worth it (`buildFindCrowdedEvents()`) */
-const SKIP_FIELD_MATCHES = 1_000;
 
 export class QueryBuilder {
 	// A transaction's sql builds the same queries, e.g. to claim and settle in one transaction
@@ -593,6 +628,14 @@ export class QueryBuilder {
 		`;
 	}
 
+	/**
+	 * The queue name as an escaped SQL literal. A cached generic plan prunes partitions only by
+	 * constants; with a parameter it covers every queue's partition.
+	 */
+	private queueLiteral(queueName: string) {
+		return this.sql.unsafe(`E'${queueName.replaceAll("\\", "\\\\").replaceAll("'", "''")}'::text`);
+	}
+
 	buildGetExecutions({
 		orchestratorId,
 		queueName,
@@ -602,28 +645,63 @@ export class QueryBuilder {
 		held,
 		dueWithinMs,
 	}: GetExecutionsArgs): PendingQuery<[ClaimResult]> {
+		// A literal, as in settlement, so a cached plan covers only this partition
+		const queue = this.queueLiteral(queueName);
+		// Claims the worker does not hold, such as one whose response was lost. Only claims of earlier
+		// statements: this one may commit after the worker gave up on it (a connection error while it
+		// waited on a lock) and claimed again with a newer statement.
+		const orphaned = () =>
+			held
+				? this.sql`e.queue = ${queue}
+					and e.locked_by = ${orchestratorId}::uuid
+					and not (e.id = any(${this.sql.array(held.ids, 2951)}::uuid[]))
+					and coalesce(e.claim_generation, 0) < ${held.generation}::bigint`
+				: this.sql`false`;
 		return this.sql<[ClaimResult]>`
 			-- Read limit mode from the database so rolling workers cannot bypass new limits.
 			with task_limits as materialized (
 				select exists (
 					select 1
 					from pgconductor._private_tasks t
-					where t.queue = ${queueName}::text
+					where t.queue = ${queue}
 						and (t.concurrency_limit is not null or t.group_concurrency_limit is not null)
 				) as enabled
 			),
-			-- Locking the owner row keeps recovery from deleting it while the claim is in flight. An
-			-- owner that was already deleted claims nothing.
-			claim_clock as materialized (
+			-- The time for what a poll reads without claiming anything. claim_clock is empty then.
+			clock as materialized (
 				select pgconductor._private_current_time() as now_ts
+			),
+			-- Locking the owner row keeps recovery from deleting it while the claim is in flight. An
+			-- owner that was already deleted claims nothing. A row lock makes the transaction a write,
+			-- so a poll whose snapshot has nothing to claim or release takes none and writes nothing:
+			-- every write below needs this row. The lock comes before any lock on an execution, as in
+			-- _private_remove_orchestrators(), so waiting for a recovery here cannot deadlock with it.
+			claim_clock as materialized (
+				select c.now_ts
 				from pgconductor._private_orchestrators o
+				cross join clock c
 				where o.id = ${orchestratorId}::uuid
-				for key share
+					and (
+						-- ordered like the candidates, so it reads the same index and stops at the first
+						(
+							select true
+							from pgconductor._private_executions e
+							where e.queue = ${queue}
+								and e.run_at <= (select now_ts from clock)
+								and e.run_at < 'infinity'::timestamptz
+								and e.is_available = true
+								and e.task_key = any(${this.sql.array(taskKeys, 1009)}::text[])
+							order by e.priority asc, e.run_at asc, e.created_at asc, e.id asc
+							limit 1
+						)
+						or exists (select 1 from pgconductor._private_executions e where ${orphaned()})
+					)
+				for key share of o
 			), unconstrained_candidates as (
 				select e.id
 				from pgconductor._private_executions e
 				where not (select enabled from task_limits)
-					and e.queue = ${queueName}::text
+					and e.queue = ${queue}
 					and e.run_at <= (select now_ts from claim_clock)
 					-- Matches the partial index, which leaves out idle actors and waits without a timeout
 					and e.run_at < 'infinity'::timestamptz
@@ -636,7 +714,7 @@ export class QueryBuilder {
 				select e.task_key, e."group"
 				from pgconductor._private_executions e
 				where (select enabled from task_limits)
-					and e.queue = ${queueName}::text
+					and e.queue = ${queue}
 					and e.locked_at is not null
 					and e.failed_at is null
 					and e.completed_at is null
@@ -660,7 +738,7 @@ export class QueryBuilder {
 				from pgconductor._private_tasks t
 				left join active_tasks at on at.task_key = t.key
 				where (select enabled from task_limits)
-					and t.queue = ${queueName}::text
+					and t.queue = ${queue}
 					and (t.concurrency_limit is null
 						or coalesce(at.active_count, 0) < t.concurrency_limit)
 					and t.key = any(${this.sql.array(taskKeys, 1009)}::text[])
@@ -681,7 +759,7 @@ export class QueryBuilder {
 						coalesce(ag.active_count, 0) as active_group_count
 					from pgconductor._private_executions e
 					left join active_groups ag on ag.task_key = e.task_key and ag."group" = e."group"
-					where e.queue = ${queueName}::text
+					where e.queue = ${queue}
 						and e.task_key = t.key
 						and e.run_at <= (select now_ts from claim_clock)
 						and e.run_at < 'infinity'::timestamptz
@@ -734,7 +812,7 @@ export class QueryBuilder {
 					claim_token = gen_random_uuid(),
 					claim_generation = ${held ? held.generation : null}::bigint
 				from claimable c
-				where e.id = c.id and e.queue = ${queueName}::text and e.is_available = true
+				where e.id = c.id and e.queue = ${queue} and e.is_available = true
 				returning e.id, e.task_key, e.queue, e.payload, e.waiting_on_execution_id,
 					e.waiting_step_key, e.cancelled, e.last_error, e.dedupe_key, e.cron_expression,
 					e.locked_by, e.claim_token, e."group", e.priority, e.run_at, e.created_at,
@@ -778,19 +856,13 @@ export class QueryBuilder {
 			),${
 				held
 					? this.sql`
-			-- Release claims the worker does not hold, such as one whose response was lost. Only
-			-- claims of earlier statements: this one may commit after the worker gave up on it (a
-			-- connection error while it waited on a lock) and claimed again with a newer statement.
 			released_orphans as (
 				update pgconductor._private_executions e
 				set
 					locked_by = null,
 					locked_at = null
 				from claim_clock
-				where e.queue = ${queueName}::text
-					and e.locked_by = ${orchestratorId}::uuid
-					and not (e.id = any(${this.sql.array(held.ids, 2951)}::uuid[]))
-					and coalesce(e.claim_generation, 0) < ${held.generation}::bigint
+				where ${orphaned()}
 			),`
 					: this.sql``
 			} running as materialized (
@@ -799,7 +871,7 @@ export class QueryBuilder {
 					as r(execution_id uuid, claim_token uuid, after_seq bigint)
 				join pgconductor._private_executions e
 					on e.id = r.execution_id
-					and e.queue = ${queueName}::text
+					and e.queue = ${queue}
 					and e.locked_by = ${orchestratorId}::uuid
 					and e.claim_token = r.claim_token
 			), running_signals as (
@@ -813,7 +885,7 @@ export class QueryBuilder {
 					and r.after_seq is not null
 					and (
 						(s.deliver_at is null and s.seq > r.after_seq)
-						or s.deliver_at <= (select now_ts from claim_clock)
+						or s.deliver_at <= (select now_ts from clock)
 					)
 				where not r.cancelled
 			)
@@ -857,12 +929,12 @@ export class QueryBuilder {
 				-- Zero for a row that is due but was not claimable, such as one of a full task
 				(
 					select greatest(coalesce(
-						ceil(extract(epoch from min(e.run_at) - (select now_ts from claim_clock)) * 1000),
+						ceil(extract(epoch from min(e.run_at) - (select now_ts from clock)) * 1000),
 						${dueWithinMs}::float8
 					), 0)::float8
 					from pgconductor._private_executions e
-					where e.queue = ${queueName}::text
-						and e.run_at <= (select now_ts from claim_clock)
+					where e.queue = ${queue}
+						and e.run_at <= (select now_ts from clock)
 							+ ${dueWithinMs}::float8 * interval '1 millisecond'
 						and e.run_at < 'infinity'::timestamptz
 						and e.is_available = true
@@ -890,11 +962,8 @@ export class QueryBuilder {
 
 		// Every reference to the executions table is narrowed to the worker's queue, so it is planned
 		// for one partition; parents may be in any queue, so functions look them up only when needed.
-		// The queue is a literal rather than a parameter, because a cached generic plan prunes only by
-		// constants: each queue gets its own prepared statement, planned once per connection.
-		const queue = this.sql.unsafe(
-			`E'${queueName.replaceAll("\\", "\\\\").replaceAll("'", "''")}'::text`,
-		);
+		// Each queue gets its own prepared statement, planned once per connection.
+		const queue = this.queueLiteral(queueName);
 		// An update or delete that joins a CTE carries a copy of the CTE's whole row for its recheck, and
 		// building it reads every TOASTed column (payload, metadata, last error). Writes therefore join
 		// a subquery of the columns they use; "offset 0" keeps the planner from flattening it.
@@ -907,7 +976,8 @@ export class QueryBuilder {
 				result jsonb, error text,
 				reschedule_in_ms bigint, step_key text, timeout_ms bigint,
 				child_task_name text, child_task_queue text, child_payload jsonb,
-				"group" text, trace_context jsonb, metadata jsonb, signal_names jsonb, final boolean
+				"group" text, priority integer, trace_context jsonb, metadata jsonb, signal_names jsonb,
+				final boolean
 			)
 		)`);
 		// Claimed rows that notify other executions when they end (result waiters, onSettled) are
@@ -943,7 +1013,7 @@ export class QueryBuilder {
 				e.signal_count as execution_signal_count, e.result_waiters,
 				e."group" as execution_group, e.payload as execution_payload,
 				e.attempts as execution_attempts, e.trace_context as execution_trace_context,
-				e.metadata as execution_metadata, e.on_settled
+				e.metadata as execution_metadata, e.on_settled, e.priority as execution_priority
 			from result_data r
 			join pgconductor._private_executions e
 				on e.id = r.execution_id
@@ -1293,8 +1363,8 @@ export class QueryBuilder {
 		)`);
 
 		ctes.push(this.sql`inserted_children as (
-			insert into pgconductor._private_executions (id, task_key, queue, payload, run_at, parent_execution_id, "group", trace_context, metadata)
-			select pgconductor._private_portable_uuidv7(), r.child_task_name, r.child_task_queue, r.child_payload, nt.ts, r.execution_id, r."group", r.trace_context, r.metadata
+			insert into pgconductor._private_executions (id, task_key, queue, payload, run_at, parent_execution_id, "group", trace_context, metadata, priority)
+			select pgconductor._private_portable_uuidv7(), r.child_task_name, r.child_task_queue, r.child_payload, nt.ts, r.execution_id, r."group", r.trace_context, r.metadata, coalesce(r.priority, r.execution_priority)
 			from invoke_child_data r, now_ts nt
 			returning id, parent_execution_id
 		)`);
@@ -1365,8 +1435,13 @@ export class QueryBuilder {
 	buildRemoveExecutions({
 		queueName,
 		batchSize,
-	}: RemoveExecutionsArgs): PendingQuery<{ deleted_count: number }[]> {
-		return this.sql<{ deleted_count: number }[]>`
+		from = null,
+	}: RemoveExecutionsArgs): PendingQuery<{ deleted_count: number; up_to: string | null }[]> {
+		// 0 days counts too: settlement deletes those executions itself, except ones that ended
+		// before the setting was turned on and orphaned children.
+		// A batch takes the oldest removable rows, so the next one starts where it ended instead of
+		// reading the kept history before it again
+		return this.sql<{ deleted_count: number; up_to: string | null }[]>`
 			with cleanup_clock as materialized (
 				select pgconductor._private_current_time() as now_ts
 			),
@@ -1377,7 +1452,8 @@ export class QueryBuilder {
 				cross join cleanup_clock c
 				where e.queue = ${queueName}
 					and e.completed_at is not null
-					and t.remove_on_complete_days > 0
+					and t.remove_on_complete_days >= 0
+					and e.completed_at >= coalesce(${from}::timestamptz, '-infinity')
 					and e.completed_at < c.now_ts - t.remove_on_complete_days * interval '1 day'
 				order by e.completed_at, e.id
 				limit ${batchSize}
@@ -1390,14 +1466,15 @@ export class QueryBuilder {
 				cross join cleanup_clock c
 				where e.queue = ${queueName}
 					and e.failed_at is not null
-					and t.remove_on_fail_days > 0
+					and t.remove_on_fail_days >= 0
+					and e.failed_at >= coalesce(${from}::timestamptz, '-infinity')
 					and e.failed_at < c.now_ts - t.remove_on_fail_days * interval '1 day'
 				order by e.failed_at, e.id
 				limit ${batchSize}
 				for update of e skip locked
 			),
 			batch as (
-				select id, queue
+				select id, queue, terminal_at
 				from (
 					select id, queue, terminal_at from completed_candidates
 					union all
@@ -1412,7 +1489,10 @@ export class QueryBuilder {
 				where e.id = batch.id and e.queue = batch.queue
 				returning 1
 			)
-			select count(*)::int as deleted_count from deleted
+			select
+				(select count(*)::int from deleted) as deleted_count,
+				-- text, because a Date would drop the microseconds
+				(select to_jsonb(max(terminal_at)) #>> '{}' from batch) as up_to
 		`;
 	}
 
@@ -1656,7 +1736,7 @@ export class QueryBuilder {
 	 */
 	buildGetExecutionResult(args: GetExecutionArgs): PendingQuery<ExecutionResultInfo[]> {
 		return this.sql<ExecutionResultInfo[]>`
-			select ${this.executionStatus()}, result,
+			select task_key as "taskKey", queue, ${this.executionStatus()}, result,
 				case when failed_at is not null then last_error end as error
 			from pgconductor._private_executions
 			where ${this.executionLookup(args)}
@@ -1784,6 +1864,90 @@ export class QueryBuilder {
 		return this.sql<[{ result: Payload | null }]>`
 			select result from pgconductor._private_steps
 			where execution_id = ${executionId}::uuid and queue = ${queue}::text and key = ${key}::text
+		`;
+	}
+
+	/**
+	 * Keys and stored sizes of the steps saved after `after`, in the order they were saved; null when
+	 * the execution has more than `maxScanned` steps. It reads all of the execution's steps through
+	 * their primary key, but no results.
+	 */
+	buildListSteps({
+		executionId,
+		queue,
+		after,
+		limit,
+		maxScanned,
+	}: ListStepsArgs): PendingQuery<[{ steps: SavedStep[] | null }]> {
+		return this.sql<[{ steps: SavedStep[] | null }]>`
+			with history as materialized (
+				select count(*) as steps from (
+					select 1 from pgconductor._private_steps
+					where execution_id = ${executionId}::uuid
+					limit ${maxScanned}::int + 1
+				) s
+			), listed as (
+				select s.key, s.created_at,
+					coalesce(pg_column_size(s.result), 0) as bytes,
+					pg_column_compression(s.result) is not null as compressed
+				from pgconductor._private_steps s
+				where (select h.steps from history h) <= ${maxScanned}::int
+					and s.execution_id = ${executionId}::uuid and s.queue = ${queue}::text
+					and s.created_at > (
+						select a.created_at from pgconductor._private_steps a
+						where a.execution_id = ${executionId}::uuid and a.key = ${after}::text
+					)
+				order by s.created_at, s.key
+				limit ${limit}::int
+			)
+			select case when (select h.steps from history h) <= ${maxScanned}::int then coalesce((
+				select jsonb_agg(
+					jsonb_build_object('key', l.key, 'bytes', l.bytes, 'compressed', l.compressed)
+					order by l.created_at, l.key
+				)
+				from listed l
+			), '[]'::jsonb) end as steps
+		`;
+	}
+
+	/**
+	 * Several steps in the order of `keys`, each looked up by its primary key. The first one is
+	 * always returned; the others while the json text of them fits in `maxBytes`. The stored size
+	 * stands for it unless the result is compressed: that can hide any size, so it is measured.
+	 */
+	buildLoadSteps({
+		executionId,
+		queue,
+		keys,
+		maxBytes,
+		maxResultBytes,
+	}: LoadStepsArgs): PendingQuery<LoadedStep[]> {
+		return this.sql<LoadedStep[]>`
+			with steps as materialized (
+				select w.n, w.key, s.result,
+					case
+						when w.n = 1 then 0
+						when pg_column_compression(s.result) is null
+							then coalesce(pg_column_size(s.result), 0)
+						else octet_length(s.result::text)
+					end as bytes
+				from unnest(${this.sql.array(keys, 1009)}::text[]) with ordinality w(key, n)
+				-- The limit keeps the planner from joining all steps of the execution
+				cross join lateral (
+					select s.result from pgconductor._private_steps s
+					where s.execution_id = ${executionId}::uuid and s.queue = ${queue}::text
+						and s.key = w.key
+					limit 1
+				) s
+			), sized as (
+				select s.*, s.bytes <= ${maxResultBytes}::int and ${maxBytes}::int >= sum(
+					case when s.bytes <= ${maxResultBytes}::int then s.bytes else 0 end
+				) over (order by s.n) as included
+				from steps s
+			)
+			select key, case when included then result end as result, bytes, included
+			from sized
+			order by n
 		`;
 	}
 
@@ -2037,10 +2201,10 @@ export class QueryBuilder {
 		`;
 	}
 
-	buildDispatchCustomEvents(
-		{ eventIds, orchestratorId }: DispatchCustomEventsArgs,
-		skipCrowded = false,
-	): PendingQuery<DispatchedEvent[]> {
+	buildDispatchCustomEvents({
+		eventIds,
+		orchestratorId,
+	}: DispatchCustomEventsArgs): PendingQuery<DispatchedEvent[]> {
 		return this.sql<DispatchedEvent[]>`
 			with sources as materialized (
 				select
@@ -2060,7 +2224,7 @@ export class QueryBuilder {
 					and not source.cancelled
 				order by source.id
 				for update of source
-			), ${this.matchSubscriptions(skipCrowded)}, listens as materialized (
+			), ${this.matchSubscriptions()}, listens as materialized (
 				-- delivered by a second statement, which locks the listening executions, so this
 				-- one locks no executions but the waits'. One delivery per execution, with the names
 				-- of the listens the event matched
@@ -2245,13 +2409,45 @@ export class QueryBuilder {
 	 * (`event_id`, `subscription_id`) of every kind. Dispatch and `listListeners` share them, so
 	 * a listener they find is one dispatch delivers to.
 	 *
-	 * `skipCrowded` matches the same subscriptions by another plan (`skipCrowdedFields()`).
-	 * `DatabaseClient` asks for it only when `buildFindCrowdedEvents()` found that it helps.
+	 * The fields of an event are ordered by how many filters share their value (`position`, 1 for
+	 * the most shared, such as a tenant). A filter whose n fields all match exactly has one at
+	 * position n or later, so the field at position p looks up only filters with up to p fields, and
+	 * the other fields of the filters found are checked by primary key. This holds for any order,
+	 * and filters matching by another operator are found by that.
 	 */
-	private matchSubscriptions(skipCrowded: boolean): PendingQuery<Row[]> {
-		const exact = this.exactMatches();
-		const values = skipCrowded ? this.sql`scanned_values` : this.sql`event_values`;
-		return this.sql`${this.eventValues()}
+	private matchSubscriptions(): PendingQuery<Row[]> {
+		return this.sql`event_values as materialized (
+				select source.event_id, source.event_key, field.key as field_name,
+					field.value, jsonb_typeof(field.value) as scalar_type,
+					row_number() over (
+						partition by source.event_id
+						order by jsonb_typeof(field.value) in ('boolean', 'null') desc, shared.filters desc
+					) as position
+				from sources source
+				cross join lateral jsonb_each(source.event_payload) field
+				-- how many filters share the value, up to 100. Only the order depends on it
+				cross join lateral (
+					select count(*) as filters from (
+						(select 1 from pgconductor._private_event_filter_terms term
+						where jsonb_typeof(field.value) = 'string'
+							and term.operator = 'exact'
+							and term.scalar_type = 'string'
+							and term.event_key collate "C" = source.event_key collate "C"
+							and term.field_name collate "C" = field.key collate "C"
+							and term.text_value collate "C" = (field.value #>> '{}') collate "C"
+						order by term.field_count limit 100)
+						union all
+						(select 1 from pgconductor._private_event_filter_terms term
+						where jsonb_typeof(field.value) = 'number'
+							and term.operator = 'exact'
+							and term.scalar_type = 'number'
+							and term.event_key = source.event_key
+							and term.field_name = field.key
+							and term.number_value = case when jsonb_typeof(field.value) = 'number'
+								then (field.value #>> '{}')::numeric end
+						order by term.field_count limit 100)
+					) term
+				) shared
 			), event_prefixes as materialized (
 				select
 					event_value.event_id,
@@ -2273,31 +2469,59 @@ export class QueryBuilder {
 				cross join generate_series(
 					term.shortest, least(term.longest, length(event_value.value #>> '{}'))
 				) prefix_length
-				where event_value.scalar_type = 'string'${
-					skipCrowded ? this.sql`), ${this.skipCrowdedFields()}` : this.sql``
-				}
-			), raw_matched_fields as (
-				select event_value.event_id, term.subscription_id, term.field_name
-				from ${values} event_value
+				where event_value.scalar_type = 'string'
+			), found_fields as (
+				select event_value.event_id, term.subscription_id, term.field_name,
+					term.field_count
+				from event_values event_value
 				join pgconductor._private_event_filter_terms term
-					on ${exact.string}
+					on term.operator = 'exact'
+					and term.field_count <= event_value.position
+					and term.scalar_type = 'string'
+					and event_value.scalar_type = 'string'
+					and term.event_key collate "C" = event_value.event_key collate "C"
+					and term.field_name collate "C" = event_value.field_name collate "C"
+					and term.text_value collate "C" = (event_value.value #>> '{}') collate "C"
 				union all
-				select event_value.event_id, term.subscription_id, term.field_name
-				from ${values} event_value
+				select event_value.event_id, term.subscription_id, term.field_name,
+					term.field_count
+				from event_values event_value
 				join pgconductor._private_event_filter_terms term
-					on ${exact.number}
+					on term.operator = 'exact'
+					and term.field_count <= event_value.position
+					and term.scalar_type = 'number'
+					and event_value.scalar_type = 'number'
+					and term.event_key = event_value.event_key
+					and term.field_name = event_value.field_name
+					and term.number_value = case when event_value.scalar_type = 'number'
+						then (event_value.value #>> '{}')::numeric end
 				union all
-				select event_value.event_id, term.subscription_id, term.field_name
-				from ${values} event_value
+				select event_value.event_id, term.subscription_id, term.field_name,
+					term.field_count
+				from event_values event_value
 				join pgconductor._private_event_filter_terms term
-					on ${exact.boolean}
+					on term.operator = 'exact'
+					and term.field_count <= event_value.position
+					and term.scalar_type = 'boolean'
+					and event_value.scalar_type = 'boolean'
+					and term.event_key = event_value.event_key
+					and term.field_name = event_value.field_name
+					and term.boolean_value = case when event_value.scalar_type = 'boolean'
+						then (event_value.value #>> '{}')::boolean end
 				union all
-				select event_value.event_id, term.subscription_id, term.field_name
-				from ${values} event_value
+				select event_value.event_id, term.subscription_id, term.field_name,
+					term.field_count
+				from event_values event_value
 				join pgconductor._private_event_filter_terms term
-					on ${exact.null}
+					on term.operator = 'exact'
+					and term.field_count <= event_value.position
+					and term.scalar_type = 'null'
+					and event_value.scalar_type = 'null'
+					and term.event_key = event_value.event_key
+					and term.field_name = event_value.field_name
 				union all
-				select event_prefix.event_id, term.subscription_id, term.field_name
+				select event_prefix.event_id, term.subscription_id, term.field_name,
+					term.field_count
 				from event_prefixes event_prefix
 				join pgconductor._private_event_filter_terms term
 					on term.operator = 'prefix'
@@ -2306,7 +2530,8 @@ export class QueryBuilder {
 					and term.prefix_length = event_prefix.prefix_length
 					and term.text_value collate "C" = event_prefix.prefix_value collate "C"
 				union all
-				select event_value.event_id, term.subscription_id, term.field_name
+				select event_value.event_id, term.subscription_id, term.field_name,
+					term.field_count
 				from event_values event_value
 				join pgconductor._private_event_filter_terms term
 					on term.operator = 'numeric_range'
@@ -2316,7 +2541,8 @@ export class QueryBuilder {
 					and term.number_range @> case when event_value.scalar_type = 'number'
 						then (event_value.value #>> '{}')::numeric end
 				union all
-				select event_value.event_id, term.subscription_id, term.field_name
+				select event_value.event_id, term.subscription_id, term.field_name,
+					term.field_count
 				from event_values event_value
 				join pgconductor._private_event_filter_terms term
 					on term.event_key = event_value.event_key
@@ -2324,7 +2550,8 @@ export class QueryBuilder {
 					and term.operator = 'exists'
 					and term.boolean_value
 				union all
-				select source.event_id, term.subscription_id, term.field_name
+				select source.event_id, term.subscription_id, term.field_name,
+					term.field_count
 				from sources source
 				join pgconductor._private_event_filter_terms term
 					on term.event_key = source.event_key
@@ -2332,7 +2559,8 @@ export class QueryBuilder {
 					and not term.boolean_value
 				where not source.event_payload ? term.field_name
 				union all
-				select event_value.event_id, term.subscription_id, term.field_name
+				select event_value.event_id, term.subscription_id, term.field_name,
+					term.field_count
 				from event_values event_value
 				join pgconductor._private_event_filter_terms term
 					on term.event_key = event_value.event_key
@@ -2350,10 +2578,37 @@ export class QueryBuilder {
 							then (event_value.value #>> '{}')::boolean end
 					when 'null' then event_value.scalar_type <> 'null'
 					else false
-				end${skipCrowded ? this.sql`), ${this.checkSkippedFields()}` : this.sql``}
+				end
+			), raw_matched_fields as (
+				select found.event_id, found.subscription_id, found.field_name
+				from found_fields found
+				union all
+				-- the exact fields the filters found were not looked up by
+				select found.event_id, term.subscription_id, term.field_name
+				from (
+					select distinct event_id, subscription_id from found_fields where field_count > 1
+				) found
+				-- "offset 0" keeps this a lookup by primary key per filter
+				cross join lateral (
+					select terms.*
+					from pgconductor._private_event_filter_terms terms
+					where terms.subscription_id = found.subscription_id
+						and terms.operator = 'exact'
+					offset 0
+				) term
+				join event_values event_value
+					on event_value.event_id = found.event_id
+					and event_value.field_name = term.field_name
+					and event_value.position < term.field_count
+				where event_value.value = case term.scalar_type
+					when 'string' then to_jsonb(term.text_value)
+					when 'number' then to_jsonb(term.number_value)
+					when 'boolean' then to_jsonb(term.boolean_value)
+					else 'null'::jsonb
+				end
 			), matched_subscriptions as materialized (
 				select matched.event_id, matched.subscription_id
-				from ${skipCrowded ? this.sql`all_matched_fields` : this.sql`raw_matched_fields`} matched
+				from raw_matched_fields matched
 				join pgconductor._private_custom_event_subscriptions subscription
 					on subscription.id = matched.subscription_id
 				group by matched.event_id, matched.subscription_id,
@@ -2368,206 +2623,17 @@ export class QueryBuilder {
 			)`;
 	}
 
-	/** The CTE with the fields of the events of `sources`, one row each (left open) */
-	private eventValues(): PendingQuery<Row[]> {
-		return this.sql`event_values as materialized (
-				select source.event_id, source.event_key, field.key as field_name,
-					field.value, jsonb_typeof(field.value) as scalar_type
-				from sources source
-				cross join lateral jsonb_each(source.event_payload) field`;
-	}
-
-	/** When an exact `term` matches a field of an event (`event_value`). Each type has its index */
-	private exactMatches() {
-		return {
-			string: this.sql`term.operator = 'exact'
-					and term.scalar_type = 'string'
-					and event_value.scalar_type = 'string'
-					and term.event_key collate "C" = event_value.event_key collate "C"
-					and term.field_name collate "C" = event_value.field_name collate "C"
-					and term.text_value collate "C" = (event_value.value #>> '{}') collate "C"`,
-			number: this.sql`term.operator = 'exact'
-					and term.scalar_type = 'number'
-					and event_value.scalar_type = 'number'
-					and term.event_key = event_value.event_key
-					and term.field_name = event_value.field_name
-					and term.number_value = case when event_value.scalar_type = 'number'
-						then (event_value.value #>> '{}')::numeric end`,
-			boolean: this.sql`term.operator = 'exact'
-					and term.scalar_type = 'boolean'
-					and event_value.scalar_type = 'boolean'
-					and term.event_key = event_value.event_key
-					and term.field_name = event_value.field_name
-					and term.boolean_value = case when event_value.scalar_type = 'boolean'
-						then (event_value.value #>> '{}')::boolean end`,
-			null: this.sql`term.operator = 'exact'
-					and term.scalar_type = 'null'
-					and event_value.scalar_type = 'null'
-					and term.event_key = event_value.event_key
-					and term.field_name = event_value.field_name`,
-		};
-	}
-
-	/** How many exact terms match an `event_value`, counted up to a limit */
-	private countExactMatches(limit: number): PendingQuery<Row[]> {
-		const exact = this.exactMatches();
-		// ordered like the indexes, so that the limit never makes a sequential scan look cheap
-		const probe = (matches: PendingQuery<Row[]>) => this.sql`(
-			select 1 from pgconductor._private_event_filter_terms term
-			where ${matches}
-			order by term.subscription_id
-			limit ${this.sql.unsafe(String(limit))}
-		)`;
-		return this.sql`(select count(*) from (
-			${probe(exact.string)} union all ${probe(exact.number)}
-			union all ${probe(exact.boolean)} union all ${probe(exact.null)}
-		) matching)`;
-	}
-
-	/**
-	 * The CTEs that decide which exact fields of an event `matchSubscriptions()` does not scan:
-	 * `skipped_values`, and `scanned_values` for the rest (left open).
-	 *
-	 * A filter's fields are ANDed. So of an event with n crowded fields (an exact value many terms
-	 * match, such as a tenant), a filter requiring more than n fields also matches on another field
-	 * or by another operator, which finds it without scanning the crowded ones. The filters
-	 * requiring n fields or fewer (`narrow_filters`) are candidates as well; an event with many of
-	 * them skips nothing.
-	 */
-	private skipCrowdedFields(): PendingQuery<Row[]> {
-		// a literal, so that a generic plan knows the limits
-		const crowded = this.sql.unsafe(String(CROWDED_FIELD_MATCHES));
-		return this.sql`crowded_values as materialized (
-				select event_value.*,
-					count(*) over (partition by event_value.event_id) as crowded_fields
-				from event_values event_value
-				where ${this.countExactMatches(CROWDED_FIELD_MATCHES)} = ${crowded}
-			), narrow_filters as materialized (
-				-- once per event name, not per event: it may walk many dead index entries
-				select crowd.event_key, crowd.crowded_fields, array(
-					select subscription.id
-					from pgconductor._private_custom_event_subscriptions subscription
-					where subscription.event_key = crowd.event_key
-						and subscription.required_field_count between 1 and crowd.crowded_fields
-					order by subscription.required_field_count, subscription.id
-					limit ${crowded}
-				) as subscription_ids
-				from (select distinct event_key, crowded_fields from crowded_values) crowd
-			), skipped_values as materialized (
-				select crowd.*, narrow.subscription_ids
-				from crowded_values crowd
-				join narrow_filters narrow on narrow.event_key = crowd.event_key
-					and narrow.crowded_fields = crowd.crowded_fields
-				where cardinality(narrow.subscription_ids) < ${crowded}
-			), scanned_values as materialized (
-				select event_value.*
-				from event_values event_value
-				where not exists (
-					select 1 from skipped_values skipped
-					where skipped.event_id = event_value.event_id
-						and skipped.field_name = event_value.field_name
-				)`;
-	}
-
-	/** Adds the matches on `skipped_values` of every subscription that may match its event */
-	private checkSkippedFields(): PendingQuery<Row[]> {
-		return this.sql`candidates_to_check as materialized (
-				select matched.event_id, matched.subscription_id
-				from raw_matched_fields matched
-				where matched.event_id in (select skipped.event_id from skipped_values skipped)
-				union
-				select skipped.event_id, unnest(skipped.subscription_ids)
-				from skipped_values skipped
-			), all_matched_fields as (
-				select matched.event_id, matched.subscription_id, matched.field_name
-				from raw_matched_fields matched
-				union all
-				select skipped.event_id, term.subscription_id, term.field_name
-				from candidates_to_check candidate
-				-- "offset 0" keeps this a lookup by primary key per candidate
-				cross join lateral (
-					select terms.*
-					from pgconductor._private_event_filter_terms terms
-					where terms.subscription_id = candidate.subscription_id
-						and terms.operator = 'exact'
-					offset 0
-				) term
-				join skipped_values skipped on skipped.event_id = candidate.event_id
-					and skipped.field_name = term.field_name
-				where case
-					when term.scalar_type <> skipped.scalar_type then false
-					when term.scalar_type = 'string' then
-						term.text_value collate "C" = (skipped.value #>> '{}') collate "C"
-					when term.scalar_type = 'number' then
-						term.number_value = (skipped.value #>> '{}')::numeric
-					when term.scalar_type = 'boolean' then
-						term.boolean_value = (skipped.value #>> '{}')::boolean
-					else true
-				end`;
-	}
-
-	/**
-	 * The names among these events whose matching gains from skipping crowded fields: a value that
-	 * very many filters share, and few filters that need checking for another reason. Only a
-	 * choice of plan depends on it, never what matches.
-	 */
-	buildFindCrowdedEvents(
-		events: { eventIds: string[] } | { event: string; payload: Payload },
-	): PendingQuery<{ event_key: string }[]> {
-		const many = this.sql.unsafe(String(SKIP_FIELD_MATCHES));
-		const few = this.sql.unsafe(String(CROWDED_FIELD_MATCHES));
-		// one branch per partial index
-		const otherOperators = this.sql`(select count(*) from (
-			(select 1 from pgconductor._private_event_filter_terms term
-			where term.operator = 'prefix'
-				and term.event_key collate "C" = event_value.event_key collate "C" limit ${few})
-			union all
-			(select 1 from pgconductor._private_event_filter_terms term
-			where term.operator = 'numeric_range' and term.event_key = event_value.event_key limit ${few})
-			union all
-			(select 1 from pgconductor._private_event_filter_terms term
-			where term.operator = 'exists' and term.boolean_value
-				and term.event_key = event_value.event_key limit ${few})
-			union all
-			(select 1 from pgconductor._private_event_filter_terms term
-			where term.operator = 'exists' and not term.boolean_value
-				and term.event_key = event_value.event_key limit ${few})
-			union all
-			(select 1 from pgconductor._private_event_filter_terms term
-			where term.operator = 'anything_but' and term.event_key = event_value.event_key limit ${few})
-		) other)`;
-		return this.sql<{ event_key: string }[]>`
-			with sources as materialized (
-				${
-					"eventIds" in events
-						? this.sql`select source.id as event_id, source.payload ->> 'eventKey' as event_key,
-							source.payload -> 'payload' as event_payload
-						from pgconductor._private_executions source
-						where source.id = any(${this.sql.array(events.eventIds, 2951)}::uuid[])
-							and source.queue = 'pgconductor.internal'`
-						: this.sql`select '00000000-0000-0000-0000-000000000000'::uuid as event_id,
-							${events.event}::text as event_key,
-							${this.sql.json(events.payload)}::jsonb as event_payload`
-				}
-			), ${this.eventValues()}
-			), ${this.skipCrowdedFields()}
-			)
-			select distinct event_value.event_key
-			from skipped_values event_value
-			where ${this.countExactMatches(SKIP_FIELD_MATCHES)} = ${many}
-				and ${otherOperators} < ${few}
-		`;
-	}
-
-	buildListListeners(
-		{ event, payload, task, limit }: ListListenersArgs,
-		skipCrowded = false,
-	): PendingQuery<ListenerInfo[]> {
+	buildListListeners({
+		event,
+		payload,
+		task,
+		limit,
+	}: ListListenersArgs): PendingQuery<ListenerInfo[]> {
 		return this.sql<ListenerInfo[]>`
 			with sources as materialized (
 				select '00000000-0000-0000-0000-000000000000'::uuid as event_id,
 					${event}::text as event_key, ${this.sql.json(payload)}::jsonb as event_payload
-			), ${this.matchSubscriptions(skipCrowded)}
+			), ${this.matchSubscriptions()}
 			select e.id, e.task_key as "taskKey", e.queue,
 				case when e.locked_by is not null then 'running' else 'pending' end as status,
 				e.key, e.payload, e.state, e.metadata, ${this.listensOf(this.sql`e.id`)} as listens,

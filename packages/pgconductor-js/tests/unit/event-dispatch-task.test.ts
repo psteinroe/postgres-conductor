@@ -61,7 +61,7 @@ test("dispatches from ordinary batch event execution metadata", async () => {
 	);
 
 	expect(dispatchCustomEvents).toHaveBeenCalledWith(
-		{ eventIds: [id], orchestratorId: owner, eventKeys: ["order.created"] },
+		{ eventIds: [id], orchestratorId: owner },
 		{ signal: batchContext.signal },
 	);
 	expect(result).toBeUndefined();

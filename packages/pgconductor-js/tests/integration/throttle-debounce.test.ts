@@ -384,6 +384,7 @@ describe("Throttle and Debounce Integration", () => {
 		});
 
 		await conductor.ensureInstalled();
+		await db.clock.set(MID_SLOT);
 
 		// First invoke - should succeed
 		const id1 = await conductor.invoke(
@@ -394,8 +395,8 @@ describe("Throttle and Debounce Integration", () => {
 
 		expect(id1).toBeTruthy();
 
-		// Wait for slot to expire (2+ seconds)
-		await new Promise((resolve) => setTimeout(resolve, 2100));
+		// The slot expires (2+ seconds)
+		await db.clock.advance(2100);
 
 		// Second invoke in new slot - should succeed
 		const id2 = await conductor.invoke(
