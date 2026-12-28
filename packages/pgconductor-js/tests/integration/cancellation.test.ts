@@ -6,6 +6,7 @@ import { Orchestrator } from "../../src/orchestrator";
 import { defineTask } from "../../src/task-definition";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { TaskSchemas } from "../../src/schemas";
+import { Deferred } from "../../src/lib/deferred";
 import { QueryBuilder } from "../../src/query-builder";
 import { waitForCondition } from "../test-utils";
 
@@ -98,6 +99,9 @@ describe("Cancellation Support", () => {
 			returns: z.object({ completed: z.boolean() }),
 		});
 
+		const started = new Deferred<void>();
+		const finish = new Deferred<void>();
+
 		const conductor = Conductor.create({
 			sql: db.sql,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
@@ -109,7 +113,8 @@ describe("Cancellation Support", () => {
 			{ invocable: true },
 			async (event, _ctx) => {
 				if (event.name === "pgconductor.invoke") {
-					await new Promise((r) => setTimeout(r, 10000));
+					started.resolve();
+					await finish.promise;
 					return { completed: true };
 				}
 				throw new Error("Unexpected event type");
@@ -128,7 +133,7 @@ describe("Cancellation Support", () => {
 		await conductor.invoke({ name: "long-running-task" }, {});
 
 		// Wait for task to start executing
-		await new Promise((r) => setTimeout(r, 200));
+		await started.promise;
 
 		// Get execution ID
 		const executions = await db.sql<{ id: string; locked_by: string | null }[]>`
@@ -160,6 +165,7 @@ describe("Cancellation Support", () => {
 		expect(cancelledExecution[0]?.cancelled).toBe(true);
 		expect(cancelledExecution[0]?.failed_at).toBeNull(); // Not failed yet
 
+		finish.resolve();
 		await orchestrator.stop();
 	}, 15000);
 
@@ -286,6 +292,9 @@ describe("Cancellation Support", () => {
 			returns: z.object({ result: z.string() }),
 		});
 
+		const started = new Deferred<void>();
+		const finish = new Deferred<void>();
+
 		const conductor = Conductor.create({
 			sql: db.sql,
 			tasks: TaskSchemas.fromSchema([parentDef, childDef]),
@@ -309,7 +318,8 @@ describe("Cancellation Support", () => {
 			{ invocable: true },
 			async (event, _ctx) => {
 				if (event.name === "pgconductor.invoke") {
-					await new Promise((r) => setTimeout(r, 10000));
+					started.resolve();
+					await finish.promise;
 					return { result: "child done" };
 				}
 				throw new Error("Unexpected event");
@@ -328,7 +338,15 @@ describe("Cancellation Support", () => {
 		await conductor.invoke({ name: "parent-task" }, {});
 
 		// Wait for parent to start and invoke child
-		await new Promise((r) => setTimeout(r, 300));
+		await waitForCondition(async () => {
+			const [parent] = await db.sql<{ suspended: boolean }[]>`
+				select waiting_on_execution_id is not null as suspended
+				from pgconductor._private_executions
+				where task_key = 'parent-task'
+			`;
+			return parent?.suspended === true;
+		});
+		await started.promise;
 
 		// Get parent execution
 		const parentExecs = await db.sql<{ id: string; waiting_on_execution_id: string | null }[]>`
@@ -356,6 +374,7 @@ describe("Cancellation Support", () => {
 		expect(failedParent[0]!.failed_at).not.toBeNull();
 		expect(failedParent[0]!.last_error).toBe("Cancelled by user");
 
+		finish.resolve();
 		await orchestrator.stop();
 	}, 15000);
 
@@ -374,6 +393,9 @@ describe("Cancellation Support", () => {
 			payload: z.object({}),
 			returns: z.object({ result: z.string() }),
 		});
+
+		const started = new Deferred<void>();
+		const finish = new Deferred<void>();
 
 		const conductor = Conductor.create({
 			sql: db.sql,
@@ -402,7 +424,8 @@ describe("Cancellation Support", () => {
 			{ invocable: true },
 			async (event, _ctx) => {
 				if (event.name === "pgconductor.invoke") {
-					await new Promise((r) => setTimeout(r, 10000));
+					started.resolve();
+					await finish.promise;
 					return { result: "child done" };
 				}
 				throw new Error("Unexpected event");
@@ -421,7 +444,7 @@ describe("Cancellation Support", () => {
 		await conductor.invoke({ name: "parent-task-2" }, {});
 
 		// Wait for child to be created and start running
-		await new Promise((r) => setTimeout(r, 300));
+		await started.promise;
 
 		// Get child execution
 		const childExecs = await db.sql<{ id: string; locked_by: string | null }[]>`
@@ -448,6 +471,7 @@ describe("Cancellation Support", () => {
 
 		expect(cancelledChild[0]!.cancelled).toBe(true);
 
+		finish.resolve();
 		await orchestrator.stop();
 	}, 15000);
 
@@ -603,6 +627,9 @@ describe("Cancellation Support", () => {
 			returns: z.object({ result: z.string() }),
 		});
 
+		const started = new Deferred<void>();
+		const finish = new Deferred<void>();
+
 		const conductor = Conductor.create({
 			sql: db.sql,
 			tasks: TaskSchemas.fromSchema([taskDef]),
@@ -614,7 +641,8 @@ describe("Cancellation Support", () => {
 			{ invocable: true },
 			async (event, _ctx) => {
 				if (event.name === "pgconductor.invoke") {
-					await new Promise((r) => setTimeout(r, 10000));
+					started.resolve();
+					await finish.promise;
 					return { result: "done" };
 				}
 				throw new Error("Unexpected event");
@@ -631,7 +659,7 @@ describe("Cancellation Support", () => {
 
 		await conductor.invoke({ name: "long-task" }, {});
 
-		await new Promise((r) => setTimeout(r, 300));
+		await started.promise;
 
 		const executions = await db.sql<
 			{
@@ -702,6 +730,7 @@ describe("Cancellation Support", () => {
 		expect(failedExec[0]!.locked_by).toBeNull();
 
 		await survivor.stop();
+		finish.resolve();
 		await orchestrator.stop();
 	}, 15000);
 
@@ -715,6 +744,9 @@ describe("Cancellation Support", () => {
 			returns: z.object({ result: z.string() }),
 		});
 
+		const started = new Deferred<void>();
+		const finish = new Deferred<void>();
+
 		const conductor = Conductor.create({
 			sql: db.sql,
 			tasks: TaskSchemas.fromSchema([taskDef]),
@@ -726,7 +758,8 @@ describe("Cancellation Support", () => {
 			{ invocable: true },
 			async (event, _ctx) => {
 				if (event.name === "pgconductor.invoke") {
-					await new Promise((r) => setTimeout(r, 10000));
+					started.resolve();
+					await finish.promise;
 					return { result: "done" };
 				}
 				throw new Error("Unexpected event");
@@ -743,7 +776,7 @@ describe("Cancellation Support", () => {
 
 		await conductor.invoke({ name: "custom-reason-task" }, {});
 
-		await new Promise((r) => setTimeout(r, 300));
+		await started.promise;
 
 		const executions = await db.sql<{ id: string }[]>`
 			select id
@@ -758,7 +791,15 @@ describe("Cancellation Support", () => {
 		});
 		expect(cancelled).toBe(true);
 
-		await new Promise((r) => setTimeout(r, 200));
+		// The reason is kept once the running execution settled
+		await waitForCondition(async () => {
+			const [execution] = await db.sql<{ failed: boolean }[]>`
+				select failed_at is not null as failed
+				from pgconductor._private_executions
+				where id = ${execId}::uuid
+			`;
+			return execution?.failed === true;
+		});
 
 		const failedExec = await db.sql<
 			{
@@ -772,6 +813,7 @@ describe("Cancellation Support", () => {
 
 		expect(failedExec[0]!.last_error).toBe("User requested immediate shutdown");
 
+		finish.resolve();
 		await orchestrator.stop();
 	}, 15000);
 
@@ -785,6 +827,9 @@ describe("Cancellation Support", () => {
 			returns: z.object({ result: z.string() }),
 		});
 
+		const started = new Deferred<void>();
+		const finish = new Deferred<void>();
+
 		const conductor = Conductor.create({
 			sql: db.sql,
 			tasks: TaskSchemas.fromSchema([taskDef]),
@@ -796,7 +841,8 @@ describe("Cancellation Support", () => {
 			{ invocable: true },
 			async (event, _ctx) => {
 				if (event.name === "pgconductor.invoke") {
-					await new Promise((r) => setTimeout(r, 10000));
+					started.resolve();
+					await finish.promise;
 					return { result: "done" };
 				}
 				throw new Error("Unexpected event");
@@ -813,12 +859,20 @@ describe("Cancellation Support", () => {
 
 		const execId = await conductor.invoke({ name: "conductor-cancel-task" }, {});
 
-		await new Promise((r) => setTimeout(r, 300));
+		await started.promise;
 
 		const cancelled = await conductor.cancel(execId, { reason: "Cancelled from conductor" });
 		expect(cancelled).toBe(true);
 
-		await new Promise((r) => setTimeout(r, 200));
+		// The reason is kept once the running execution settled
+		await waitForCondition(async () => {
+			const [execution] = await db.sql<{ failed: boolean }[]>`
+				select failed_at is not null as failed
+				from pgconductor._private_executions
+				where id = ${execId}::uuid
+			`;
+			return execution?.failed === true;
+		});
 
 		const failedExec = await db.sql<
 			{
@@ -832,6 +886,7 @@ describe("Cancellation Support", () => {
 
 		expect(failedExec[0]!.last_error).toBe("Cancelled from conductor");
 
+		finish.resolve();
 		await orchestrator.stop();
 	}, 15000);
 

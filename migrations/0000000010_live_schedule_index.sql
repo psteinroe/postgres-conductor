@@ -22,6 +22,7 @@ create or replace function pgconductor._private_manage_queue_partition()
 as $function$
 declare
   v_partition_name text;
+  v_give_up_at timestamptz;
 begin
   -- readable prefix plus a hash of the exact queue name, e.g. executions_default_c21f969b.
   -- sized so that the longest index name below stays within 63 bytes.
@@ -30,10 +31,19 @@ begin
     || '_' || left(md5(coalesce(new.name, old.name)), 8);
 
   if tg_op = 'INSERT' then
+    -- creating the table as a partition takes an access exclusive lock on the executions of every
+    -- queue: it waits for each open transaction that touched one, and all claims and invokes wait
+    -- behind it. so the table is created on its own, with its indexes, and attached last
     execute format(
-      'create table pgconductor.%I partition of pgconductor._private_executions for values in (%L) with (fillfactor=70)',
+      'create table pgconductor.%I (like pgconductor._private_executions including constraints including defaults including generated including storage including compression) with (fillfactor=70)%s',
       v_partition_name,
-      new.name
+      -- a partition is created in its parent's tablespace
+      (
+        select format(' tablespace %I', space.spcname)
+        from pg_class parent
+        join pg_tablespace space on space.oid = parent.reltablespace
+        where parent.oid = 'pgconductor._private_executions'::regclass
+      )
     );
 
     -- create indices
@@ -108,7 +118,48 @@ begin
       v_partition_name
     );
 
-    RETURN NEW;
+    -- attaching takes a share update exclusive lock on the executions table, which reads and writes
+    -- do not conflict with, and a share row exclusive lock on each table that references it. the
+    -- latter waits for open transactions that wrote to the table, and later writes wait behind it,
+    -- so an attempt waits 200 ms at most. a failed one releases its locks, for writes to go on
+    -- before the next. deadlock_timeout is longer, so when a transaction that holds one of these
+    -- tables needs another, the registration gives way
+    v_give_up_at := clock_timestamp() + interval '10 seconds';
+    loop
+      begin
+        -- only other new queues wait for this lock, so waiting for it needs no limit
+        lock table only pgconductor._private_executions in share update exclusive mode;
+
+        -- applies until the transaction ends, as these locks do: whatever else the registration
+        -- waits for, writes of every queue wait with it
+        perform set_config('lock_timeout', '200ms', true);
+
+        -- in the order transactions write to them (a signal is stored before the step it resolves).
+        -- attaching alone would lock steps first, and hold them while it waits for signals
+        lock table
+          pgconductor._private_execution_signals,
+          pgconductor._private_custom_event_subscriptions,
+          pgconductor._private_steps
+          in share row exclusive mode;
+        exit;
+      exception when lock_not_available then
+        -- the client tries again, unless it was stopped meanwhile
+        if clock_timestamp() > v_give_up_at then
+          raise;
+        end if;
+      end;
+      perform pg_sleep(0.8);
+    end loop;
+
+    -- the table is empty, so attaching scans nothing. it adds the parent's indexes, constraints
+    -- and foreign keys
+    execute format(
+      'alter table pgconductor._private_executions attach partition pgconductor.%I for values in (%L)',
+      v_partition_name,
+      new.name
+    );
+
+    return new;
 
   elsif tg_op = 'UPDATE' then
     -- protect queues required by the runtime

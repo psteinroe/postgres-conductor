@@ -226,6 +226,8 @@ describe("Execution results", () => {
 			const read = await db.client.getExecutionResult({ executionId });
 
 			expect(read).toEqual({
+				taskKey: "add",
+				queue: "default",
 				status,
 				result: status === "completed" ? { sum: 3 } : null,
 				error,

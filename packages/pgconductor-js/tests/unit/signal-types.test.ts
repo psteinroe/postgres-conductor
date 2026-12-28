@@ -216,23 +216,23 @@ describe("signal types", () => {
 			// By execution id alone, untyped as before
 			await conductor.signal("execution-id", { name: "input", id: "7", payload: "anything" });
 
-			// @ts-expect-error - not a Delivery
 			await conductor.signal(
+				// @ts-expect-error - not a Delivery
 				{ task: { name: "session" }, key: "k" },
 				{ name: "input", id: "1", payload: { text: 1 } },
 			);
-			// @ts-expect-error - a declared signal needs its payload
 			await conductor.signal(
+				// @ts-expect-error - a declared signal needs its payload
 				{ task: { name: "session" }, id: "execution-id" },
 				{ name: "input", id: "1" },
 			);
-			// @ts-expect-error - not a status
 			await conductor.signal(
+				// @ts-expect-error - not a status
 				{ task: { name: "approval" }, key: "k" },
 				{ name: "decision", id: "4", payload: { status: "maybe", by: "u1" } },
 			);
-			// @ts-expect-error - not a task of the catalog
 			await conductor.signal(
+				// @ts-expect-error - not a task of the catalog
 				{ task: { name: "missing" }, id: "execution-id" },
 				{ name: "input", id: "1" },
 			);
@@ -291,8 +291,8 @@ describe("signal types", () => {
 				input: { thread: "t" },
 			});
 			if (false) {
-				// @ts-expect-error - not a Delivery
 				await ctx.sendSignal(
+					// @ts-expect-error - not a Delivery
 					{ task: { name: "session" }, id: "execution-id" },
 					{ name: "input", id: "1", payload: { from: "u1" } },
 				);

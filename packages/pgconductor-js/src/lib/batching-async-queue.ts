@@ -110,6 +110,22 @@ export class BatchingAsyncQueue<T extends { task_key: string }> implements Polla
 		});
 	}
 
+	/**
+	 * Number of items waiting for their batch to fill or time out.
+	 */
+	get accumulating(): number {
+		let count = 0;
+		for (const { items } of this.batches.values()) count += items.length;
+		return count;
+	}
+
+	/**
+	 * Emit every batch as it is, without waiting for its size or timeout.
+	 */
+	flushBatches(): void {
+		for (const taskKey of this.batches.keys()) this.flushBatch(taskKey);
+	}
+
 	private emitGroup(group: BatchGroup<T>): void {
 		if (this.closed) return;
 
@@ -191,10 +207,8 @@ export class BatchingAsyncQueue<T extends { task_key: string }> implements Polla
 	close(): void {
 		if (this.closed) return;
 
-		// Flush all pending batches before closing, since emitGroup drops groups once closed
-		for (const taskKey of this.batches.keys()) {
-			this.flushBatch(taskKey);
-		}
+		// Before closing, since emitGroup drops groups once closed
+		this.flushBatches();
 
 		// Now mark as closed
 		this.closed = true;

@@ -72,6 +72,7 @@ describe("Cron Scheduling", () => {
 
 	test("cron execution schedules next occurrence", async () => {
 		const db = await pool.child();
+		await db.clock.set(new Date("2024-01-01T12:00:00Z"));
 
 		const taskDefinition = defineTask({
 			name: "frequent-sync",
@@ -81,6 +82,7 @@ describe("Cron Scheduling", () => {
 			sql: db.sql,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
+			clock: db.clock,
 		});
 
 		const executions = vi.fn(() => {});
@@ -103,6 +105,7 @@ describe("Cron Scheduling", () => {
 		});
 
 		await orchestrator.start();
+		await db.clock.advance("3s");
 
 		await waitForCondition(() => executions.mock.calls.length >= 1, 7000);
 
@@ -117,6 +120,7 @@ describe("Cron Scheduling", () => {
 			return (schedules[0]?.count ?? 0) >= 2;
 		}, 7000);
 
+		await db.clock.advance("3s");
 		await waitForCondition(() => executions.mock.calls.length >= 2, 7000);
 
 		await orchestrator.stop();
@@ -382,6 +386,7 @@ describe("Cron Scheduling", () => {
 
 	test("task context can unschedule dynamic cron executions", async () => {
 		const db = await pool.child();
+		await db.clock.set(new Date("2024-01-01T12:00:00Z"));
 
 		const schedulerDefinition = defineTask({
 			name: "dynamic-scheduler",
@@ -395,14 +400,20 @@ describe("Cron Scheduling", () => {
 			name: "dynamic-target",
 		});
 
+		const markerDefinition = defineTask({
+			name: "marker",
+		});
+
 		const conductor = Conductor.create({
 			sql: db.sql,
 			tasks: TaskSchemas.fromSchema([
 				schedulerDefinition,
 				unschedulerDefinition,
 				dynamicTargetDefinition,
+				markerDefinition,
 			]),
 			context: {},
+			clock: db.clock,
 		});
 
 		const targetExecutions = vi.fn(() => {});
@@ -433,9 +444,14 @@ describe("Cron Scheduling", () => {
 			},
 		);
 
+		let marked = false;
+		const markerTask = conductor.createTask({ name: "marker" }, { invocable: true }, async () => {
+			marked = true;
+		});
+
 		const orchestrator = Orchestrator.create({
 			conductor,
-			tasks: [dynamicTask, schedulerTask, unschedulerTask],
+			tasks: [dynamicTask, schedulerTask, unschedulerTask, markerTask],
 			defaultWorker: {
 				pollIntervalMs: 100,
 				flushIntervalMs: 100,
@@ -444,6 +460,13 @@ describe("Cron Scheduling", () => {
 
 		await orchestrator.start();
 		await conductor.invoke({ name: "dynamic-scheduler" }, {});
+		await waitForCondition(async () => {
+			const scheduled = await db.sql`
+				select id from pgconductor._private_executions where task_key = 'dynamic-target'
+			`;
+			return scheduled.length > 0;
+		});
+		await db.clock.advance("2s");
 		await waitForCondition(() => targetExecutions.mock.calls.length >= 1, 7000);
 		await waitForCondition(async () => {
 			const active = await db.sql<Array<{ count: number }>>`
@@ -471,7 +494,16 @@ describe("Cron Scheduling", () => {
 
 		expect(futureSchedules.length).toBe(0);
 
-		await waitFor(3000);
+		// Claims take the execution due first, so an occurrence left behind would be claimed no later
+		// than the marker: it ran by now, or is still live
+		await db.clock.advance("4s");
+		await conductor.invoke({ name: "marker" }, {});
+		await waitForCondition(() => marked);
+		const live = await db.sql`
+			select id from pgconductor._private_executions
+			where task_key = 'dynamic-target' and completed_at is null and failed_at is null
+		`;
+		expect(live.length).toBe(0);
 		expect(targetExecutions.mock.calls.length).toBe(runsBeforeUnschedule);
 
 		await orchestrator.stop();
@@ -480,6 +512,7 @@ describe("Cron Scheduling", () => {
 
 	test("cron with second-level precision executes frequently", async () => {
 		const db = await pool.child();
+		await db.clock.set(new Date("2024-01-01T12:00:00Z"));
 
 		const taskDefinition = defineTask({
 			name: "frequent-task",
@@ -489,6 +522,7 @@ describe("Cron Scheduling", () => {
 			sql: db.sql,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
+			clock: db.clock,
 		});
 
 		const executions = vi.fn(() => {});
@@ -512,9 +546,11 @@ describe("Cron Scheduling", () => {
 
 		await orchestrator.start();
 
-		// Wait for at least 2 executions (2 seconds + 2 seconds + extra buffer for processing)
-		// First execution at ~2s, second at ~4s, wait 6.5s to be safe
-		await waitFor(6500);
+		// Every 2 seconds bring one execution
+		for (const count of [1, 2]) {
+			await db.clock.advance("2s");
+			await waitForCondition(() => executions.mock.calls.length >= count);
+		}
 
 		expect(executions.mock.calls.length).toBeGreaterThanOrEqual(2);
 
@@ -524,6 +560,7 @@ describe("Cron Scheduling", () => {
 
 	test("cron task with failure still reschedules next execution", async () => {
 		const db = await pool.child();
+		await db.clock.set(new Date("2024-01-01T12:00:00Z"));
 
 		const taskDefinition = defineTask({
 			name: "flaky-cron",
@@ -533,13 +570,16 @@ describe("Cron Scheduling", () => {
 			sql: db.sql,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
+			clock: db.clock,
 		});
 
 		let attemptCount = 0;
-		const executions = vi.fn(() => {
+		let failedId = "";
+		const executions = vi.fn((id: string) => {
 			attemptCount++;
 			// Fail first attempt, succeed on subsequent
 			if (attemptCount === 1) {
+				failedId = id;
 				throw new Error("Task fails");
 			}
 		});
@@ -547,8 +587,8 @@ describe("Cron Scheduling", () => {
 		const flakyTask = conductor.createTask(
 			{ name: "flaky-cron", maxAttempts: 5 },
 			[{ invocable: true }, { cron: "*/2 * * * * *", name: "every-2sec" }], // Every 2 seconds
-			async () => {
-				executions();
+			async (_event, ctx) => {
+				executions(ctx.executionId);
 			},
 		);
 
@@ -563,8 +603,23 @@ describe("Cron Scheduling", () => {
 
 		await orchestrator.start();
 
-		// Wait for first execution and retry (2s + 15s backoff + buffer)
-		await waitFor(18000);
+		const failedOccurrence = async () => {
+			const [execution] = await db.sql<{ released: boolean; completed: boolean }[]>`
+				select locked_by is null as released, completed_at is not null as completed
+				from pgconductor._private_executions
+				where id = ${failedId}::uuid
+			`;
+			return execution;
+		};
+
+		// The first occurrence fails
+		await db.clock.advance("2s");
+		await waitForCondition(() => attemptCount >= 1);
+		await waitForCondition(async () => (await failedOccurrence())?.released === true);
+
+		// It succeeds once its backoff (15s) is over
+		await db.clock.advance("16s");
+		await waitForCondition(async () => (await failedOccurrence())?.completed === true);
 
 		// Should have at least attempted twice (fail + success)
 		expect(attemptCount).toBeGreaterThanOrEqual(2);
