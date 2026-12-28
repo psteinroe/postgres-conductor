@@ -887,11 +887,12 @@ export class Worker<
 		);
 
 		try {
+			// Before the payload is checked: an occurrence it fails must not end the schedule
+			await this.scheduleNextExecution(exec);
+
 			const payload = await parsePayload(task, taskEvent);
 			if ("error" in payload) return { ...identity, ...payload };
 			taskEvent.payload = payload.value;
-
-			await this.scheduleNextExecution(exec);
 
 			const outcome = await this.telemetry.process({
 				taskKey: exec.task_key,
@@ -1028,6 +1029,20 @@ export class Worker<
 	 * @param taskKey - The task key
 	 * @param executions - The list of executions in this batch
 	 */
+	// An occurrence whose payload is invalid fails, but must not end its schedule
+	private async reject<T extends { status: "permanently_failed" | "failed"; error: string }>(
+		exec: Execution,
+		rejection: T,
+	): Promise<T | { status: "failed"; error: string } | { status: "released" }> {
+		try {
+			await this.scheduleNextExecution(exec);
+			return rejection;
+		} catch (err) {
+			if (this.signal.aborted) return { status: "released" };
+			return { status: "failed", error: coerceError(err).message };
+		}
+	}
+
 	private async executeBatchTask(
 		task: AnyTask,
 		taskKey: string,
@@ -1036,7 +1051,12 @@ export class Worker<
 		const parsed = await Promise.all(
 			claimed.map(async (exec) => {
 				const event = taskEventFor(exec);
-				return { exec, event, payload: await parsePayload(task, event) };
+				const payload = await parsePayload(task, event);
+				return {
+					exec,
+					event,
+					payload: "error" in payload ? await this.reject(exec, payload) : payload,
+				};
 			}),
 		);
 
@@ -1045,7 +1065,7 @@ export class Worker<
 		const executions: Execution[] = [];
 		const events: object[] = [];
 		for (const { exec, event, payload } of parsed) {
-			if ("error" in payload) {
+			if ("status" in payload) {
 				rejected.push({
 					execution_id: exec.id,
 					claim_token: exec.claim_token,
