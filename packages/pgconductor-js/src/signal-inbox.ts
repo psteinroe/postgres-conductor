@@ -1,20 +1,14 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import type { JsonValue, StoredSignal } from "./database-client.js";
 import { AsyncQueue } from "./lib/async-queue.js";
 import { coerceError } from "./lib/coerce-error.js";
 import { isPermanentError, PermanentError } from "./permanent-error.js";
-import { Deferred } from "./lib/deferred.js";
-
-// Set while a handler runs, to what ends its delivery when it hangs up
-const handlerScope = new AsyncLocalStorage<() => void>();
+import type { TaskContext } from "./task-context.js";
 
 /**
- * Called by a hangup (`ctx.sleep()`, `ctx.complete()`, ...). A hangup never returns, so a handler
- * that hangs up never does either: its inbox stops waiting for it, and its signal stays undelivered.
+ * What a callback resolves with when its context ended the attempt (`ctx.sleep()`,
+ * `ctx.complete()`, ...): it never returns, so nobody may wait for it.
  */
-export function hangUpSignalHandler(): void {
-	handlerScope.getStore()?.();
-}
+export const HUNG_UP = Symbol("hung up");
 
 export type SignalInfo = {
 	id: string;
@@ -33,7 +27,15 @@ export type ReceivedSignal<T = JsonValue> = {
 	payload: T;
 };
 
-export type SignalHandler<T = JsonValue> = (payload: T, info: SignalInfo) => unknown;
+/** `ctx` is the handler's own context; it must use this one and not the outer one. */
+export type SignalHandler<T = JsonValue, Context = TaskContext> = (
+	payload: T,
+	info: SignalInfo,
+	ctx: Context,
+) => unknown;
+
+/** Resolves `HUNG_UP` when the handler never returns */
+type Deliver = (payload: JsonValue, info: SignalInfo) => unknown;
 
 export type SignalInboxOptions = {
 	/** Mark a signal delivered */
@@ -51,7 +53,7 @@ export type SignalInboxOptions = {
  * re-queues the execution and the next attempt receives it.
  */
 export class SignalInbox {
-	private readonly handlers = new Map<string, SignalHandler>();
+	private readonly handlers = new Map<string, Deliver>();
 	private readonly queue = new AsyncQueue<StoredSignal>(Infinity);
 	/** Ids received: a delayed signal is read on every poll until it is delivered */
 	private readonly ids = new Set<string>();
@@ -90,7 +92,7 @@ export class SignalInbox {
 		return this.closed || this.handlers.size === 0 ? null : this.lastSeq;
 	}
 
-	listen(name: string, handler: SignalHandler): void {
+	listen(name: string, handler: Deliver): void {
 		if (this.closed) {
 			throw new Error(`Cannot listen for signal "${name}" after signal delivery stopped`);
 		}
@@ -184,20 +186,11 @@ export class SignalInbox {
 			this._started++;
 			const info = { id: signal.id, name: signal.name, listens: signal.listens || [] };
 			this.delivering = info;
-			const hungUp = new Deferred<"hung-up">();
 			try {
-				const handle = async () => {
-					await handler(signal.payload, info);
-				};
-				const outcome = await Promise.race([
-					handlerScope.run(
-						() => hungUp.resolve("hung-up"),
-						() => (this.opts.run ? this.opts.run(signal, handle) : handle()),
-					),
-					hungUp.promise,
-				]);
-				// The attempt ended with the handler
-				if (outcome === "hung-up") return;
+				const handle = async () => handler(signal.payload, info);
+				const outcome = await (this.opts.run ? this.opts.run(signal, handle) : handle());
+				// The attempt ended with the handler, and the signal stays undelivered
+				if (outcome === HUNG_UP) return;
 			} catch (err) {
 				const message = `Signal handler for "${signal.name}" failed: ${coerceError(err).message}`;
 				this.fail(

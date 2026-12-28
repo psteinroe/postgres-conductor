@@ -9,7 +9,7 @@ Run a callback and save its result under the step name:
 ```typescript
 const result = await ctx.step(
   stepName: string,
-  fn: () => Promise<T>
+  fn: (ctx) => Promise<T>
 ): Promise<T>
 ```
 
@@ -38,6 +38,34 @@ const task = conductor.createTask(
 - Later calls (retries and resumes): Return the saved result without executing `fn`
 - `fn` runs again if the attempt ends before its result is saved, for example when it throws or the worker crashes after its side effect. Pass idempotency keys to external services (see [What Steps Guarantee](../crafting-tasks/retries-and-steps.md#what-steps-guarantee))
 - Step names must be unique within a task execution
+- `fn` gets a `ctx` of its own. If it calls `ctx`, it must use that one: see [Callbacks Get Their Own ctx](#callbacks-get-their-own-ctx)
+
+## Callbacks Get Their Own ctx
+
+The callbacks of `ctx.step()`, `ctx.onSignal()` and `ctx.onSettled()` get a `ctx` as their last argument. Name it `ctx`, so it hides the outer one:
+
+```typescript
+await ctx.step("export", async (ctx) => {
+  for (const page of pages) {
+    await exportPage(page);
+    await ctx.checkpoint(); // stops here on shutdown
+  }
+});
+
+ctx.onSignal("expire", async (payload, info, ctx) => {
+  await ctx.step("close", () => closeSession());
+});
+```
+
+It is a full task context of the same execution: the same step names, state, conductor `context` and middleware additions. Only one thing differs. A call that ends the attempt, such as `ctx.sleep()`, or `ctx.step()` while the worker stops, never returns, so the callback never does either. The callback's own `ctx` tells the worker which callback that is.
+
+- **With the outer `ctx`**, the worker keeps waiting for the callback. The execution then holds its slot, and `orchestrator.stop()` hangs, until `timeoutMs` passes. Without a timeout it never ends
+- **An error is logged** when a callback calls the outer `ctx` before its first `await`, and when the worker still waits for a callback 10 seconds after the attempt ended
+- **Pass it on:** functions and services a callback calls must use its `ctx` too. One that middleware built with the outer `ctx` still uses that one, so build it again for the callback's `ctx`
+- **In nested callbacks**, use the innermost `ctx`. When a step inside a signal handler ends the attempt, the handler ends with it
+- **Code beside a callback**, such as work that goes on while signal handlers run, uses the outer `ctx`
+- A step that ended the attempt is not saved, so it runs again from its start
+- `ctx.untilIdle()` gives its callback no `ctx`: the caller waits for the callback, so both use the same one. The callback of `ctx.updateState()` only computes the state and must not call `ctx`
 
 ## ctx.sleep()
 
@@ -449,10 +477,12 @@ if (outcome.status === "completed") {
 Listen for signals by name. Signals stored before the handler started are delivered first, in order. A signal handler that throws fails the attempt. See [Signals](../task-execution/signals.md).
 
 ```typescript
-ctx.onSignal("input", async (payload, { id, name, listens }) => {
-  await handleInput(id, payload);
+ctx.onSignal("input", async (payload, { id, name, listens }, ctx) => {
+  await ctx.step(`input:${id}`, () => handleInput(payload));
 });
 ```
+
+The third argument is the handler's own `ctx`, which it must use instead of the outer one. See [Callbacks Get Their Own ctx](#callbacks-get-their-own-ctx).
 
 `listens` names the execution's [listens](../crafting-tasks/triggers.md#listening-for-events) that the event the signal delivers matched, in the order they were created; it is empty for a signal that did not come from a listen.
 
@@ -463,7 +493,7 @@ The payload of a signal the task declares is parsed with its schema, and the han
 Receive the outcomes of executions started with `onSettled: { signal: { task, key } }` naming this execution's task and key, as `SettledSignal`s (`executionId`, `taskKey`, `status`, `result`, `error`). The `onSettled` option of [`ctx.invoke()`](#ctxinvoke) and `conductor.invoke()` sends the signal; `ctx.onSettled()` receives it. See [Telling an Actor When It Settles](../crafting-tasks/child-invocation.md#telling-an-actor-when-it-settles).
 
 ```typescript
-ctx.onSettled(async ({ executionId, status, result, error }, { id }) => {
+ctx.onSettled(async ({ executionId, status, result, error }, { id }, ctx) => {
   await ctx.step(`report:${executionId}`, () => report(status, result, error));
 });
 ```
@@ -499,7 +529,7 @@ Complete this execution with `result` and hang up. The result is typed by the ta
 ```typescript
 ctx.complete(result: Returns): Promise<never>
 
-ctx.onSignal("stop", async () => {
+ctx.onSignal("stop", async (payload, info, ctx) => {
   await ctx.complete({ summary: "stopped" });
 });
 ```

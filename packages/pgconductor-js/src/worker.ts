@@ -21,6 +21,7 @@ import {
 	TaskContext,
 	BatchTaskContext,
 	checkContextKeys,
+	type Callback,
 	type TaskAbortReasons,
 } from "./task-context.js";
 import * as assert from "./lib/assert.js";
@@ -68,6 +69,9 @@ export const DEFAULT_WORKER_CONFIG: Omit<
 };
 
 // How long the final flush retries settling results the worker still holds
+// How long an attempt that ended waits for its callbacks before it says so; well within the 30s most
+// platforms give a process to stop
+const REPORT_WAIT_MS = 10_000;
 const FINAL_FLUSH_TIMEOUT_MS = 10_000;
 
 // Buffered results flush once none arrived for this long, or for a tenth of flushIntervalMs if that is
@@ -755,6 +759,19 @@ export class Worker<
 	 * @param task - The task to execute
 	 * @param exec - The execution details
 	 */
+	// A call on the outer ctx in a callback never returns once the attempt ended, and nothing tells
+	// it from work that takes long. One that takes its own ctx most likely just works.
+	private reportWait(exec: Execution, { name, usage, takesCtx }: Callback): void {
+		const waiting = `Task "${exec.task_key}": the attempt ended, but the worker still waits for its ${name}.`;
+		if (takesCtx) this.logger.warn(waiting, { execution_id: exec.id });
+		else {
+			this.logger.error(
+				`${waiting} If it called a ctx of the code around it, that call never returns. Use the ctx the callback gets: ${usage}`,
+				{ execution_id: exec.id },
+			);
+		}
+	}
+
 	// A suspended attempt gave up its claim before it ended, so a newer attempt may run by now
 	private untrack({ id, claim_token }: Execution): void {
 		if (this._running.get(id)?.claimToken === claim_token) this._running.delete(id);
@@ -774,6 +791,7 @@ export class Worker<
 				}, task.timeoutMs)
 			: undefined;
 		const steps = new Set<Promise<unknown>>();
+		const callbacks = new Set<Callback>();
 
 		// Wrapped, so no handler output can be mistaken for an abort
 		const aborted = new Promise<{ abort: TaskAbortReasons }>((resolve) => {
@@ -867,6 +885,7 @@ export class Worker<
 				telemetry: this.telemetry,
 				signals,
 				steps,
+				callbacks,
 				actor,
 			},
 			extraContext,
@@ -1013,14 +1032,25 @@ export class Worker<
 			// Steps and a signal handler still running when a sibling hung up or threw end with the
 			// attempt, unless the worker aborted it. Steps save their results before the attempt
 			// settles, but one that suspended gave up its claim: the next attempt may already run beside
-			// them. A hung-up or failed attempt leaves
-			// undelivered signals for the next one.
+			// them. A hung-up or failed attempt leaves undelivered signals for the next one. After
+			// ctx.complete() there is no next attempt, so nothing waits for a signal handler, which may
+			// have made the call on the outer ctx.
 			const reason = taskAbortController.signal.reason?.reason;
 			if (reason !== "timed-out" && reason !== "cancelled" && reason !== "signal-failed") {
+				const report = setTimeout(
+					() => {
+						if (!taskAbortController.signal.reason) return;
+						for (const callback of callbacks) this.reportWait(exec, callback);
+					},
+					Math.min(REPORT_WAIT_MS, (task.timeoutMs || Infinity) / 2),
+				);
 				await Promise.race([
-					Promise.allSettled(steps).then(() => signals.close({ drain: false })),
+					Promise.allSettled(steps).then(async () => {
+						if (reason !== "completed") await signals.close({ drain: false });
+					}),
 					timedOut.promise,
 				]);
+				clearTimeout(report);
 			}
 			void signals.close({ drain: false });
 			clearTimeout(timeout);

@@ -67,7 +67,7 @@ An actor can tell others what it is doing with [`ctx.setState()`](../api/task-co
 Declare a [state schema](../crafting-tasks/defining-tasks.md#execution-state) on the task to type `ctx.state` and validate every write. When several handlers of an activation change the state at once, for example signal handlers and tool calls, [`ctx.updateState()`](../api/task-context.md#ctxupdatestate) applies their changes one after another, so none is lost:
 
 ```typescript
-ctx.onSignal("topic", async (topic) => {
+ctx.onSignal("topic", async (topic, info, ctx) => {
   await ctx.updateState((state) => ({
     status: "busy",
     topics: [...(state?.topics || []), String(topic)],
@@ -88,12 +88,12 @@ An actor cannot wait for an execution it starts: it sleeps between signals. Star
 An activation ends its actor with `ctx.complete(result)`. The execution completes for good with `result`, typed and validated by the task's `returns` schema like a returned result, so `conductor.waitForResult()`, `ctx.waitForResult()` and `ctx.invokeAndWait()` receive it:
 
 ```typescript
-ctx.onSignal("stop", async (payload) => {
+ctx.onSignal("stop", async (payload, info, ctx) => {
   await ctx.complete({ summary: String(payload) });
 });
 ```
 
-- It hangs up the activation at once, also from a signal handler or while `ctx.untilIdle()` waits; steps still running save first
+- It hangs up the activation at once, also from a signal handler or while `ctx.untilIdle()` waits; steps still running save first, and a signal handler still running is not waited for
 - Nothing re-opens the execution: signals stored meanwhile are not delivered, later ones are refused (`conductor.signal()` returns `false`), its [listens](../crafting-tasks/triggers.md#listening-for-events) end, and the next `signalWithStart()` for its key starts a new execution
 - A task that is not an actor can complete the same way, for example from a signal handler
 

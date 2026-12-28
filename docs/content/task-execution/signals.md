@@ -22,7 +22,7 @@ const session = conductor.createTask(
 );
 ```
 
-The second argument of a handler holds the signal's `id`, its `name` and `listens`: for a signal that delivers an event the execution [listens](../crafting-tasks/triggers.md#listening-for-events) for, the names of its listens the event matched, in the order they were created; empty for any other signal.
+The second argument of a handler holds the signal's `id`, its `name` and `listens`: for a signal that delivers an event the execution [listens](../crafting-tasks/triggers.md#listening-for-events) for, the names of its listens the event matched, in the order they were created; empty for any other signal. The third argument is a `ctx` of its own, which the handler must use instead of the outer one: see [Callbacks Get Their Own ctx](../api/task-context.md#callbacks-get-their-own-ctx).
 
 - Signals stored before the handler started are delivered first, in the order they were sent. The worker reads them when it claims the execution, so a listener receives them as soon as it registers
 - Later signals are delivered while the handler runs. The worker reads them with its next claim, so they arrive within about one `pollIntervalMs`
@@ -246,7 +246,7 @@ No signal is lost when the handler returns:
 - **Pending executions** receive their signals when they first run
 - **Cancellation and permanent failure:** undelivered signals are dropped. Signalling a cancelled execution returns `false`
 
-When the handler returns while signal handlers are still running or signals it already read are waiting for them, the attempt waits for them before settling. `timeoutMs` and cancellation still apply while it waits, and a signal handler that suspends, for example with `ctx.sleep()`, suspends the attempt. Signals that arrive after the handler returned are left to the re-queued attempt. When the attempt hangs up or throws instead, a signal handler still running sees `ctx.signal` aborted and the attempt waits for it to return, like for running steps, so the next attempt never runs beside it; signals it has not reached are left to the next attempt.
+When the handler returns while signal handlers are still running or signals it already read are waiting for them, the attempt waits for them before settling. `timeoutMs` and cancellation still apply while it waits, and a signal handler that suspends, for example with `sleep()` of its own `ctx`, suspends the attempt. Signals that arrive after the handler returned are left to the re-queued attempt. When the attempt hangs up or throws instead, a signal handler still running sees `ctx.signal` aborted and the attempt waits for it to return, like for running steps, so the next attempt never runs beside it; signals it has not reached are left to the next attempt.
 
 A handler does not have to wait for its signals: one that registers listeners and returns right away still receives every signal stored before it started. Re-queues are not limited, because each one needs a signal stored after the previous attempt started, and the next attempt receives that signal when it starts. An execution therefore re-runs only while new signals keep arriving. To handle a stream of signals in one attempt, keep the handler running, for example until it has been idle for a while.
 
