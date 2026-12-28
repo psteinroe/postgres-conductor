@@ -36,7 +36,7 @@ Cron tasks run on a schedule defined with cron syntax:
 ```typescript
 const dailyReport = conductor.createTask(
   { name: "daily-report" },
-  { cron: "0 9 * * *" }, // Every day at 9 AM
+  { cron: "0 9 * * *", name: "every-morning" }, // Every day at 9 AM
   async (event, ctx) => {
     ctx.logger.info("Generating daily report");
     // Generate and send report
