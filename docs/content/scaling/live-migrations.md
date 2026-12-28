@@ -23,7 +23,7 @@ This happens automatically on every orchestrator startup.
 
 ## Migrations that Lock the Executions Table
 
-Migration 5 replaces an index on the executions table, which blocks reads and writes while the new one is built: well under a second per million executions, longer when the table is not in memory. It waits at most 2 seconds for the lock, then lets other statements run and tries again a few seconds later. A transaction that stays open on the executions table holds it up, and the new orchestrator starts once it has been applied.
+Migration 10 replaces an index on the executions table, which blocks reads and writes while the new one is built: well under a second per million executions, longer when the table is not in memory. It waits at most 2 seconds for the lock, then lets other statements run and tries again a few seconds later. A transaction that stays open on the executions table holds it up, and the new orchestrator starts once it has been applied.
 
 On a large installation, build the index before you deploy. The migration finds it by its name and then needs the lock only for a moment. Run this in `psql`, outside a transaction, while the old version runs:
 

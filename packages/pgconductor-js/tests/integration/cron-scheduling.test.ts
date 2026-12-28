@@ -1538,4 +1538,63 @@ describe("Cron Scheduling", () => {
 			await db.destroy();
 		}, 30000);
 	});
+
+	describe("an occurrence with an invalid payload fails and keeps its schedule", () => {
+		test.each([
+			{ mode: "single", batch: undefined },
+			{ mode: "batched", batch: { size: 1, timeoutMs: 10 } },
+		])(
+			"$mode task",
+			async ({ batch }) => {
+				const db = await pool.child();
+				// The payload was valid when it was scheduled; a later version of the task is stricter
+				const loose = defineTask({ name: "report", payload: z.object({ to: z.string() }) });
+				const strict = defineTask({ name: "report", payload: z.object({ to: z.email() }) });
+				const conductor = Conductor.create({
+					pool: db.pool,
+					tasks: TaskSchemas.fromSchema([strict]),
+					context: {},
+				});
+				await conductor.ensureInstalled();
+				const orchestrator = Orchestrator.create({
+					conductor,
+					tasks: [
+						batch
+							? conductor.createTask({ ...strict, batch }, { invocable: true }, async () => {})
+							: conductor.createTask(strict, { invocable: true }, async () => {}),
+					],
+					defaultWorker: { pollIntervalMs: 20, flushIntervalMs: 20 },
+				});
+				await orchestrator.start();
+				try {
+					const slot = Math.floor(Date.now() / 1000) - 1;
+					await db.client.scheduleCronExecution({
+						spec: {
+							task_key: loose.name,
+							queue: "default",
+							payload: { to: "nobody" },
+							run_at: new Date(slot * 1000),
+							cron_expression: "0 0 1 1 *",
+						},
+						scheduleName: "yearly",
+					});
+					const occurrences = () => db.sql<{ failed: boolean; last_error: string | null }[]>`
+					select failed_at is not null as failed, last_error
+					from pgconductor._private_executions
+					where task_key = 'report' and dedupe_key like 'dynamic::yearly::%'
+					order by run_at
+				`;
+					await waitForCondition(async () => (await occurrences())[0]?.failed === true);
+					expect(await occurrences()).toEqual([
+						{ failed: true, last_error: expect.stringContaining("Invalid payload") },
+						{ failed: false, last_error: null },
+					]);
+				} finally {
+					await orchestrator.stop();
+					await db.destroy();
+				}
+			},
+			30000,
+		);
+	});
 });

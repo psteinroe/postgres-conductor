@@ -350,7 +350,9 @@ export async function checkPayload(
 }
 
 function isStandardSchema(value: unknown): value is StandardSchemaV1 {
-	return typeof value === "object" && value !== null && "~standard" in value;
+	// ArkType's schemas are functions
+	const isObject = (typeof value === "object" && value !== null) || typeof value === "function";
+	return isObject && "~standard" in value;
 }
 
 export type TaskName<TTasks extends readonly TaskDefinition<string, any, any, string>[]> =

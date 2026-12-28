@@ -3,6 +3,7 @@ import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
 import { PermanentError } from "../../src/permanent-error";
+import { Deferred } from "../../src/lib/deferred";
 import { TaskSchemas } from "../../src/schemas";
 import { defineTask } from "../../src/task-definition";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
@@ -309,5 +310,39 @@ describe("PermanentError", () => {
 		expect(Object.getOwnPropertySymbols(error)).toContain(
 			Symbol.for("pgconductor.permanent-error"),
 		);
+	});
+
+	test("thrown by a batch while the worker stops, it fails the batch instead of releasing it", async () => {
+		const { conductor, row } = await setup();
+		const started = new Deferred<void>();
+		const allItems = conductor.createTask(
+			{ name: "all-items", queue: "batches", batch: { size: 1, timeoutMs: 10 } },
+			{ invocable: true },
+			async (_events, ctx) => {
+				started.resolve();
+				await new Promise((resolve) => ctx.signal.addEventListener("abort", resolve));
+				throw new PermanentError("export rejected");
+			},
+		);
+		const orchestrator = Orchestrator.create({
+			conductor,
+			workers: [
+				conductor.createWorker({
+					queue: "batches",
+					tasks: [allItems],
+					config: { pollIntervalMs: 20, flushIntervalMs: 20 },
+				}),
+			],
+		});
+		await orchestrator.start();
+		const id = await conductor.invoke({ name: "all-items", queue: "batches" }, { value: 1 });
+		await started.promise;
+		await orchestrator.stop();
+
+		expect(await row(id)).toMatchObject({
+			attempts: 1,
+			last_error: "export rejected",
+			failed_at: expect.any(Date),
+		});
 	});
 });
