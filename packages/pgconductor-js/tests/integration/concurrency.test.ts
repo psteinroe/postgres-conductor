@@ -472,7 +472,8 @@ describe("Task-Level Concurrency", () => {
 		await stopped;
 		// The slot it freed on the way out starts nothing
 		expect(await completed()).toBe(1);
-		expect(claims.mock.calls.length).toBe(1);
+		// Polls of size 0 only read cancellations while handlers finish
+		expect(claims.mock.calls.map(([{ batchSize }]) => batchSize).filter(Boolean)).toHaveLength(1);
 	}, 30000);
 
 	test.each<{ name: string; end: (ctx: { sleep: () => Promise<void> }) => Promise<void> }>([
