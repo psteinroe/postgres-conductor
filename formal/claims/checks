@@ -15,3 +15,5 @@
 12 -config NoOwnerLock.cfg ClaimFencing.tla
 # mutation: claims without released_orphans (the held list)
 13 -workers auto -config NoHeldRelease.cfg ClaimFencing.tla
+# mutation: a claim with only orphans to release takes no owner lock and so releases none
+13 -workers auto -config GateWithoutOrphans.cfg ClaimFencing.tla

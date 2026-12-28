@@ -219,11 +219,11 @@ describe("cancelling linked children (Postgres integration)", () => {
 		await pool?.destroy();
 	});
 
-	// Migration 4 ends simple children as a set instead of one cancel_execution() call for each
+	// Migration 8 ends simple children as a set instead of one cancel_execution() call for each
 	test("ends random graphs as one call per child did", async () => {
 		const store = new MigrationStore();
 		const at = async (latest: number) => {
-			const db = await pool.child();
+			const db = await pool.child({ installed: false });
 			databases.push(db);
 			const client = new DatabaseClient({ sql: db.sql, logger: new DefaultLogger() });
 			for (let version = 0; version <= latest; version++) {
@@ -245,8 +245,8 @@ describe("cancelling linked children (Postgres integration)", () => {
 			`;
 			return db;
 		};
-		const perChild = await at(3);
-		const atOnce = await at(4);
+		const perChild = await at(7);
+		const atOnce = await at(8);
 
 		let notified = 0;
 		let deadLettered = 0;

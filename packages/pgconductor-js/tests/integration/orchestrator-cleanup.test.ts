@@ -90,10 +90,13 @@ test("cleanup releases locked executions", async () => {
 
 	await conductor.ensureInstalled();
 
+	const started = new Deferred<void>();
+
 	// Create task handler that blocks until shutdown
 	const task = conductor.createTask(taskDefinition, { invocable: true }, async (_event, ctx) => {
 		await new Promise((_resolve, reject) => {
 			ctx.signal.addEventListener("abort", () => reject(new Error("Task was stopped")));
+			started.resolve();
 		});
 	});
 
@@ -109,7 +112,7 @@ test("cleanup releases locked executions", async () => {
 	await conductor.invoke(taskDefinition, {});
 
 	// Wait for worker to claim the execution
-	await new Promise((r) => setTimeout(r, 2000));
+	await started.promise;
 
 	// Verify execution is locked by our orchestrator
 	let locked = await db.sql`
@@ -146,7 +149,6 @@ test("cleanup runs when worker crashes during running phase", async () => {
 	const db = await pool.child();
 	databases.push(db);
 
-	// Define task that throws error
 	const taskDefinition = defineTask({
 		name: "crash-task",
 		payload: z.object({}),
@@ -160,42 +162,46 @@ test("cleanup runs when worker crashes during running phase", async () => {
 
 	await conductor.ensureInstalled();
 
-	// Create task handler
-	conductor.createTask(taskDefinition, { invocable: true }, async (event, _ctx) => {
-		if (event.name === "pgconductor.invoke") {
-			throw new Error("Task failed");
-		}
+	const handler = vi.fn(async () => {});
+	const task = conductor.createTask(taskDefinition, { invocable: true }, handler);
+	const orch = Orchestrator.create({
+		conductor,
+		tasks: [task],
+		defaultWorker: { pollIntervalMs: 50 },
 	});
 
-	const orch = Orchestrator.create({ conductor });
-
 	await orch.start();
+	const stopped = expect(orch.stopped).rejects.toThrow("unregistered task unknown-task");
 
-	// Verify orchestrator registered
-	let rows = await db.sql`
-		SELECT * FROM pgconductor._private_orchestrators
-		WHERE id = ${orch.info.id}
+	const registered = () => db.sql`
+		select id from pgconductor._private_orchestrators where id = ${orch.info.id}
 	`;
-	expect(rows.length).toBe(1);
+	expect(await registered()).toHaveLength(1);
 
-	// Invoke task (will cause worker to crash)
-	await conductor.invoke(taskDefinition, {});
+	// A handler that throws only fails its attempt. A claimed execution of a task the worker does not
+	// know breaks its pipeline
+	const getExecutions = conductor.db.getExecutions.bind(conductor.db);
+	vi.spyOn(conductor.db, "getExecutions").mockImplementation(async (...args) => {
+		const claimed = await getExecutions(...args);
+		return {
+			...claimed,
+			executions: claimed.executions.map((exec) => ({ ...exec, task_key: "unknown-task" })),
+		};
+	});
+	const id = await conductor.invoke(taskDefinition, {});
 
-	// Wait for task to fail and be retried
-	await new Promise((r) => setTimeout(r, 2000));
-
-	// Stop orchestrator
-	await orch.stop();
-
-	// Cleanup should still run - orchestrator removed
-	rows = await db.sql`
-		SELECT * FROM pgconductor._private_orchestrators
-		WHERE id = ${orch.info.id}
-	`;
-	expect(rows.length).toBe(0);
-
+	// Nobody calls stop(): the crash ends the orchestrator, which reports it and cleans up
+	await stopped;
 	expect(orch.isStopped).toBe(true);
-});
+	expect(handler).not.toHaveBeenCalled();
+	expect(await registered()).toHaveLength(0);
+
+	// The execution it had claimed is free for another orchestrator
+	const [execution] = await db.sql`
+		select locked_by, failed_at from pgconductor._private_executions where id = ${id}::uuid
+	`;
+	expect(execution).toMatchObject({ locked_by: null, failed_at: null });
+}, 20_000);
 
 test("multiple orchestrators cleanup independently", async () => {
 	const db = await pool.child();
@@ -293,11 +299,43 @@ async function startWithFakeTimers(orch: Orchestrator): Promise<void> {
 	await starting;
 }
 
+// Statements of the orchestrator's own connection that run now, once holdTimeForHeartbeats() was called
+const inFlight = new Set<Promise<unknown>>();
+
+// Stops fake time in advance() while a heartbeat or a stale recovery runs. Otherwise a round trip that
+// is slow in real time takes seconds of fake time: its cycle counts as slow, which starts the stale age
+// anew. `beforeHeartbeat` can fail or delay a heartbeat, and its delay does take fake time
+function holdTimeForHeartbeats(beforeHeartbeat = async (): Promise<void> => {}): void {
+	const track = <T>(statement: Promise<T>): Promise<T> => {
+		inFlight.add(statement);
+		const done = () => inFlight.delete(statement);
+		statement.then(done, done);
+		return statement;
+	};
+	const { orchestratorHeartbeat, recoverStaleOrchestrators } = DatabaseClient.prototype;
+	vi.spyOn(DatabaseClient.prototype, "orchestratorHeartbeat").mockImplementation(
+		async function (this: DatabaseClient, ...args) {
+			await beforeHeartbeat();
+			return track(orchestratorHeartbeat.apply(this, args));
+		},
+	);
+	vi.spyOn(DatabaseClient.prototype, "recoverStaleOrchestrators").mockImplementation(
+		function (this: DatabaseClient, ...args) {
+			return track(recoverStaleOrchestrators.apply(this, args));
+		},
+	);
+}
+
 // Small steps keep the fake time a query takes close to the real time
 async function advance(db: TestDatabase, ms: number, until = () => false): Promise<void> {
 	for (let elapsed = 0; elapsed < ms && !until(); elapsed += 100) {
 		vi.advanceTimersByTime(100);
 		await db.sql`select 1`;
+		while (inFlight.size > 0) {
+			await Promise.allSettled(inFlight);
+			// A recovery follows its heartbeat
+			await new Promise((resolve) => setImmediate(resolve));
+		}
 	}
 }
 
@@ -322,6 +360,7 @@ async function missHeartbeats(db: TestDatabase, orchestratorId: string, seconds:
 }
 
 test("a starting orchestrator waits the stale age before recovering others", async () => {
+	holdTimeForHeartbeats();
 	const db = await pool.child();
 	databases.push(db);
 
@@ -367,6 +406,7 @@ test("a starting orchestrator waits the stale age before recovering others", asy
 });
 
 test("a live orchestrator recovers a crashed one once it is stale", async () => {
+	holdTimeForHeartbeats();
 	const db = await pool.child();
 	databases.push(db);
 
@@ -394,16 +434,15 @@ test("a live orchestrator recovers a crashed one once it is stale", async () => 
 	expect(runs).toBe(0);
 
 	await missHeartbeats(db, crashedId, 30);
-	// the next heartbeat recovers it, and the next poll claims it. A heartbeat that took longer than
-	// an interval of fake time (a slow CI database) restarts the outage guard, so allow one stale age
-	// more; the bound itself is tested by "a starting orchestrator waits the stale age"
-	await advance(db, 40_000, () => runs > 0);
+	// the next heartbeat recovers it, and the next poll claims it
+	await advance(db, 12_000, () => runs > 0);
 	expect(runs).toBe(1);
 
 	await orch.stop();
 });
 
 test("the heartbeat interval and the stale age are options", async () => {
+	holdTimeForHeartbeats();
 	const db = await pool.child();
 	databases.push(db);
 
@@ -434,7 +473,6 @@ test("the heartbeat interval and the stale age are options", async () => {
 		conductor,
 		tasks: [task],
 		heartbeatIntervalMs: 1000,
-		// Fake time moves while a query runs here, so a cycle may take well over the interval
 		staleAfterMs: 9000,
 	});
 	await startWithFakeTimers(orch);
@@ -469,13 +507,9 @@ test("after missing heartbeats an orchestrator waits the stale age before recove
 
 	// An outage of the database for the orchestrator's heartbeat connection
 	let unreachable = false;
-	const heartbeat = DatabaseClient.prototype.orchestratorHeartbeat;
-	vi.spyOn(DatabaseClient.prototype, "orchestratorHeartbeat").mockImplementation(
-		async function (this: DatabaseClient, args, opts) {
-			if (unreachable) throw new Error("connection refused");
-			return heartbeat.call(this, args, opts);
-		},
-	);
+	holdTimeForHeartbeats(async () => {
+		if (unreachable) throw new Error("connection refused");
+	});
 
 	vi.useFakeTimers();
 	const orch = Orchestrator.create({ conductor, tasks: [task] });
@@ -517,16 +551,11 @@ test("a heartbeat cycle longer than a third of the stale age makes an orchestrat
 
 	// Round trips the length of which the heartbeat connection needs while the database is slow
 	let slowHeartbeats = 0;
-	const heartbeat = DatabaseClient.prototype.orchestratorHeartbeat;
-	vi.spyOn(DatabaseClient.prototype, "orchestratorHeartbeat").mockImplementation(
-		async function (this: DatabaseClient, args, opts) {
-			if (slowHeartbeats > 0) {
-				slowHeartbeats--;
-				await new Promise((resolve) => setTimeout(resolve, 3000));
-			}
-			return heartbeat.call(this, args, opts);
-		},
-	);
+	holdTimeForHeartbeats(async () => {
+		if (slowHeartbeats === 0) return;
+		slowHeartbeats--;
+		await new Promise((resolve) => setTimeout(resolve, 3000));
+	});
 
 	vi.useFakeTimers();
 	const orch = Orchestrator.create({ conductor, tasks: [task] });
@@ -626,7 +655,10 @@ test("an orchestrator recovered as stale aborts its running handlers and stops",
 	await missHeartbeats(db, orch.info.id, 3600);
 	await db.client.recoverStaleOrchestrators({ maxAge: "30 seconds" });
 
-	for (let seconds = 0; !orch.isStopped && seconds < 60; seconds++) {
+	// The next heartbeat finds out, and stopping takes round trips on other connections than these
+	// queries, so wait for the stop in real time: a number of turns can pass in fewer milliseconds
+	const deadline = performance.now() + 10_000;
+	while (!orch.isStopped && performance.now() < deadline) {
 		vi.advanceTimersByTime(1000);
 		await db.sql`select 1`;
 	}

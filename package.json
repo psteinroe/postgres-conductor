@@ -6,6 +6,6 @@
 	"devDependencies": {
 		"oxfmt": "catalog:",
 		"oxlint": "catalog:",
-		"oxlint-tsgolint": "catalog:"
+		"tsrs": "catalog:"
 	}
 }
