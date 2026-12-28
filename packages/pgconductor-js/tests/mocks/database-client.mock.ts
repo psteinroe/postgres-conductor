@@ -30,7 +30,12 @@ export class MockDatabaseClient implements IDatabaseClient {
 	analyzePartition = vi.fn(async () => {});
 	getExecutions = vi.fn(async () => ({ executions: [], signals: [], cancelled: [] }));
 	returnExecutions = vi.fn(async (_results) => {});
-	removeExecutions = vi.fn(async () => false);
+	removeExecutions = vi.fn(
+		async (): Promise<{ hasMore: boolean; upTo: string | null }> => ({
+			hasMore: false,
+			upTo: null,
+		}),
+	);
 	failUnregisteredExecutions = vi.fn(async () => false);
 	registerWorker = vi.fn(async (): Promise<string[]> => []);
 	scheduleCronExecution = vi.fn(async () => true);

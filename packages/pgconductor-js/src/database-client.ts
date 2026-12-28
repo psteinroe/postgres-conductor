@@ -981,14 +981,18 @@ export class DatabaseClient {
 		});
 	}
 
-	async removeExecutions(args: RemoveExecutionsArgs, opts?: QueryMethodOptions): Promise<boolean> {
+	/** Removes one batch; while `hasMore`, pass its `upTo` as `from` of the next */
+	async removeExecutions(
+		args: RemoveExecutionsArgs,
+		opts?: QueryMethodOptions,
+	): Promise<{ hasMore: boolean; upTo: string | null }> {
 		const result = await this.query(() => this.builder.buildRemoveExecutions(args), {
 			label: "removeExecutions",
 			...opts,
 		});
 
-		const deletedCount = result[0]?.deleted_count ?? 0;
-		return deletedCount >= args.batchSize;
+		const deletedCount = result[0]?.deleted_count || 0;
+		return { hasMore: deletedCount >= args.batchSize, upTo: result[0]?.up_to || null };
 	}
 
 	// Fails the claimed executions through settlement, like a worker would, so they dead-letter,

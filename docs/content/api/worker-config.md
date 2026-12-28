@@ -139,6 +139,8 @@ Maximum executions fetched per poll (default: `concurrency`). A worker never cla
 }
 ```
 
+Postgres cannot return more than 256 MB of payloads and signals from one poll. When a poll exceeds that, the worker logs a warning and fetches fewer executions, then slowly more again.
+
 **Considerations:**
 
 - **Lower:** More polls, distributed across workers

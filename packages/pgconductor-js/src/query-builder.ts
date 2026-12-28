@@ -68,6 +68,8 @@ const STALE_STATISTICS_MIN_PAGES = 512;
 export type RemoveExecutionsArgs = {
 	queueName: string;
 	batchSize: number;
+	/** `upTo` of the previous batch of the same run: nothing removable is older, except rows it skipped as locked */
+	from?: string | null;
 };
 
 export type ClaimUnregisteredExecutionsArgs = {
@@ -1440,10 +1442,13 @@ export class QueryBuilder {
 	buildRemoveExecutions({
 		queueName,
 		batchSize,
-	}: RemoveExecutionsArgs): PendingQuery<{ deleted_count: number }[]> {
+		from = null,
+	}: RemoveExecutionsArgs): PendingQuery<{ deleted_count: number; up_to: string | null }[]> {
 		// 0 days counts too: settlement deletes those executions itself, except ones that ended
-		// before the setting was turned on and orphaned children
-		return this.sql<{ deleted_count: number }[]>`
+		// before the setting was turned on and orphaned children.
+		// A batch takes the oldest removable rows, so the next one starts where it ended instead of
+		// reading the kept history before it again
+		return this.sql<{ deleted_count: number; up_to: string | null }[]>`
 			with cleanup_clock as materialized (
 				select pgconductor._private_current_time() as now_ts
 			),
@@ -1455,6 +1460,7 @@ export class QueryBuilder {
 				where e.queue = ${queueName}
 					and e.completed_at is not null
 					and t.remove_on_complete_days >= 0
+					and e.completed_at >= coalesce(${from}::timestamptz, '-infinity')
 					and e.completed_at < c.now_ts - t.remove_on_complete_days * interval '1 day'
 				order by e.completed_at, e.id
 				limit ${batchSize}
@@ -1468,13 +1474,14 @@ export class QueryBuilder {
 				where e.queue = ${queueName}
 					and e.failed_at is not null
 					and t.remove_on_fail_days >= 0
+					and e.failed_at >= coalesce(${from}::timestamptz, '-infinity')
 					and e.failed_at < c.now_ts - t.remove_on_fail_days * interval '1 day'
 				order by e.failed_at, e.id
 				limit ${batchSize}
 				for update of e skip locked
 			),
 			batch as (
-				select id, queue
+				select id, queue, terminal_at
 				from (
 					select id, queue, terminal_at from completed_candidates
 					union all
@@ -1489,7 +1496,10 @@ export class QueryBuilder {
 				where e.id = batch.id and e.queue = batch.queue
 				returning 1
 			)
-			select count(*)::int as deleted_count from deleted
+			select
+				(select count(*)::int from deleted) as deleted_count,
+				-- text, because a Date would drop the microseconds
+				(select to_jsonb(max(terminal_at)) #>> '{}' from batch) as up_to
 		`;
 	}
 
