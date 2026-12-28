@@ -143,7 +143,7 @@ Migrations are append-only. A database that ran a migration never runs it again,
 1. Add `migrations/<next number>_<name>.sql`, e.g. `0000000003_step_timeouts.sql`; never edit, rename or delete an existing one (`just check-migrations`, CI's Check Migrations, fails the PR; a deliberate rewrite carries the commit trailer `Migrations-Rewritten: <why>`)
 2. Write it to upgrade the schema the migrations before it leave: `alter table … add column if not exists`, `create or replace function`, and `drop function if exists <old signature>` first when a function's arguments or return type change (`create or replace` cannot change them, and a new argument list would add an overload)
 3. Start it with `--!breaking` when an orchestrator of the previous version cannot run against it (a changed signature or result it relies on): the migrating orchestrator signals older ones to shut down and waits for them to exit before it applies
-4. Run `just build-migrations` (regenerates `src/generated/sql.ts` and `MIGRATION_NUMBER`), and point `formal/*/covers` entries of a function it redefines at the new file
+4. Run `just build-migrations` (regenerates `src/generated/sql.ts` and `MIGRATION_NUMBER`), and point `formal/*/covers` entries of a function it redefines at the new file. The build fails when two migrations share a number
 5. Run tests: `schema-manager.test.ts` upgrades a database installed up to every earlier migration, with an execution in it
 
 `0000000001_setup.sql` is the schema as first released (the version operations-platform's database runs); `0000000002_claim_fencing_and_notify_locks.sql` carries what was edited into it in place afterwards.
