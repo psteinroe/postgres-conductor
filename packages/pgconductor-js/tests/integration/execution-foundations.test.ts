@@ -226,6 +226,57 @@ describe("execution foundations", () => {
 		expect([...remaining]).toEqual([{ id: newerId }]);
 	});
 
+	test("retention cleanup removes what ended before a setting of 0 days", async () => {
+		const db = await database();
+		const queue = "retention-zero";
+		await db.client.registerWorker({
+			queueName: queue,
+			taskSpecs: [
+				{ key: "zero", queue, removeOnCompleteDays: 0, removeOnFailDays: 0 },
+				{ key: "zero-completed", queue, removeOnCompleteDays: 0 },
+				{ key: "thirty", queue, removeOnCompleteDays: 30, removeOnFailDays: 30 },
+				{ key: "kept", queue },
+			],
+			cronSchedules: [],
+			eventSubscriptions: [],
+		});
+		await db.sql`
+			insert into pgconductor._private_executions (task_key, queue, completed_at, failed_at)
+			select task_key, ${queue},
+				case when state = 'completed' then ended_at end,
+				case when state = 'failed' then ended_at end
+			from unnest(array['zero', 'zero-completed', 'thirty', 'kept']) task_key
+			cross join unnest(array['completed', 'failed', 'pending']) state
+			cross join (select pgconductor._private_current_time() - interval '1 hour' as ended_at) t
+		`;
+
+		// Three are removed, so the second batch is the last one that finds any
+		for (let batch = 0; batch < 3; batch++) {
+			await db.client.removeExecutions({ queueName: queue, batchSize: 2 });
+		}
+
+		const remaining = await db.sql<{ execution: string }[]>`
+			select task_key || ' ' || case
+				when completed_at is not null then 'completed'
+				when failed_at is not null then 'failed'
+				else 'pending'
+			end as execution
+			from pgconductor._private_executions
+			where queue = ${queue}
+		`;
+		expect(remaining.map((row) => row.execution).sort()).toEqual([
+			"kept completed",
+			"kept failed",
+			"kept pending",
+			"thirty completed",
+			"thirty failed",
+			"thirty pending",
+			"zero pending",
+			"zero-completed failed",
+			"zero-completed pending",
+		]);
+	});
+
 	test("retention cleanup skips locked executions without ending the cleanup loop", async () => {
 		const db = await database();
 

@@ -27,6 +27,10 @@ import {
 	type GetStepsArgs,
 	type StepsInfo,
 	type LoadStepArgs,
+	type ListStepsArgs,
+	type SavedStep,
+	type LoadStepsArgs,
+	type LoadedStep,
 	type CountStepsArgs,
 	type SaveStepArgs,
 	type StartExecutionArgs,
@@ -280,6 +284,8 @@ export type ExecutionPermamentlyFailed = {
 
 export type ExecutionInvokeChild = {
 	group?: string | null;
+	/** The child's own priority; without one it gets its parent's */
+	priority?: number;
 	execution_id: string;
 	task_key: string;
 	claim_token: string;
@@ -439,7 +445,9 @@ const RETRYABLE_SYSTEM_ERROR_CODES = new Set([
 ]);
 
 const MIN_RETRY_DELAY_MS = 100;
-const MAX_RETRY_DELAY_MS = 60_000;
+// Work waits for the next retry after an outage (a flush holds up its worker), so it stays short.
+// Claims and heartbeats of every replica come at least as often, and jitter spreads the retries
+const MAX_RETRY_DELAY_MS = 5_000;
 const BACKOFF_MULTIPLIER = 2;
 
 type DatabaseClientOptions =
@@ -451,6 +459,8 @@ type QueryOptions = {
 	expectError?: boolean;
 	signal?: AbortSignal;
 	deadline?: AbortSignal;
+	/** Cancels the statement only when it still runs this long after the deadline; the caller never waits */
+	cancelAfterMs?: number;
 	/** The statement can make executions claimable, so its success calls the `onWork` listeners */
 	makesWork?: boolean;
 };
@@ -465,20 +475,31 @@ type ErrorWithOptionalCode = Error & { code?: string; detail?: string };
 
 // Rejects with the deadline's reason when it aborts, and cancels the statement if it is a
 // postgres.js query; a transaction or a callback composing several is only abandoned
-function untilDeadline<T>(pending: Promise<T>, deadline: AbortSignal | undefined): Promise<T> {
+function untilDeadline<T>(
+	pending: Promise<T>,
+	deadline: AbortSignal | undefined,
+	cancelAfterMs = 0,
+): Promise<T> {
 	if (!deadline) return pending;
 	return new Promise<T>((resolve, reject) => {
-		const abort = () => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const cancel = () => {
 			if ("cancel" in pending && typeof pending.cancel === "function") pending.cancel();
+		};
+		const abort = () => {
+			if (cancelAfterMs > 0) timer = setTimeout(cancel, cancelAfterMs);
+			else cancel();
 			reject(deadline.reason);
 		};
 		deadline.addEventListener("abort", abort, { once: true });
 		pending.then(
 			(value) => {
+				clearTimeout(timer);
 				deadline.removeEventListener("abort", abort);
 				resolve(value);
 			},
 			(error: unknown) => {
+				clearTimeout(timer);
 				deadline.removeEventListener("abort", abort);
 				reject(error);
 			},
@@ -489,6 +510,16 @@ function untilDeadline<T>(pending: Promise<T>, deadline: AbortSignal | undefined
 // postgres.js takes the options it parsed as they are, as it does for its own listen connection
 function isParsedOptions(options: object): options is postgres.Options<{}> {
 	return "shared" in options;
+}
+
+// postgres.js 3 keeps `max` from the URL or PGMAX a string, which gives one connection
+function openPool(connectionString: string): Sql {
+	const sql = postgres(connectionString);
+	const options: object = sql.options;
+	assert.ok(isParsedOptions(options));
+	const max = Number(options.max);
+	// No connection is open yet, so the first instance needs no end(). A size of 0 would hang
+	return Number.isInteger(max) && max > 0 ? postgres({ ...options, max }) : sql;
 }
 
 export type SetFakeTimeArgs = {
@@ -507,7 +538,7 @@ export class DatabaseClient {
 			this.sql = options.sql;
 			this.ownsSql = options.ownsSql || false;
 		} else if ("connectionString" in options && options.connectionString) {
-			this.sql = postgres(options.connectionString);
+			this.sql = openPool(options.connectionString);
 			this.ownsSql = true;
 		} else {
 			throw new Error(
@@ -558,7 +589,11 @@ export class DatabaseClient {
 		while (true) {
 			try {
 				options?.deadline?.throwIfAborted();
-				const result = await untilDeadline(callback(this.sql), options?.deadline);
+				const result = await untilDeadline(
+					callback(this.sql),
+					options?.deadline,
+					options?.cancelAfterMs,
+				);
 				if (options?.makesWork) for (const listener of this.workListeners) listener();
 				return result;
 			} catch (error) {
@@ -879,6 +914,8 @@ export class DatabaseClient {
 		const rows = await this.query(() => this.builder.buildGetExecutionResult(args), {
 			label: "getExecutionResult",
 			deadline: opts?.signal,
+			// A cancel that arrives after this short read ended would hit the connection's next statement
+			cancelAfterMs: 1000,
 			...opts,
 		});
 		return rows[0] || null;
@@ -1051,6 +1088,20 @@ export class DatabaseClient {
 			return undefined;
 		}
 		return rows[0].result;
+	}
+
+	/** The steps saved after one, in saved order; null when the execution has too many to scan */
+	async listSteps(args: ListStepsArgs, opts?: QueryMethodOptions): Promise<SavedStep[] | null> {
+		const [row] = await this.query(() => this.builder.buildListSteps(args), {
+			label: "listSteps",
+			...opts,
+		});
+		return row.steps;
+	}
+
+	/** Those of `keys` that exist, in their order */
+	async loadSteps(args: LoadStepsArgs, opts?: QueryMethodOptions): Promise<LoadedStep[]> {
+		return this.query(() => this.builder.buildLoadSteps(args), { label: "loadSteps", ...opts });
 	}
 
 	async countSteps(args: CountStepsArgs, opts?: QueryMethodOptions): Promise<number> {
