@@ -992,7 +992,7 @@ describe("Cron Scheduling", () => {
 			});
 
 		// Table blocks are counted in the statement's transaction, so no other statement adds to them
-		test("scheduling and registration read none of the occurrences that ended", async () => {
+		test("schedule statements read neither ended occurrences nor the task's backlog", async () => {
 			const db = await pool.child();
 			await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
 			const past = Array.from({ length: 10_000 }, (_, i) => slot - 60 * (i + 1));
@@ -1004,6 +1004,10 @@ describe("Cron Scheduling", () => {
 				db,
 				past.map((at) => `scheduled::tick::${at}`),
 			);
+			await db.sql`
+				insert into pgconductor._private_executions (task_key, queue, run_at)
+				select 'history', 'default', now() + interval '1 day' from generate_series(1, 10000)
+			`;
 			await db.sql`analyze pgconductor._private_executions`;
 
 			const blocksRead = async (run: () => Promise<unknown>) => {
@@ -1030,6 +1034,15 @@ describe("Cron Scheduling", () => {
 			};
 
 			expect(await blocksRead(() => schedule(db, "nightly"))).toBeLessThan(40);
+			expect(
+				await blocksRead(() =>
+					db.client.unscheduleCronExecution({
+						taskKey: "history",
+						queue: "default",
+						scheduleName: "nightly",
+					}),
+				),
+			).toBeLessThan(40);
 			expect(
 				await blocksRead(() =>
 					db.client.registerWorker({
