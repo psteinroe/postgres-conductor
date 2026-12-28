@@ -280,6 +280,8 @@ export type ExecutionPermamentlyFailed = {
 
 export type ExecutionInvokeChild = {
 	group?: string | null;
+	/** The child's own priority; without one it gets its parent's */
+	priority?: number;
 	execution_id: string;
 	task_key: string;
 	claim_token: string;

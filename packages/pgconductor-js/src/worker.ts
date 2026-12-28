@@ -821,6 +821,7 @@ export class Worker<
 							child_task_queue: output.task.queue || "default",
 							child_payload: output.payload,
 							group: output.group,
+							priority: output.priority,
 							trace_context: output.trace_context,
 							metadata: output.metadata,
 						} as const;

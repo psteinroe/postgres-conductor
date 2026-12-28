@@ -33,6 +33,21 @@ If not specified, priority defaults to `0`:
 await conductor.invoke({ name: "task" }, { data });
 ```
 
+## Child Priority
+
+A child started with `ctx.invokeAndWait()` runs at the priority of the execution waiting for it, on any queue, so a high-priority workflow does not wait behind the backlog at each call. Pass `priority` to give the child its own:
+
+```typescript
+await ctx.invokeAndWait(
+  "send-report",
+  { name: "send-report" },
+  { reportId },
+  { priority: 10 }
+);
+```
+
+Executions started with `ctx.invoke()` are independent and default to `0`.
+
 ## What's Next?
 
 - [Deduplication](deduplication.md) - Prevent duplicate executions

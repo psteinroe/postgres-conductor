@@ -513,6 +513,69 @@ describe("Invoke Support", () => {
 		expect(childFn).toHaveBeenCalledWith(5);
 	}, 30000);
 
+	test("a child runs at its parent's priority unless it gets one of its own", async () => {
+		const db = await pool.child();
+		databases.push(db);
+
+		const conductor = Conductor.create({
+			sql: db.sql,
+			tasks: TaskSchemas.fromSchema([
+				defineTask({ name: "workflow" }),
+				defineTask({ name: "child" }),
+				defineTask({ name: "leaf", queue: "other" }),
+			]),
+			context: {},
+		});
+
+		const leafTask = { name: "leaf", queue: "other" } as const;
+		const workflow = conductor.createTask(
+			{ name: "workflow" },
+			{ invocable: true },
+			async (_event, ctx) => {
+				await ctx.invokeAndWait("inherited", { name: "child" }, {});
+				await ctx.invokeAndWait("own", leafTask, {}, { priority: 0 });
+			},
+		);
+		const child = conductor.createTask(
+			{ name: "child" },
+			{ invocable: true },
+			async (_event, ctx) => {
+				await ctx.invokeAndWait("nested", leafTask, {});
+			},
+		);
+		const leaf = conductor.createTask(leafTask, { invocable: true }, async () => {});
+
+		await conductor.ensureInstalled();
+		await conductor.invoke({ name: "workflow" }, {}, { priority: -10 });
+
+		const orchestrator = Orchestrator.create({
+			conductor,
+			tasks: [workflow, child],
+			workers: [conductor.createWorker({ queue: "other", tasks: [leaf] })],
+			defaultWorker: { pollIntervalMs: 20 },
+		});
+		await orchestrator.start();
+		await waitForCondition(async () => {
+			const [row] = await db.sql<{ done: boolean }[]>`
+				select bool_and(completed_at is not null) as done from pgconductor._private_executions
+				where task_key in ('workflow', 'child', 'leaf')
+			`;
+			return row?.done === true;
+		});
+		await orchestrator.stop();
+
+		const children = await db.sql<{ task_key: string; queue: string; priority: number }[]>`
+			select task_key, queue, priority from pgconductor._private_executions
+			where parent_execution_id is not null
+			order by created_at
+		`;
+		expect([...children]).toEqual([
+			{ task_key: "child", queue: "default", priority: -10 },
+			{ task_key: "leaf", queue: "other", priority: -10 },
+			{ task_key: "leaf", queue: "other", priority: 0 },
+		]);
+	});
+
 	test("invoke() timeout fails pending child immediately", async () => {
 		const db = await pool.child();
 		databases.push(db);
