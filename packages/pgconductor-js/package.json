@@ -78,6 +78,7 @@
 	"dependencies": {
 		"@standard-schema/spec": "^1.0.0",
 		"cron-parser": "^5.4.0",
-		"postgres": "^3.4.7"
+		"@types/pg": "^8.23.1",
+		"pg": "^8.23.0"
 	}
 }

@@ -27,7 +27,7 @@ describe("queue partitions", () => {
 
 	async function executeOnEachQueue(db: TestDatabase, queues: string[]) {
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema(queues.map((queue) => defineTask({ name: "work", queue }))),
 			context: {},
 		});
@@ -106,7 +106,7 @@ describe("queue partitions", () => {
 		databases.push(db);
 		const event = defineEvent({ name: "thing.happened", payload: z.object({}) });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "on-thing", queue: "doomed", payload: z.object({}) }),
 				defineTask({ name: "on-thing", payload: z.object({}) }),
@@ -156,7 +156,7 @@ describe("queue partitions", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "charge" }),
 				defineTask({ name: "failed-charge", queue: "doomed" }),

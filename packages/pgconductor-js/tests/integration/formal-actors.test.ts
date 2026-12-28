@@ -10,7 +10,7 @@
 // stored, delivered, deliverAt) on a connection of its own, so observations are in commit order.
 //
 // Some steps of the model cannot be forced on the code; `drivable` says which and why.
-import postgres, { type Sql } from "postgres";
+import { connect, type Sql } from "../fixtures/sql";
 import { z } from "zod";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
@@ -206,9 +206,9 @@ describe("ActorSignals", () => {
 	// Invokes the actor at T0 and starts an orchestrator whose claims wait for the ClaimLock driver
 	async function setup(): Promise<Harness> {
 		const db = await pool.child();
-		const observer = postgres(db.url, { max: 1, onnotice: () => {} });
+		const observer = connect(db.url, { max: 1 });
 		await db.clock.set(T0);
-		const conductor = Conductor.create({ sql: db.sql, tasks, context: {}, clock: db.clock });
+		const conductor = Conductor.create({ pool: db.pool, tasks, context: {}, clock: db.clock });
 
 		let attempts = 0;
 		const started = new Gates<number>();

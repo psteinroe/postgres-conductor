@@ -12,7 +12,7 @@ Pass a [Standard Schema](https://standardschema.dev) to type and validate metada
 import { z } from "zod";
 
 const conductor = Conductor.create({
-  sql,
+  pool,
   tasks: [handleMention, postReply],
   events: [mentioned],
   metadata: z.object({ tenant: z.string(), replyTo: z.string().optional() }),

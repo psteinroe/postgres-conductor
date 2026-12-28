@@ -1,3 +1,4 @@
+import { mockPool } from "../mocks/pool.mock";
 import { test, expect, describe } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { Conductor } from "../../src/conductor";
@@ -7,10 +8,6 @@ import { TaskSchemas } from "../../src/schemas";
 import { z } from "zod";
 
 // Mock SQL instance for type-only tests
-const mockSql = Object.assign((() => Promise.resolve([{ id: "mock-id" }])) as any, {
-	json: (val: any) => val,
-	unsafe: () => Promise.resolve([]),
-});
 
 describe("emit method types", () => {
 	test("conductor.emit accepts typed event payload", () => {
@@ -25,7 +22,7 @@ describe("emit method types", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: mockSql,
+			pool: mockPool(() => [{ id: "mock-id" }]),
 			tasks: TaskSchemas.fromSchema([]),
 			events: [userCreated, orderPlaced],
 			context: {},
@@ -62,7 +59,7 @@ describe("emit method types", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: mockSql,
+			pool: mockPool(() => [{ id: "mock-id" }]),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [userCreated],
 			context: {},

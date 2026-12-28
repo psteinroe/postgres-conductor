@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
-import postgres from "postgres";
+import { connect } from "../fixtures/sql";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
@@ -39,7 +39,7 @@ describe("ctx.invoke without waiting (Postgres integration)", () => {
 	test("the starter completes without waiting for the started execution", async () => {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "starter", returns: z.object({ id: z.string() }) }),
 				defineTask({
@@ -98,7 +98,7 @@ describe("ctx.invoke without waiting (Postgres integration)", () => {
 	test("retries and resumes return the same execution, also after a crash before the step was saved", async () => {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "starter" }),
 				defineTask({ name: "work" }),
@@ -152,7 +152,7 @@ describe("ctx.invoke without waiting (Postgres integration)", () => {
 	test("fresh invokes read no step, and a replay returns the same ids and started", async () => {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "starter" }),
 				defineTask({ name: "work" }),
@@ -194,10 +194,10 @@ describe("ctx.invoke without waiting (Postgres integration)", () => {
 	test("a key used twice in one attempt starts one execution, in sequence and at once", async () => {
 		const db = await child();
 		// Several connections, so the concurrent calls reach Postgres at the same time
-		const sql = postgres(db.url, { max: 4 });
+		const sql = connect(db.url, { max: 4 });
 		try {
 			const conductor = Conductor.create({
-				sql,
+				pool: sql.pool,
 				tasks: TaskSchemas.fromSchema([
 					defineTask({ name: "starter" }),
 					defineTask({ name: "work" }),
@@ -238,7 +238,7 @@ describe("ctx.invoke without waiting (Postgres integration)", () => {
 	test("a lost response is retried without starting a second execution", async () => {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: loseFirstResponse(db.sql, "started_execution"),
+			pool: loseFirstResponse(db.pool, "started_execution"),
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "starter", returns: z.object({ id: z.string() }) }),
 				defineTask({ name: "work" }),
@@ -273,7 +273,7 @@ describe("ctx.invoke without waiting (Postgres integration)", () => {
 		const db = await child();
 		const runs: string[] = [];
 		const conductor = Conductor.create({
-			sql: loseFirstResponse(db.sql, "started_execution", {
+			pool: loseFirstResponse(db.pool, "started_execution", {
 				// the started execution runs on its own queue and is removed on completion
 				beforeLoss: () =>
 					waitForCondition(async () => {
@@ -328,7 +328,7 @@ describe("ctx.invoke without waiting (Postgres integration)", () => {
 	test("cancelling the starter does not cancel the started execution", async () => {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "starter" }),
 				defineTask({ name: "work", returns: z.object({ done: z.boolean() }) }),
@@ -377,7 +377,7 @@ describe("ctx.invoke without waiting (Postgres integration)", () => {
 	test("the started execution inherits metadata, and an override applies to it only", async () => {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "starter" }),
 				defineTask({ name: "work", payload: z.object({ label: z.string() }) }),
@@ -423,7 +423,7 @@ describe("ctx.invoke without waiting (Postgres integration)", () => {
 	test("a dedupe_key returns the running execution holding it", async () => {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "starter", returns: z.object({ id: z.string() }) }),
 				defineTask({ name: "work", payload: z.object({ label: z.string() }) }),

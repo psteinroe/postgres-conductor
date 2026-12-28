@@ -1,4 +1,4 @@
-import type { Sql } from "postgres";
+import type { ClientBase, Pool } from "pg";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import {
 	DatabaseClient,
@@ -153,8 +153,10 @@ type InvokePayload<
 >;
 
 type ConnectionOptions =
-	| { connectionString: string; sql?: never }
-	| { sql: Sql; connectionString?: never };
+	| { connectionString: string; pool?: never; client?: never }
+	| { pool: Pool; connectionString?: never; client?: never }
+	/** One connection, to invoke, emit and signal inside a transaction you opened on it */
+	| { client: ClientBase; connectionString?: never; pool?: never };
 
 // Helper types to avoid repetition in createTask
 type ResolvedQueue<TDef extends { readonly queue?: string }> = TDef["queue"] extends string
@@ -233,6 +235,12 @@ export type ConductorOptions<
 	TEventSchemas extends EventCatalog | undefined,
 	ExtraContext extends object,
 > = ConnectionOptions & {
+	/**
+	 * Prepares each statement once per connection, so Postgres can keep its plan (default). Turn it
+	 * off for a pooler in transaction mode without support for prepared statements.
+	 */
+	prepare?: boolean;
+
 	tasks?: TTaskSchemas;
 
 	events?: TEventSchemas;
@@ -254,7 +262,7 @@ export type ConductorOptions<
 	logger?: Logger;
 	/**
 	 * Time source for cron schedules and time windows, corrected to database time like the system clock.
-	 * Tests pass `createTestClock(sql)` from `pgconductor-js/testing`.
+	 * Tests pass `createTestClock(pool)` from `pgconductor-js/testing`.
 	 */
 	clock?: { now(): Date };
 	/** Disable OpenTelemetry instrumentation. The default is enabled and uses the global API provider. */
@@ -366,7 +374,7 @@ export class Conductor<
 
 	/**
 	 * Close the connection pool created from `connectionString`.
-	 * A user-supplied `sql` instance is left open.
+	 * A `pool` or `client` of yours is left open.
 	 */
 	async close(): Promise<void> {
 		await this.db.close();

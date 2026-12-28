@@ -1,4 +1,5 @@
-import postgres, { type Sql } from "postgres";
+import { connect, type PoolSql } from "./sql";
+import type { Pool } from "pg";
 import { PostgreSqlContainer } from "@testcontainers/postgresql";
 import { inject } from "vitest";
 import { DatabaseClient } from "../../src/database-client";
@@ -6,17 +7,22 @@ import { DefaultLogger } from "../../src/lib/logger";
 import { createTestClock, type TestClock } from "../../src/testing";
 
 export class TestDatabase {
-	public readonly sql: Sql;
+	public readonly sql: PoolSql;
 	public readonly client: DatabaseClient;
 	public readonly clock: TestClock;
 	public readonly name: string;
 	public readonly url: string;
 	private readonly masterUrl: string;
 
-	private constructor(sql: Sql, name: string, masterUrl: string, url: string) {
+	/** The pool of `sql`, for what a test runs on the same connection */
+	get pool(): Pool {
+		return this.sql.pool;
+	}
+
+	private constructor(sql: PoolSql, name: string, masterUrl: string, url: string) {
 		this.sql = sql;
-		this.client = new DatabaseClient({ sql, logger: new DefaultLogger() });
-		this.clock = createTestClock(sql);
+		this.client = new DatabaseClient({ pool: sql.pool, logger: new DefaultLogger() });
+		this.clock = createTestClock(sql.pool);
 		this.name = name;
 		this.masterUrl = masterUrl;
 		this.url = url;
@@ -25,7 +31,7 @@ export class TestDatabase {
 	static async create(masterUrl: string): Promise<TestDatabase> {
 		const name = `pgc_test_${crypto.randomUUID().replace(/-/g, "_")}`;
 
-		const master = postgres(masterUrl, { max: 1 });
+		const master = connect(masterUrl, { max: 1 });
 
 		try {
 			await master.unsafe(`CREATE DATABASE ${name}`);
@@ -35,7 +41,7 @@ export class TestDatabase {
 
 		const testDbUrl = masterUrl.replace(/\/[^/]+$/, `/${name}`);
 		// Use max: 1 to ensure only one connection, making fake time work reliably
-		const sql = postgres(testDbUrl, { max: 1 });
+		const sql = connect(testDbUrl, { max: 1 });
 
 		return new TestDatabase(sql, name, masterUrl, testDbUrl);
 	}
@@ -53,7 +59,7 @@ export class TestDatabase {
 	async destroy(): Promise<void> {
 		await this.sql.end();
 
-		const master = postgres(this.masterUrl, { max: 1, onnotice: () => {} });
+		const master = connect(this.masterUrl, { max: 1 });
 		try {
 			await master.unsafe(`DROP DATABASE IF EXISTS ${this.name} WITH (FORCE)`);
 		} finally {
@@ -99,7 +105,7 @@ export class TestDatabasePool {
 		await Promise.all(this.children.map((child) => child.sql.end()));
 
 		// Drop all databases
-		const master = postgres(this.masterUrl, { max: 1, onnotice: () => {} });
+		const master = connect(this.masterUrl, { max: 1 });
 		try {
 			await Promise.all(
 				this.children.map((child) =>

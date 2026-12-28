@@ -39,7 +39,7 @@ describe("Middleware", () => {
 	async function database() {
 		const db = await pool.child();
 		databases.push(db);
-		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 		return db;
 	}
 
@@ -57,13 +57,13 @@ describe("Middleware", () => {
 
 	test("a context or middleware key naming a member of the task context throws", async () => {
 		const db = await database();
-		expect(() => Conductor.create({ sql: db.sql, context: { logger: console } })).toThrow(
+		expect(() => Conductor.create({ pool: db.pool, context: { logger: console } })).toThrow(
 			'Context key "logger" is reserved',
 		);
 
 		const failed = new Deferred<string>();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDefinition]),
 			context: {},
 			middleware: [
@@ -100,7 +100,7 @@ describe("Middleware", () => {
 		const runs: MiddlewareExecution[] = [];
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDefinition, childDefinition]),
 			events: [approval],
 			context: {},
@@ -169,7 +169,7 @@ describe("Middleware", () => {
 		let runs = 0;
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDefinition]),
 			context: {},
 			middleware: [
@@ -215,7 +215,7 @@ describe("Middleware", () => {
 		const returned = new Deferred<void>();
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDefinition]),
 			context: {},
 			middleware: [
@@ -262,7 +262,7 @@ describe("Middleware", () => {
 		let handled = 0;
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDefinition]),
 			context: {},
 			middleware: [
@@ -313,7 +313,7 @@ describe("Middleware", () => {
 		let handled = 0;
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDefinition]),
 			context: {},
 			middleware: [
@@ -356,7 +356,7 @@ describe("Middleware", () => {
 		let batched = 0;
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([batchDefinition]),
 			events: [approval],
 			context: {},

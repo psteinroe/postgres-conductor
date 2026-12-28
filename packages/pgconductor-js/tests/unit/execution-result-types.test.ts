@@ -1,3 +1,4 @@
+import { mockPool } from "../mocks/pool.mock";
 import { test, describe } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { z } from "zod";
@@ -6,13 +7,7 @@ import type { ExecutionInfo } from "../../src/database-client";
 import { defineTask } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
 
-const mockSql = Object.assign(
-	(() => Promise.resolve([{ status: "completed", result: null }])) as any,
-	{
-		json: (val: any) => val,
-		unsafe: () => Promise.resolve([]),
-	},
-);
+const pool = mockPool(() => [{ status: "completed", result: null }]);
 
 describe("execution result types", () => {
 	const add = defineTask({
@@ -28,7 +23,7 @@ describe("execution result types", () => {
 	const notify = defineTask({ name: "notify" });
 
 	const conductor = Conductor.create({
-		sql: mockSql,
+		pool,
 		tasks: TaskSchemas.fromSchema([add, report, notify]),
 		context: {},
 	});

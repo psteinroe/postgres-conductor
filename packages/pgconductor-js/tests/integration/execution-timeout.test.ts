@@ -29,7 +29,7 @@ describe("Execution Timeout", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "hanging", payload: z.object({}) })]),
 			context: {},
 		});
@@ -72,7 +72,7 @@ describe("Execution Timeout", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "hanging", payload: z.object({}) })]),
 			context: {},
 		});
@@ -107,7 +107,7 @@ describe("Execution Timeout", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "quick", payload: z.object({}) })]),
 			context: {},
 		});
@@ -139,7 +139,7 @@ describe("Execution Timeout", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "hanging", payload: z.object({}) })]),
 			context: {},
 		});
@@ -177,7 +177,7 @@ describe("Execution Timeout", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "batch", payload: z.object({}) })]),
 			context: {},
 		});

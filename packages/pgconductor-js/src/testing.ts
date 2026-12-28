@@ -1,5 +1,6 @@
-import type { PendingQuery, Row, Sql } from "postgres";
+import type { Pool } from "pg";
 import { parseDuration, type DurationInput } from "./lib/duration.js";
+import { sql, type Statement } from "./lib/sql.js";
 
 export type TestClock = {
 	/** Current time: the faked time, or the system time */
@@ -13,23 +14,25 @@ export type TestClock = {
 };
 
 /**
- * Control time for everything that uses `sql`; pass the clock to `Conductor.create({ clock })` so workers follow it.
- * Fake time is a session setting, so `sql` must have a single connection (`max: 1`).
+ * Control time for everything that uses `pool`; pass the clock to `Conductor.create({ clock })` so workers follow it.
+ * Fake time is a session setting, so `pool` must have a single connection (`max: 1`).
  */
-export function createTestClock(sql: Sql): TestClock {
+export function createTestClock(pool: Pool): TestClock {
 	let offsetMs = 0;
 
 	// the database clock keeps the offset, so database and worker time run on together
-	const setOffset = async (offset: PendingQuery<Row[]>) => {
-		const [row] = await sql<{ offset_ms: number }[]>`
+	const setOffset = async (offset: Statement) => {
+		const { rows } = await pool.query<{ offset_ms: number }>(
+			sql`
 			with o as materialized (select ${offset} as value)
 			select
 				set_config('pgconductor.fake_offset', coalesce(o.value::text, ''), false),
 				coalesce(extract(epoch from o.value) * 1000, 0)::float8 as offset_ms
 			from o
-		`;
+		`.toQuery(),
+		);
 		// Date has millisecond precision; rounding up keeps now() from reading before the time set
-		offsetMs = Math.ceil(row?.offset_ms || 0);
+		offsetMs = Math.ceil(rows[0]?.offset_ms || 0);
 	};
 
 	return {

@@ -1,4 +1,4 @@
-import createSql from "postgres";
+import { connect } from "../../tests/fixtures/sql";
 import { Conductor } from "../../src/conductor";
 import { defineTask } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
@@ -23,12 +23,11 @@ export class BenchmarkDatabase {
 		const db = await pool.child();
 
 		// The test fixture's single connection serializes every worker; benchmark with a real pool
-		const sql = createSql(db.url, {
+		const sql = connect(db.url, {
 			max: Number(process.env.PERF_POOL_SIZE || 10),
-			onnotice: () => {},
 		});
 		const conductor = Conductor.create({
-			sql,
+			pool: sql.pool,
 			tasks: TaskSchemas.fromSchema(taskDefinitions),
 			context: {},
 		});

@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterAll, afterEach, beforeAll, test, expect, vi } from "vitest";
-import postgres from "postgres";
+import { connect } from "../fixtures/sql";
 import { TestDatabasePool } from "../fixtures/test-database";
 import type { TestDatabase } from "../fixtures/test-database";
 import { Conductor } from "../../src/conductor";
@@ -32,7 +32,7 @@ test("gracefully shuts down on stop()", async () => {
 	databases.push(db);
 
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		context: {},
 	});
 
@@ -54,7 +54,7 @@ test("an orchestrator without tasks keeps running until stopped", async () => {
 	const db = await pool.child();
 	databases.push(db);
 
-	const conductor = Conductor.create({ sql: db.sql, context: {} });
+	const conductor = Conductor.create({ pool: db.pool, context: {} });
 	await conductor.ensureInstalled();
 
 	const orch = Orchestrator.create({
@@ -81,7 +81,7 @@ test("draining an orchestrator without tasks returns at once", async () => {
 	const db = await pool.child();
 	databases.push(db);
 
-	const conductor = Conductor.create({ sql: db.sql, context: {} });
+	const conductor = Conductor.create({ pool: db.pool, context: {} });
 	await conductor.ensureInstalled();
 
 	const orch = Orchestrator.create({ conductor, handleSignals: false });
@@ -94,7 +94,7 @@ test("stop() can be called multiple times safely", async () => {
 	databases.push(db);
 
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		context: {},
 	});
 
@@ -115,7 +115,7 @@ test("abortController triggers shutdown", async () => {
 	databases.push(db);
 
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		context: {},
 	});
 
@@ -142,7 +142,7 @@ test("stop() waits for cleanup to complete", async () => {
 	databases.push(db);
 
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		context: {},
 	});
 
@@ -183,7 +183,7 @@ test("stop() waits for an in-flight heartbeat and nothing runs after cleanup", a
 	databases.push(db);
 
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		context: {},
 	});
 
@@ -249,7 +249,7 @@ test("stop() waits for the running step and releases at the next step", async ()
 	databases.push(db);
 
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([defineTask({ name: "charge-and-ship" })]),
 		context: {},
 	});
@@ -311,7 +311,7 @@ test("stop() releases a handler that throws on ctx.signal", async () => {
 	databases.push(db);
 
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([defineTask({ name: "watch-signal" })]),
 		context: {},
 	});
@@ -355,7 +355,7 @@ test("stop() releases claimed executions that have not started", async () => {
 	databases.push(db);
 
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([
 			defineTask({ name: "one-at-a-time" }),
 			defineTask({ name: "batch-sibling" }),
@@ -411,7 +411,7 @@ test("stop() waits for a running batch handler and saves its results", async () 
 	databases.push(db);
 
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([defineTask({ name: "batch-export" })]),
 		context: {},
 	});
@@ -494,7 +494,7 @@ test("stop() while another session holds the migration lock does not migrate", a
 	const db = await pool.child();
 	databases.push(db);
 
-	const holder = postgres(db.url, { max: 1 });
+	const holder = connect(db.url, { max: 1 });
 	const release = new Deferred<void>();
 	const locked = new Deferred<void>();
 	const holding = holder.begin(async (tx) => {
@@ -505,7 +505,7 @@ test("stop() while another session holds the migration lock does not migrate", a
 	await locked.promise;
 
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		context: {},
 	});
 	const orch = Orchestrator.create({ conductor });
@@ -533,7 +533,7 @@ test("handleSignals: false installs no process signal listeners", async () => {
 	const db = await pool.child();
 	databases.push(db);
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([defineTask({ name: "idle" })]),
 		context: {},
 	});

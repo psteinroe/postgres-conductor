@@ -1,3 +1,4 @@
+import { mockPool } from "../mocks/pool.mock";
 import { test, describe } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { z } from "zod";
@@ -6,11 +7,6 @@ import type { ExecutionInfo, ListenerInfo, Payload } from "../../src/database-cl
 import { defineEvent } from "../../src/event-definition";
 import { defineTask, type DefineTask } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
-
-const mockSql = Object.assign((() => Promise.resolve([])) as any, {
-	json: (val: any) => val,
-	unsafe: () => Promise.resolve([]),
-});
 
 type Request = { requestId: string; amount: number };
 type WorkerState = { status: "idle" | "busy" };
@@ -44,7 +40,7 @@ const chatMessage = defineEvent({
 
 describe("execution read types", () => {
 	const conductor = Conductor.create({
-		sql: mockSql,
+		pool: mockPool(),
 		tasks: TaskSchemas.fromSchema([approval, worker]).fromUnion<Session | Untyped>(),
 		events: [chatMessage],
 		context: {},

@@ -40,7 +40,7 @@ describe("event history", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			events: [message, other],
 			eventRetention,
 			context: {},
@@ -164,7 +164,7 @@ describe("event history", () => {
 		databases.push(db);
 		const definition = defineTask({ name: "history.handler", payload: z.object({}) });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			events: [other],
 			context: {},

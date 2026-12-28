@@ -31,7 +31,7 @@ describe("SchemaManager", () => {
 	test("ensureLatest works on clean database", async () => {
 		const db = await pool.child();
 		databases.push(db);
-		const client = new DatabaseClient({ sql: db.sql, logger: new DefaultLogger() });
+		const client = new DatabaseClient({ pool: db.pool, logger: new DefaultLogger() });
 		const schemaManager = new SchemaManager(client);
 
 		const controller = new AbortController();
@@ -62,7 +62,7 @@ describe("SchemaManager", () => {
 	test("breaking migration waits for signalled older orchestrators to exit", async () => {
 		const db = await pool.child();
 		databases.push(db);
-		const client = new DatabaseClient({ sql: db.sql, logger: new DefaultLogger() });
+		const client = new DatabaseClient({ pool: db.pool, logger: new DefaultLogger() });
 		const controller = new AbortController();
 		await new SchemaManager(client).ensureLatest(controller.signal);
 
@@ -128,7 +128,7 @@ describe("SchemaManager", () => {
 	test("aborting stops waiting for older orchestrators to exit", async () => {
 		const db = await pool.child();
 		databases.push(db);
-		const client = new DatabaseClient({ sql: db.sql, logger: new DefaultLogger() });
+		const client = new DatabaseClient({ pool: db.pool, logger: new DefaultLogger() });
 		await new SchemaManager(client).ensureLatest(new AbortController().signal);
 
 		await client.registerOrchestrator({
@@ -174,7 +174,7 @@ describe("SchemaManager", () => {
 		for (let installed = 1; installed < latest; installed++) {
 			const db = await pool.child();
 			databases.push(db);
-			const client = new DatabaseClient({ sql: db.sql, logger: new DefaultLogger() });
+			const client = new DatabaseClient({ pool: db.pool, logger: new DefaultLogger() });
 			// As a release that knew migrations up to `installed` left the database
 			for (let version = 0; version <= installed; version++) {
 				const migration = store.getMigration(version);

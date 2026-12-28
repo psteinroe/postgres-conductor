@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import postgres from "postgres";
+import { connect } from "../fixtures/sql";
 import { z } from "zod";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
@@ -76,7 +76,7 @@ describe("Signals", () => {
 	}
 
 	function createConductor(db: TestDatabase, sql = db.sql) {
-		return Conductor.create({ sql, tasks, context: {} });
+		return Conductor.create({ pool: sql.pool, tasks, context: {} });
 	}
 
 	function collect(state: { attempt: number; received: Received[] }) {
@@ -223,7 +223,7 @@ describe("Signals", () => {
 		});
 
 		// a pool of its own, so the calls really run concurrently
-		const sql = postgres(db.url, { max: total });
+		const sql = connect(db.url, { max: total });
 		cleanups.push(() => sql.end());
 		const sender = createConductor(db, sql);
 
@@ -274,7 +274,7 @@ describe("Signals", () => {
 
 		// hold the execution row in another transaction that stores a signal, so the completion's
 		// snapshot is older than the signal it must not drop
-		const sql = postgres(db.url, { max: 1 });
+		const sql = connect(db.url, { max: 1 });
 		cleanups.push(() => sql.end());
 		const returnExecutions = conductor.db.returnExecutions.bind(conductor.db);
 		let held = false;
@@ -448,7 +448,7 @@ describe("Signals", () => {
 			await got.promise;
 		});
 
-		const sql = postgres(db.url, { max: 2 });
+		const sql = connect(db.url, { max: 2 });
 		cleanups.push(() => sql.end());
 		const senderConductor = createConductor(db, sql);
 		const senderTask = senderConductor.createTask(
@@ -547,7 +547,7 @@ describe("Signals", () => {
 					where task_key = 'session'
 				`;
 			const conductor = Conductor.create({
-				sql: loseFirstResponse(db.sql, "pgconductor.signal_with_start(", {
+				pool: loseFirstResponse(db.pool, "pgconductor.signal_with_start(", {
 					code,
 					beforeLoss: () =>
 						waitForCondition(async () => (await sessions()).some((s) => s.completed)),

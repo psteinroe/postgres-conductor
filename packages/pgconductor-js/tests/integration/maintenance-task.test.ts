@@ -55,7 +55,7 @@ describe("Maintenance Task", () => {
 		databases.push(db);
 		await db.clock.set(new Date("2024-01-01T23:00:00Z"));
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			clock: db.clock,
 			events: [defineEvent({ name: "clock.tick", payload: z.object({}) })],
 			context: {},
@@ -90,7 +90,7 @@ describe("Maintenance Task", () => {
 		const queue = "queue-53";
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "job", queue, payload: z.object({}) })]),
 			context: {},
 		});
@@ -128,7 +128,7 @@ describe("Maintenance Task", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -222,7 +222,7 @@ describe("Maintenance Task", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -325,7 +325,7 @@ describe("Maintenance Task", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([task1Definition, task2Definition]),
 			context: {},
 		});
@@ -414,7 +414,7 @@ describe("Maintenance Task", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -487,7 +487,7 @@ describe("Maintenance Task", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -549,7 +549,7 @@ describe("Maintenance Task", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "parent", payload: z.object({}) }),
 				defineTask({ name: "child", payload: z.object({}) }),
@@ -626,7 +626,7 @@ describe("Maintenance Task", () => {
 			const db = await pool.child();
 			databases.push(db);
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				tasks: TaskSchemas.fromSchema(definitions),
 				events: [note],
 				context: {},

@@ -1,4 +1,4 @@
-import postgres from "postgres";
+import { connect, queryBuilder } from "../fixtures/sql";
 import { z } from "zod";
 import { test, expect, describe, beforeAll, afterAll, afterEach, vi } from "vitest";
 import { Conductor } from "../../src/conductor";
@@ -6,7 +6,6 @@ import { Orchestrator } from "../../src/orchestrator";
 import { defineTask } from "../../src/task-definition";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { TaskSchemas } from "../../src/schemas";
-import { QueryBuilder } from "../../src/query-builder";
 import { waitForCondition } from "../test-utils";
 
 describe("Cancellation Support", () => {
@@ -37,7 +36,7 @@ describe("Cancellation Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -99,7 +98,7 @@ describe("Cancellation Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -178,7 +177,7 @@ describe("Cancellation Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -254,7 +253,7 @@ describe("Cancellation Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([dummyTask]),
 			context: {},
 		});
@@ -287,7 +286,7 @@ describe("Cancellation Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDef, childDef]),
 			context: {},
 		});
@@ -376,7 +375,7 @@ describe("Cancellation Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([parentDef, childDef]),
 			context: {},
 		});
@@ -463,7 +462,7 @@ describe("Cancellation Support", () => {
 		let attemptCount = 0;
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -543,7 +542,7 @@ describe("Cancellation Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -604,7 +603,7 @@ describe("Cancellation Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -716,7 +715,7 @@ describe("Cancellation Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -786,7 +785,7 @@ describe("Cancellation Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -846,7 +845,7 @@ describe("Cancellation Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -906,7 +905,7 @@ describe("Cancellation Support", () => {
 
 	async function installSchema(db: TestDatabase) {
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "workflow-task", payload: z.object({}) })]),
 			context: {},
 		});
@@ -1031,8 +1030,8 @@ describe("Cancellation Support", () => {
 		const child = await insertExecution(db, { lockedBy: orchestrator.id });
 		const parent = await insertExecution(db, { waitingOn: child });
 
-		const worker = postgres(db.url, { max: 1 });
-		const canceller = postgres(db.url, { max: 1 });
+		const worker = connect(db.url, { max: 1 });
+		const canceller = connect(db.url, { max: 1 });
 		try {
 			// Returning a child result locks the child, then the parent it wakes.
 			await worker`begin`;
@@ -1200,8 +1199,8 @@ describe("Cancellation Support", () => {
 		`;
 		const parent = await insertExecution(db, { lockedBy: orchestrator.id });
 
-		const worker = postgres(db.url, { max: 1 });
-		const canceller = postgres(db.url, { max: 1 });
+		const worker = connect(db.url, { max: 1 });
+		const canceller = connect(db.url, { max: 1 });
 		let child: string;
 		try {
 			// Returning an invoke_child result inserts the child and suspends the parent.
@@ -1263,9 +1262,9 @@ describe("Cancellation Support", () => {
 			returning id
 		`;
 
-		const worker = postgres(db.url, { max: 1 });
-		const settler = postgres(db.url, { max: 1 });
-		const canceller = postgres(db.url, { max: 1 });
+		const worker = connect(db.url, { max: 1 });
+		const settler = connect(db.url, { max: 1 });
+		const canceller = connect(db.url, { max: 1 });
 		const [{ pid: workerPid }] = await worker<[{ pid: number }]>`select pg_backend_pid() as pid`;
 		const [{ pid: settlerPid }] = await settler<[{ pid: number }]>`select pg_backend_pid() as pid`;
 		const [{ pid: cancellerPid }] = await canceller<
@@ -1323,13 +1322,13 @@ describe("Cancellation Support", () => {
 			where id = ${parent}::uuid
 		`;
 
-		const canceller = postgres(db.url, { max: 1 });
-		const worker = postgres(db.url, { max: 1 });
+		const canceller = connect(db.url, { max: 1 });
+		const worker = connect(db.url, { max: 1 });
 		try {
 			// Cancelling the child locks it, then the parent waiting on it.
 			await canceller`begin`;
 			await canceller`select 1 from pgconductor._private_executions where id = ${child}::uuid for update`;
-			const clearing = new QueryBuilder(worker)
+			const clearing = queryBuilder(worker)
 				.buildClearWaitingState({
 					executionId: parent,
 					queue: "default",
@@ -1376,7 +1375,7 @@ describe("Cancellation Support", () => {
 		await db.client.orchestratorShutdown({ orchestratorId: stopped.id });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "leaf-task", payload: z.object({}) })]),
 			context: {},
 		});
@@ -1426,7 +1425,7 @@ describe("Cancellation Support", () => {
 		await db.client.recoverStaleOrchestrators({ maxAge: "1 minute" });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "batch-task", payload: z.object({}) })]),
 			context: {},
 		});

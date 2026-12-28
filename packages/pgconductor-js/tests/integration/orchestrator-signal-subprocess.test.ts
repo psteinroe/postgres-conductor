@@ -102,9 +102,9 @@ import { Orchestrator } from "../src/orchestrator";
 import { defineTask } from "../src/task-definition";
 import { TaskSchemas } from "../src/schemas";
 import { z } from "zod";
-import postgres from "postgres";
+import pg from "pg";
 
-const sql = postgres("${db.url}");
+const pool = new pg.Pool({ connectionString: "${db.url}" });
 
 const taskDefinition = defineTask({
 	name: "idle-task",
@@ -112,7 +112,7 @@ const taskDefinition = defineTask({
 });
 
 const conductor = Conductor.create({
-	sql,
+	pool,
 	tasks: TaskSchemas.fromSchema([taskDefinition]),
 	context: {},
 });
@@ -134,7 +134,7 @@ await orch.run();
 
 console.log("ORCHESTRATOR_STOPPED");
 
-await sql.end();
+await pool.end();
 `,
 	);
 
@@ -161,9 +161,9 @@ import { Orchestrator } from "../src/orchestrator";
 import { defineTask } from "../src/task-definition";
 import { TaskSchemas } from "../src/schemas";
 import { z } from "zod";
-import postgres from "postgres";
+import pg from "pg";
 
-const sql = postgres("${db.url}");
+const pool = new pg.Pool({ connectionString: "${db.url}" });
 
 const taskDefinition = defineTask({
 	name: "idle-task",
@@ -171,7 +171,7 @@ const taskDefinition = defineTask({
 });
 
 const conductor = Conductor.create({
-	sql,
+	pool,
 	tasks: TaskSchemas.fromSchema([taskDefinition]),
 	context: {},
 });
@@ -193,7 +193,7 @@ await orch.run();
 
 console.log("ORCHESTRATOR_STOPPED");
 
-await sql.end();
+await pool.end();
 `,
 	);
 
@@ -219,12 +219,12 @@ import { Conductor } from "../src/conductor";
 import { Orchestrator } from "../src/orchestrator";
 import { defineTask } from "../src/task-definition";
 import { TaskSchemas } from "../src/schemas";
-import postgres from "postgres";
+import pg from "pg";
 
-const sql = postgres("${db.url}");
+const pool = new pg.Pool({ connectionString: "${db.url}" });
 const taskDefinition = defineTask({ name: "slow-stop-task" });
 const conductor = Conductor.create({
-	sql,
+	pool,
 	tasks: TaskSchemas.fromSchema([taskDefinition]),
 	context: {},
 });
@@ -246,7 +246,7 @@ const orch = Orchestrator.create({
 await conductor.invoke(taskDefinition, {});
 await orch.run();
 console.log("ORCHESTRATOR_STOPPED");
-await sql.end();
+await pool.end();
 process.exit(0);
 `,
 	);
@@ -303,9 +303,9 @@ import { Orchestrator } from "../src/orchestrator";
 import { defineTask } from "../src/task-definition";
 import { TaskSchemas } from "../src/schemas";
 import { z } from "zod";
-import postgres from "postgres";
+import pg from "pg";
 
-const sql = postgres("${db.url}", { max: 5 });
+const pool = new pg.Pool({ connectionString: "${db.url}", max: 5 });
 
 const taskDefinition = defineTask({
 	name: "infinite-loop-task",
@@ -313,7 +313,7 @@ const taskDefinition = defineTask({
 });
 
 const conductor = Conductor.create({
-	sql,
+	pool,
 	tasks: TaskSchemas.fromSchema([taskDefinition]),
 	context: {},
 });
@@ -358,7 +358,7 @@ await orch.stopped;
 
 console.log("ORCHESTRATOR_STOPPED");
 
-await sql.end();
+await pool.end();
 
 // Give event loop time to drain
 await new Promise((r) => setTimeout(r, 100));
@@ -459,12 +459,12 @@ import { Conductor } from "../src/conductor";
 import { Orchestrator } from "../src/orchestrator";
 import { defineTask } from "../src/task-definition";
 import { TaskSchemas } from "../src/schemas";
-import postgres from "postgres";
+import pg from "pg";
 
-const sql = postgres("${db.url}");
+const pool = new pg.Pool({ connectionString: "${db.url}" });
 const taskDefinition = defineTask({ name: "stuck-task" });
 const conductor = Conductor.create({
-	sql,
+	pool,
 	tasks: TaskSchemas.fromSchema([taskDefinition]),
 	context: {},
 });

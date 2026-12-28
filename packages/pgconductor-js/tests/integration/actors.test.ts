@@ -1,4 +1,4 @@
-import postgres from "postgres";
+import { connect, type TransactionSql } from "../fixtures/sql";
 import { z } from "zod";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
@@ -50,7 +50,7 @@ describe("Actors", () => {
 	) {
 		const db = await pool.child();
 		databases.push(db);
-		const conductor = Conductor.create({ sql: db.sql, tasks, context: {}, clock: db.clock });
+		const conductor = Conductor.create({ pool: db.pool, tasks, context: {}, clock: db.clock });
 		const received: Received[] = [];
 		let activations = 0;
 
@@ -129,10 +129,10 @@ describe("Actors", () => {
 	function storeDuringIdleSettlement(
 		db: TestDatabase,
 		client: DatabaseClient,
-		store: (tx: postgres.TransactionSql) => Promise<unknown>,
+		store: (tx: TransactionSql) => Promise<unknown>,
 	) {
-		const sql = postgres(db.url, { max: 1 });
-		const observer = postgres(db.url, { max: 1 });
+		const sql = connect(db.url, { max: 1 });
+		const observer = connect(db.url, { max: 1 });
 		cleanups.push(() => sql.end());
 		cleanups.push(() => observer.end());
 		const returnExecutions = client.returnExecutions.bind(client);
@@ -171,7 +171,7 @@ describe("Actors", () => {
 		expect(received).toEqual([{ activation: 1, id: "s1", payload: 1 }]);
 		expect(sleeping).toMatchObject({ attempts: 0, locked_by: null, completed_at: null });
 		// infinity reads back as an invalid date
-		expect(Number.isNaN(sleeping?.run_at.getTime())).toBe(true);
+		expect(sleeping?.run_at).toBe(Infinity);
 
 		expect(await send("s2", 2)).toBe(id);
 		await waitForCondition(() => received.length === 2, 5000);
@@ -200,7 +200,7 @@ describe("Actors", () => {
 		await waitForCondition(() => wakes.length === 2, 5000);
 		const after = await idle(id);
 		// The second activation set no alarm
-		expect(Number.isNaN(after?.run_at.getTime())).toBe(true);
+		expect(after?.run_at).toBe(Infinity);
 	});
 
 	test("untilIdle waits out signals delivered meanwhile, and later ones start the next activation", async () => {
@@ -456,7 +456,7 @@ describe("Actors", () => {
 	test("ctx.complete ends an actor with its result, and nothing re-opens it", async () => {
 		const db = await pool.child();
 		databases.push(db);
-		const conductor = Conductor.create({ sql: db.sql, tasks, context: {}, clock: db.clock });
+		const conductor = Conductor.create({ pool: db.pool, tasks, context: {}, clock: db.clock });
 		let activations = 0;
 		const createdAt: Date[] = [];
 		const added: string[] = [];

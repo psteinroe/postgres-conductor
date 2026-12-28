@@ -46,7 +46,7 @@ describe("execution state", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([workerDefinition]),
 			context: {},
 		});
@@ -122,7 +122,7 @@ describe("execution state", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([counterDefinition]),
 			context: {},
 		});
@@ -187,7 +187,7 @@ describe("execution state", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([tallyDefinition]),
 			context: {},
 		});

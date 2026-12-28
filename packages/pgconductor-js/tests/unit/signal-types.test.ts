@@ -1,3 +1,4 @@
+import { mockPool } from "../mocks/pool.mock";
 import { test, describe } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { z } from "zod";
@@ -12,11 +13,6 @@ import {
 	type SettledSignal,
 } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
-
-const mockSql = Object.assign((() => Promise.resolve([])) as any, {
-	json: (val: any) => val,
-	unsafe: () => Promise.resolve([]),
-});
 
 const Delivery = z.object({ text: z.string(), from: z.string() });
 type Delivery = z.infer<typeof Delivery>;
@@ -50,7 +46,7 @@ type Untyped = DefineTask<{ name: "untyped"; payload: { id: string } }>;
 
 describe("signal types", () => {
 	const conductor = Conductor.create({
-		sql: mockSql,
+		pool: mockPool(),
 		tasks: TaskSchemas.fromSchema([session, report, plain]).fromUnion<Approval | Untyped>(),
 		context: {},
 	});

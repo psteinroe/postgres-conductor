@@ -31,7 +31,7 @@ describe("Task-Level Concurrency", () => {
 		const taskDef = defineTask({ name: "serial-task" });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -109,7 +109,7 @@ describe("Task-Level Concurrency", () => {
 		const taskDef = defineTask({ name: "parallel-task" });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -169,7 +169,7 @@ describe("Task-Level Concurrency", () => {
 		const taskDef = defineTask({ name: "unlimited-task" });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -228,7 +228,7 @@ describe("Task-Level Concurrency", () => {
 		const unlimitedDef = defineTask({ name: "unlimited-task" });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([limitedDef, unlimitedDef]),
 			context: {},
 		});
@@ -302,7 +302,7 @@ describe("Task-Level Concurrency", () => {
 
 		const create = () => {
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				tasks: TaskSchemas.fromSchema([taskDef]),
 				context: {},
 			});
