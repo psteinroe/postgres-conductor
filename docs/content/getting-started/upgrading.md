@@ -1,6 +1,6 @@
-# Upgrading to node-postgres
+# Upgrading to 0.4
 
-Postgres Conductor now connects through [node-postgres](https://node-postgres.com) (`pg`) instead of postgres.js.
+Callbacks of the task context get a `ctx` of their own, and Postgres Conductor now connects through [node-postgres](https://node-postgres.com) (`pg`) instead of postgres.js.
 
 ## Deploying 0.4
 
@@ -17,6 +17,36 @@ Postgres Conductor now connects through [node-postgres](https://node-postgres.co
 ## Cron trigger names
 
 A cron trigger name can no longer contain `::`. Such a trigger never ran, and `createTask()` now throws for it. Rename it before you deploy.
+
+## Callbacks use their own ctx
+
+Signal handlers and steps now get a `ctx` of their own. Change every callback that calls the outer `ctx`, also through functions and services it passes `ctx` to:
+
+```typescript
+// Before
+ctx.onSignal("expire", async (payload, info) => {
+  await ctx.step("close", () => closeSession());
+});
+ctx.onSettled(async (settled) => {
+  await ctx.setState({ status: settled.status });
+});
+await ctx.step("start", async () => {
+  await ctx.invoke("report", { name: "report" }, {});
+});
+
+// After
+ctx.onSignal("expire", async (payload, info, ctx) => {
+  await ctx.step("close", () => closeSession());
+});
+ctx.onSettled(async (settled, info, ctx) => {
+  await ctx.setState({ status: settled.status });
+});
+await ctx.step("start", async (ctx) => {
+  await ctx.invoke("report", { name: "report" }, {});
+});
+```
+
+Old code still compiles and runs, but a worker that stops during such a call waits for the callback, without a `timeoutMs` for good. It logs an error that names the task and the callback. Step names do not change, so executions that started on 0.3 go on. `ctx.complete()` of the outer `ctx` still works in a signal handler. See [Callbacks Get Their Own ctx](../api/task-context.md#callbacks-get-their-own-ctx).
 
 ## Passing connections
 

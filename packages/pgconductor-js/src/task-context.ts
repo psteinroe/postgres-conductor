@@ -52,10 +52,11 @@ import {
 } from "./event-definition.js";
 import { compileEventFilter, compileListens, type Listen } from "./event-trigger-validation.js";
 import type { StartedExecution, StepsInfo } from "./query-builder.js";
+import { Deferred } from "./lib/deferred.js";
 import { StepReader } from "./step-reader.js";
 import { validateSchema } from "./lib/validate-schema.js";
 import {
-	hangUpSignalHandler,
+	HUNG_UP,
 	type ReceivedSignal,
 	type SignalHandler,
 	type SignalInbox,
@@ -192,6 +193,32 @@ export type WaitForAnyResult<
 	  }[keyof TBranches & string]
 	| { key: "timeout" };
 
+/** A callback that gets a context of its own, and how to write it */
+export type Callback = {
+	/** `step "export"` or `signal handler "stop"` */
+	name: string;
+	usage: string;
+	/** Whether it declares the parameter for its context */
+	takesCtx: boolean;
+};
+
+// What the contexts of one attempt share: the handler's and one for each callback
+type Attempt = {
+	windowChecker?: WindowChecker;
+	/** Step keys this attempt saved or is saving; only these can be stored when the claim found no steps */
+	stepKeys: Set<string>;
+	steps: StepReader;
+	/** The last state write: writes run one after another */
+	stateWrites: Promise<unknown>;
+	listensWrite: Promise<unknown>;
+	/** Set while a callback runs up to its first await, so a call then is certain to come from it */
+	entered?: { callback: Callback; ctx: object };
+	/** Names of the callbacks reported for calling another context than theirs */
+	reported: Set<string>;
+};
+
+type Parsed = { value: unknown } | { error: string };
+
 export type TaskContextOptions = {
 	abortController: TypedAbortController<TaskAbortReasons>;
 	signal: AbortSignal;
@@ -212,6 +239,8 @@ export type TaskContextOptions = {
 	signals: SignalInbox;
 	/** Step callbacks and their saves in flight */
 	steps: Set<Promise<unknown>>;
+	/** Steps and signal handlers running, each with a context of its own */
+	callbacks: Set<Callback>;
 	/** The activation of an actor, with the alarm it set */
 	actor?: { alarm: Date | null };
 };
@@ -378,20 +407,21 @@ export class TaskContext<
 > {
 	// ES private fields are no properties, so context and middleware keys cannot collide with them
 	readonly #opts: TaskContextOptions;
-	readonly #windowChecker?: WindowChecker;
-	// Step keys this attempt saved or is saving; only these can be stored when the claim found no steps
-	readonly #stepKeys = new Set<string>();
-	readonly #steps: StepReader;
-	/** The last state write of this attempt: writes run one after another */
-	#stateWrites: Promise<unknown> = Promise.resolve();
-	#listensWrite: Promise<unknown> = Promise.resolve();
+	readonly #attempt: Attempt;
+	/** Ends the wait for the callback this context was made for */
+	readonly #onHangup?: () => void;
 
-	constructor(opts: TaskContextOptions) {
+	constructor(opts: TaskContextOptions, attempt?: Attempt, onHangup?: () => void) {
 		this.#opts = opts;
-		this.#steps = new StepReader(opts.db, opts.execution, opts.signal);
-		if (opts.window) {
-			this.#windowChecker = new WindowChecker(opts.window);
-		}
+		this.#attempt = attempt || {
+			windowChecker: opts.window && new WindowChecker(opts.window),
+			stepKeys: new Set(),
+			steps: new StepReader(opts.db, opts.execution, opts.signal),
+			stateWrites: Promise.resolve(),
+			listensWrite: Promise.resolve(),
+			reported: new Set(),
+		};
+		this.#onHangup = onHangup;
 	}
 
 	static create<
@@ -457,14 +487,19 @@ export class TaskContext<
 	/**
 	 * Run `fn` and save its result under `name`. Retries and resumes return the saved result.
 	 * `fn` runs again if the attempt ends before the result is saved, so external side effects
-	 * need an idempotency key.
+	 * need an idempotency key. `fn` gets a context of its own and must use it instead of the outer
+	 * one: a call that ends the attempt never returns, and only this tells that `fn` never will.
 	 */
-	async step<T extends JsonValue | void>(name: string, fn: () => Promise<T> | T): Promise<T> {
+	async step<T extends JsonValue | void>(
+		name: string,
+		fn: (ctx: this) => Promise<T> | T,
+	): Promise<T> {
+		this.checkCaller();
 		// An execution claimed without saved steps has nothing to read unless this attempt saved the
 		// key. A key another writer stored meanwhile still wins: saving returns the stored result.
-		const unsaved = this.#opts.execution.has_steps === false && !this.#stepKeys.has(name);
-		this.#stepKeys.add(name);
-		const cached = unsaved ? undefined : await this.#steps.load(name);
+		const unsaved = this.#opts.execution.has_steps === false && !this.#attempt.stepKeys.has(name);
+		this.#attempt.stepKeys.add(name);
+		const cached = unsaved ? undefined : await this.#attempt.steps.load(name);
 
 		if (cached !== undefined) {
 			return (cached as { result: T }).result;
@@ -484,7 +519,15 @@ export class TaskContext<
 			},
 			run: async () => {
 				const running = (async () => {
-					const result = await fn();
+					const result = await this.runCallback(
+						{
+							name: `step "${name}"`,
+							usage: `ctx.step("${name}", async (ctx) => { ... })`,
+							takesCtx: fn.length > 0,
+						},
+						fn,
+					);
+					if (result === HUNG_UP) return HUNG_UP;
 					const saved = await this.#opts.db.saveStep(
 						{
 							executionId: this.#opts.execution.id,
@@ -499,7 +542,10 @@ export class TaskContext<
 					return { result, saved };
 				})();
 				this.#opts.steps.add(running);
-				const { result, saved } = await running.finally(() => this.#opts.steps.delete(running));
+				const outcome = await running.finally(() => this.#opts.steps.delete(running));
+				// The callback that called this step never returns either
+				if (outcome === HUNG_UP) return this.hangUp();
+				const { result, saved } = outcome;
 				if (!saved) return this.abortAndHangup({ reason: "suspended" });
 				// A concurrent step of the same name saved first; return its result, as replays do
 				return saved.existing ? (saved.existing as { result: T }).result : result;
@@ -512,32 +558,33 @@ export class TaskContext<
 	 * a released execution runs its handler again from the start.
 	 */
 	async checkpoint(): Promise<void> {
+		this.checkCaller();
+		const reason = this.stopReason();
+		if (reason) return this.abortAndHangup(reason);
+	}
+
+	/** Why the attempt has to stop now, or null */
+	private stopReason(): TaskAbortReasons | null {
 		// Check abort signal
-		if (this.signal.aborted) {
-			return this.abortAndHangup({
-				reason: "released",
-				reschedule_in_ms: 0,
-			});
-		}
+		if (this.signal.aborted) return { reason: "released", reschedule_in_ms: 0 };
 
 		// Check window boundaries
-		if (this.#windowChecker) {
+		if (this.#attempt.windowChecker) {
 			const now = this.#opts.clock.now();
-			if (!this.#windowChecker.isWithinWindow(now)) {
-				const nextRunAt = this.#windowChecker.getNextValidRunAt(now);
+			if (!this.#attempt.windowChecker.isWithinWindow(now)) {
+				const nextRunAt = this.#attempt.windowChecker.getNextValidRunAt(now);
 				const delay = Math.max(nextRunAt.getTime() - now.getTime(), 0);
-				return this.abortAndHangup({
-					reason: "released",
-					reschedule_in_ms: delay,
-				});
+				return { reason: "released", reschedule_in_ms: delay };
 			}
 		}
+		return null;
 	}
 
 	/** Suspend for `duration`; numbers are milliseconds. Memoized by `id`. */
 	async sleep(id: string, duration: DurationInput): Promise<void> {
+		this.checkCaller();
 		// Check if we already slept
-		const cached = await this.#steps.load(id);
+		const cached = await this.#attempt.steps.load(id);
 
 		if (cached !== undefined) {
 			return; // Already slept, continue
@@ -561,7 +608,8 @@ export class TaskContext<
 			timeout?: DurationInput;
 		},
 	): Promise<{ name: TDef["name"]; payload: InferEventPayload<TDef> }> {
-		const cached = (await this.#steps.load(stepKey)) as EventWaitResult | undefined;
+		this.checkCaller();
+		const cached = (await this.#attempt.steps.load(stepKey)) as EventWaitResult | undefined;
 		const result = cached || (await this.registerEventWait(stepKey, options, true));
 		if (!result) return this.abortAndHangup({ reason: "suspended" });
 		if (result.status === "timed_out") throw new WaitForEventTimeoutError(stepKey);
@@ -586,6 +634,7 @@ export class TaskContext<
 			filter?: FilterForEvent<TDef>;
 		},
 	): Promise<EventSubscription<{ name: TDef["name"]; payload: InferEventPayload<TDef> }>> {
+		this.checkCaller();
 		await this.registerEventWait(stepKey, options, false);
 		return {
 			key: stepKey,
@@ -612,10 +661,11 @@ export class TaskContext<
 		branches: TBranches & { timeout?: never },
 		options: { timeout?: DurationInput } = {},
 	): Promise<WaitForAnyResult<TBranches, Tasks, Signals>> {
+		this.checkCaller();
 		// From the call on, no signal handler starts, and the one running is passed along: a signal
 		// handled before the wait registers would neither win nor wake it
 		const result = await this.#opts.signals.hold(async (delivering) => {
-			const cached = await this.#steps.load(stepKey);
+			const cached = await this.#attempt.steps.load(stepKey);
 			if (cached !== undefined) return cached;
 			return this.#opts.db.registerEventRace(
 				{
@@ -727,8 +777,9 @@ export class TaskContext<
 			metadata?: Metadata | ((metadata: Readonly<Metadata> | undefined) => Metadata);
 		} = {},
 	): Promise<InferReturns<TDef>> {
+		this.checkCaller();
 		const timeoutMs = timeout === undefined ? undefined : parseDuration(timeout);
-		const cached = (await this.#steps.load(key)) as
+		const cached = (await this.#attempt.steps.load(key)) as
 			| { status: "completed"; result: InferReturns<TDef> }
 			| { status: "timed_out" }
 			| undefined;
@@ -827,11 +878,12 @@ export class TaskContext<
 			onSettled?: OnSettled;
 		} = {},
 	): Promise<StartedExecution> {
+		this.checkCaller();
 		// Skips the read like ctx.step(). `has_steps` can be stale, which is safe only because
 		// startExecution reads the step again under the row lock and returns a stored one.
-		const unsaved = this.#opts.execution.has_steps === false && !this.#stepKeys.has(key);
-		this.#stepKeys.add(key);
-		const cached = unsaved ? undefined : await this.#steps.load(key);
+		const unsaved = this.#opts.execution.has_steps === false && !this.#attempt.stepKeys.has(key);
+		this.#attempt.stepKeys.add(key);
+		const cached = unsaved ? undefined : await this.#attempt.steps.load(key);
 
 		if (cached !== undefined) {
 			const stored = cached as { id: string; started?: boolean };
@@ -1066,20 +1118,13 @@ export class TaskContext<
 	 */
 	onSignal<TName extends string, T = JsonValue>(
 		name: TName,
-		handler: SignalHandler<SignalPayload<Signals, TName, T>>,
+		handler: SignalHandler<SignalPayload<Signals, TName, T>, this>,
 	): void;
-	onSignal<T>(name: string, handler: SignalHandler<NoInfer<T>>): void;
-	onSignal(name: string, handler: SignalHandler<never>): void {
-		const handle = handler as SignalHandler<unknown>;
-		this.#opts.signals.listen(name, async (payload, info) => {
-			const parsed = await this.parseSignal(name, payload);
-			if ("error" in parsed) {
-				this.#opts.logger.error(`Skipped signal "${name}": ${parsed.error}`, {
-					signal_id: info.id,
-				});
-				return;
-			}
-			return handle(parsed.value, info);
+	onSignal<T>(name: string, handler: SignalHandler<NoInfer<T>, this>): void;
+	onSignal(name: string, handler: SignalHandler<never, this>): void {
+		this.receive(name, handler as SignalHandler<unknown, this>, {
+			usage: `ctx.onSignal("${name}", async (payload, info, ctx) => { ... })`,
+			parse: (payload) => this.parseSignal(name, payload),
 		});
 	}
 
@@ -1091,18 +1136,39 @@ export class TaskContext<
 	 * Both register the handler of the same signal name, so use one of them. A type argument
 	 * (`onSettled<T>()`) types `result` without a check.
 	 */
-	onSettled<TResult = JsonValue>(handler: SignalHandler<SettledSignal<TResult>>): void {
+	onSettled<TResult = JsonValue>(handler: SignalHandler<SettledSignal<TResult>, this>): void {
 		// The result is typed by the caller without a check, like onSignal<T>()
-		const handle = handler as SignalHandler<SettledSignal>;
-		this.#opts.signals.listen(SETTLED_SIGNAL, async (payload, info) => {
-			const parsed = parseSettledSignal(payload);
+		this.receive(SETTLED_SIGNAL, handler as SignalHandler<unknown, this>, {
+			usage: "ctx.onSettled(async (settled, info, ctx) => { ... })",
+			parse: parseSettledSignal,
+		});
+	}
+
+	private receive(
+		name: string,
+		handler: SignalHandler<unknown, this>,
+		{
+			usage,
+			parse,
+		}: {
+			usage: string;
+			parse: (payload: JsonValue) => Parsed | Promise<Parsed>;
+		},
+	): void {
+		const callback = {
+			name: `signal handler "${name}"`,
+			usage,
+			takesCtx: handler.length > 2,
+		};
+		this.#opts.signals.listen(name, async (payload, info) => {
+			const parsed = await parse(payload);
 			if ("error" in parsed) {
-				this.#opts.logger.error(`Skipped signal "${SETTLED_SIGNAL}": ${parsed.error}`, {
+				this.#opts.logger.error(`Skipped signal "${name}": ${parsed.error}`, {
 					signal_id: info.id,
 				});
 				return;
 			}
-			return handle(parsed.value, info);
+			return this.runCallback(callback, (ctx) => handler(parsed.value, info, ctx));
 		});
 	}
 
@@ -1173,13 +1239,18 @@ export class TaskContext<
 	 * One write at a time, so `ctx.listens` is the list the last write returned even when an
 	 * attempt listens concurrently.
 	 */
-	private setListens(listens: Record<string, Listen>, unlisten: string[]): Promise<void> {
-		const write = this.#listensWrite.then(() => this.writeListens(listens, unlisten));
-		this.#listensWrite = write.catch(() => {});
-		return write;
+	private async setListens(listens: Record<string, Listen>, unlisten: string[]): Promise<void> {
+		this.checkCaller();
+		const write = this.#attempt.listensWrite.then(() => this.writeListens(listens, unlisten));
+		this.#attempt.listensWrite = write.catch(() => {});
+		// Not in the queue, where it would hold up the writes of other callbacks for good
+		if (!(await write)) return this.abortAndHangup({ reason: "suspended" });
 	}
 
-	private async writeListens(listens: Record<string, Listen>, unlisten: string[]): Promise<void> {
+	private async writeListens(
+		listens: Record<string, Listen>,
+		unlisten: string[],
+	): Promise<boolean> {
 		const current = await this.#opts.db.setListens(
 			{
 				executionId: this.#opts.execution.id,
@@ -1191,8 +1262,9 @@ export class TaskContext<
 			},
 			{ signal: this.signal },
 		);
-		if (!current) return this.abortAndHangup({ reason: "suspended" });
+		if (!current) return false;
 		this.#opts.execution.listens = current;
+		return true;
 	}
 
 	/**
@@ -1203,14 +1275,15 @@ export class TaskContext<
 	 * this attempt started before. Hangs up when this attempt no longer holds the execution.
 	 */
 	async setState(state: StateInput | null): Promise<void> {
-		await this.queueStateWrite(() => this.writeState(state));
+		const saved = await this.queueStateWrite(() => this.writeState(state));
+		if (!saved) return this.abortAndHangup({ reason: "suspended" });
 	}
 
 	/**
 	 * Apply `fn` to the current state and write what it returns like `ctx.setState()`; returning
 	 * `undefined` writes nothing. Runs after the state writes this attempt started before, so each
 	 * `fn` sees the state the previous one left, and concurrent updates (from signal handlers, say)
-	 * are not lost. `fn` must not write the state itself, or it waits for itself.
+	 * are not lost. `fn` only computes the state: it must not call `ctx`, since other writes wait for it.
 	 * @returns The state written, as the schema output it, or `undefined` if `fn` wrote nothing
 	 */
 	async updateState(
@@ -1218,22 +1291,26 @@ export class TaskContext<
 			state: Readonly<State> | null,
 		) => StateInput | null | undefined | Promise<StateInput | null | undefined>,
 	): Promise<State | null | undefined> {
-		return this.queueStateWrite(async () => {
+		const written = await this.queueStateWrite(async () => {
 			const state = await fn(this.state);
-			if (state === undefined) return undefined;
-			await this.writeState(state);
-			return this.state as State | null;
+			if (state === undefined) return { state };
+			return (await this.writeState(state)) && { state: this.state as State | null };
 		});
+		if (!written) return this.abortAndHangup({ reason: "suspended" });
+		return written.state;
 	}
 
+	// `write` returns false when the attempt lost its claim. The caller then hangs up outside the
+	// queue, where it would hold up the writes of other callbacks for good
 	private queueStateWrite<T>(write: () => Promise<T>): Promise<T> {
-		const queued = this.#stateWrites.then(write);
+		this.checkCaller();
+		const queued = this.#attempt.stateWrites.then(write);
 		// A failed write leaves the state as it was, and the next one runs
-		this.#stateWrites = queued.catch(() => {});
+		this.#attempt.stateWrites = queued.catch(() => {});
 		return queued;
 	}
 
-	private async writeState(state: StateInput | null): Promise<void> {
+	private async writeState(state: StateInput | null): Promise<boolean> {
 		const validated =
 			state === null
 				? null
@@ -1252,8 +1329,9 @@ export class TaskContext<
 			},
 			{ signal: this.signal },
 		);
-		if (!saved) return this.abortAndHangup({ reason: "suspended" });
+		if (!saved) return false;
 		this.#opts.execution.state = validated;
+		return true;
 	}
 
 	/**
@@ -1365,6 +1443,7 @@ export class TaskContext<
 			metadata?: Metadata | ((metadata: Readonly<Metadata> | undefined) => Metadata);
 		} & QueueRef<Tasks, TName, TQueue>,
 	): Promise<StartedExecution> {
+		this.checkCaller();
 		await this.checkpoint();
 		const metadata = await this.childMetadata(options.metadata, false);
 		const queue = options.queue || "default";
@@ -1494,8 +1573,54 @@ export class TaskContext<
 	 **/
 	private abortAndHangup(reason: TaskAbortReasons): Promise<never> {
 		this.#opts.abortController.abort(reason);
-		hangUpSignalHandler();
+		return this.hangUp();
+	}
+
+	private hangUp(): Promise<never> {
+		this.#onHangup?.();
 		return new Promise(() => {});
+	}
+
+	/**
+	 * Run a callback with a context of its own, on the same execution and steps. Resolves `HUNG_UP`
+	 * when a call of that context ended the attempt, so the callback never returns.
+	 */
+	private async runCallback<T>(
+		callback: Callback,
+		fn: (ctx: this) => T | Promise<T>,
+	): Promise<T | typeof HUNG_UP> {
+		const hungUp = new Deferred<typeof HUNG_UP>();
+		const ctx = Object.assign(
+			new TaskContext(this.#opts, this.#attempt, () => hungUp.resolve(HUNG_UP)),
+			// What the conductor's context and middleware added
+			this,
+		) as this;
+		const { callbacks } = this.#opts;
+		callbacks.add(callback);
+		try {
+			const outer = this.#attempt.entered;
+			this.#attempt.entered = { callback, ctx };
+			let result: T | Promise<T>;
+			try {
+				result = fn(ctx);
+			} finally {
+				this.#attempt.entered = outer;
+			}
+			return await Promise.race([result, hungUp.promise]);
+		} finally {
+			callbacks.delete(callback);
+		}
+	}
+
+	/** Report a callback that calls another context than its own, which can block the worker later */
+	private checkCaller(): void {
+		const { entered, reported } = this.#attempt;
+		if (!entered || entered.ctx === this || reported.has(entered.callback.name)) return;
+		const { name, usage } = entered.callback;
+		reported.add(name);
+		this.#opts.logger.error(
+			`Task "${this.#opts.execution.task_key}": ${name} calls a ctx of the code around it. If the attempt ends during such a call, for example because the worker stops, the call never returns and the worker keeps waiting. Use the ctx the callback gets: ${usage}`,
+		);
 	}
 }
 

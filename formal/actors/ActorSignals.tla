@@ -231,7 +231,7 @@ Complete ==
   /\ UNCHANGED <<now, faults, ended, locked, idle, runAt, stored, seq, deliverAt, delivered,
                  inbox, handler, handled, alarm, SnapVars, completeSettled>>
 
-\* ctx.complete() inside the running handler: it hangs up (hangUpSignalHandler), so its signal
+\* ctx.complete() inside the running handler: it hangs up (hangUp), so its signal
 \* is never acknowledged
 CompleteInHandler ==
   /\ phase = "running" /\ handler /= None

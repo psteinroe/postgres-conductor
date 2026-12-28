@@ -162,13 +162,13 @@ const session = conductor.createTask(
   { name: "session", actor: true },
   { invocable: true },
   async (_event, ctx) => {
-    ctx.onSignal("run", async (payload, { id }) => {
+    ctx.onSignal("run", async (payload, { id }, ctx) => {
       await ctx.invoke(id, { name: "workflow" }, payload, {
         onSettled: { signal: { task: { name: "session" }, key: "thread-1" } },
       });
     });
     // receives the outcome as a SettledSignal
-    ctx.onSettled(async ({ executionId, status, result, error }) => {
+    ctx.onSettled(async ({ executionId, status, result, error }, info, ctx) => {
       await ctx.step(`report:${executionId}`, () => report(status, result, error));
     });
   },

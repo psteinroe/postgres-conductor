@@ -30,7 +30,7 @@ reach a running activation without waiting for it to end.
 | `Skip` | `SignalInbox.consume` skipping a signal whose name has no handler |
 | `Return(a)` | `ctx.setAlarm()`, `ctx.untilIdle()` stopping the quiet inbox (`whenQuiet`, `stopIfQuiet`), the activation returning, `close({ drain: false })`, an `idle` result with `reschedule_in_ms` (`a` ticks; `INF` without an alarm) |
 | `Complete` | `ctx.complete()` in the activation: a `completed` result with `final: true` |
-| `CompleteInHandler` | `ctx.complete()` in the running handler, which hangs up (`hangUpSignalHandler`), so its signal is never acknowledged |
+| `CompleteInHandler` | `ctx.complete()` in the running handler, which hangs up (`hangUp`), so its signal is never acknowledged |
 | `Fail(r)` | the activation throwing: `failed` (`retry`, with attempts left) or `permanently_failed` (`failed`, e.g. a `PermanentError`) |
 | `HandlerFails(r)` | the running handler throwing: `signal-failed`, the signal stays undelivered |
 | `SettleBegin` | `buildReturnExecutions` starting: `now_ts` and the snapshot (the unlocked `signal_count`, undelivered signals) |
