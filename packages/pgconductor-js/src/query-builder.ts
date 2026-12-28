@@ -981,6 +981,12 @@ export class QueryBuilder {
 		// An update or delete that joins a CTE carries a copy of the CTE's whole row for its recheck, and
 		// building it reads every TOASTed column (payload, metadata, last error). Writes therefore join
 		// a subquery of the columns they use; "offset 0" keeps the planner from flattening it.
+		// The planner must find the settled rows by id. Through the locked_by index every write visits
+		// all rows the orchestrator holds, and all it settled that vacuum could not remove yet. "is true"
+		// keeps the comparison (null never matches) out of reach of that index. The "= any(array(...))"
+		// conditions below repeat a join on the id: without them the planner expects 100 results or 1000
+		// orphans, and scans a small partition instead.
+		const owned = this.sql`(e.locked_by = ${orchestratorId}::uuid) is true`;
 		const ctes: PendingQuery<any>[] = [];
 		ctes.push(this.sql`now_ts as (select pgconductor._private_current_time() as ts)`);
 		ctes.push(this.sql`result_data as (
@@ -1011,7 +1017,8 @@ export class QueryBuilder {
 			join pgconductor._private_executions e
 				on e.id = r.execution_id
 				and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and e.id = any(array(select execution_id from result_data))
+				and ${owned}
 				and e.claim_token = r.claim_token
 			where (e.parent_execution_id is not null and e.subscription_id is null)
 				or e.on_settled is not null
@@ -1032,8 +1039,9 @@ export class QueryBuilder {
 			join pgconductor._private_executions e
 				on e.id = r.execution_id
 				and e.queue = ${queue}
+				and e.id = any(array(select execution_id from result_data))
 				and e.task_key = r.task_key
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and e.claim_token = r.claim_token
 			where (select count(*) from notifying) >= 0
 			for update of e
@@ -1098,7 +1106,7 @@ export class QueryBuilder {
 				locked_by = null, locked_at = null
 			from now_ts nt, signal_requeued q
 			where e.id = q.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 			returning e.id
 		)`);
 		// An idle actor sleeps until its alarm or its next delayed signal, and a signal wakes it
@@ -1117,7 +1125,7 @@ export class QueryBuilder {
 				locked_by = null, locked_at = null
 			from now_ts nt, (select execution_id, reschedule_in_ms from idle_candidates offset 0) r
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and not exists (
 					select 1 from signal_requeued q where q.execution_id = r.execution_id
 				)
@@ -1156,14 +1164,15 @@ export class QueryBuilder {
 				locked_by = null, locked_at = null
 			from now_ts nt, orphan_ids o
 			where e.id = o.id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and e.id = any(array(select id from orphan_ids))
+				and ${owned}
 			returning e.id
 		)`);
 		ctes.push(this.sql`deleted_completed as (
 			delete from pgconductor._private_executions e
 			using (select execution_id, task_key from completed_results offset 0) r, task_configs tc
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and tc.key = r.task_key and tc.remove_on_complete_days = 0
 				and not exists (select 1 from orphaned_children oc where oc.id = e.id)
 			returning e.id
@@ -1175,7 +1184,7 @@ export class QueryBuilder {
 				(select execution_id, task_key, result from completed_results offset 0) r,
 				task_configs tc
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and tc.key = r.task_key
 				and (tc.remove_on_complete_days is null or tc.remove_on_complete_days != 0)
 				and not exists (select 1 from orphaned_children oc where oc.id = e.id)
@@ -1250,7 +1259,7 @@ export class QueryBuilder {
 			delete from pgconductor._private_executions e
 			using (select execution_id, should_remove from permanently_failed_children offset 0) p
 			where e.id = p.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and p.should_remove is true
 			returning e.id
 		)`);
@@ -1349,7 +1358,7 @@ export class QueryBuilder {
 				) r,
 				task_configs tc
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 				and tc.key = r.task_key
 				and r.status <> 'permanently_failed'
 				and not r.execution_cancelled
@@ -1372,7 +1381,7 @@ export class QueryBuilder {
 				locked_by = null, locked_at = null
 			from now_ts nt, (select execution_id, reschedule_in_ms from released_results offset 0) r
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 			returning e.id
 		)`);
 
@@ -1392,7 +1401,7 @@ export class QueryBuilder {
 			join (select execution_id, step_key, timeout_ms from invoke_child_data offset 0) r
 				on r.execution_id = ic.parent_execution_id
 			where e.id = r.execution_id and e.queue = ${queue}
-				and e.locked_by = ${orchestratorId}::uuid
+				and ${owned}
 			returning e.id
 		)`);
 
