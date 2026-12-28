@@ -39,6 +39,7 @@ import { parseSchema } from "./lib/validate-schema.js";
  * The configuration options for the Worker.
  */
 export type WorkerConfig = {
+	/** Executions (or batches) run at once; defaults to 1 */
 	concurrency: number;
 	/** Results settled per statement while claims find a backlog; defaults to `concurrency`, at least 10 */
 	flushBatchSize: number;
