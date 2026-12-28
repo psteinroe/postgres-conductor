@@ -63,6 +63,9 @@ function timedClient(timeoutMs: number) {
 		constructor(config?: ClientConfig) {
 			// A pool hides the password from the spread
 			super({ ...config, password: config?.password, connectionTimeoutMillis: timeoutMs });
+			// After an error of its own, such as a missing password, pg leaves the socket open: Postgres
+			// then waits a minute for the login, and nobody can create or drop a database meanwhile
+			this.connection.once("error", () => this.connection.stream.destroy());
 		}
 	};
 }

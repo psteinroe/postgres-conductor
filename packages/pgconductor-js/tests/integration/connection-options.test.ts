@@ -66,6 +66,9 @@ test("a missing password fails start() instead of being retried", async () => {
 		await orchestrator.stop();
 		await conductor.close();
 	}
+
+	// Dropping a database waits for every connection that is still logging in, up to a minute
+	expect(await within(db.destroy(), 5_000)).toBe("done");
 });
 
 test("a statement the app's query_timeout gave up on takes its connection with it", async () => {
