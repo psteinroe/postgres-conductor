@@ -1,3 +1,7 @@
+-- Dispatch and new waits use this table: give up on its lock soon and try again later
+-- (applyMigration()), so the statements queued behind it can run
+set local lock_timeout = '2s';
+
 -- The number of fields of a term's filter, or fewer: 1 has dispatch look the filter up by this
 -- term whatever else the event matches, as before. Terms that exist already, of waits and listens
 -- that end sooner or later, keep that.
