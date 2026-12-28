@@ -73,6 +73,8 @@ pnpm vitest run tests/integration/<file>       # One file
 
 `vitest.config.ts` has a `unit` and an `integration` project. The integration project's global setup starts one Postgres container (or uses `DATABASE_URL`) and provides its URL to every test file; `TestDatabasePool.create()` reads it with `inject("databaseUrl")`. Files run in parallel on 2 workers, each test in its own database.
 
+The global setup also installs the schema once into a template database, which `pool.child()` clones, so a test's database has the latest schema from the start and `ensureInstalled()` finds nothing to do. Tests of installing or migrating, or that need a database without the schema, use `pool.child({ installed: false })`. The container runs without durability (`fsync=off`); a server given by `DATABASE_URL` keeps its settings, and the template is dropped from it at the end.
+
 `tests/integration/testing.test.ts` imports `pgconductor-js` and `pgconductor-js/testing` like a consumer (aliased to `src/` in `vitest.config.ts` and `tsconfig.json`) and reads `DATABASE_URL`, which the global setup also sets. `scripts/check-package.sh` runs it against the packed tarball, so it may only use the public API.
 
 CI splits the integration tests of each Postgres version into 3 shards (`--shard`); the `Integration Test (Postgres …)` jobs, which the ruleset of main requires, pass when every shard did.
@@ -100,7 +102,7 @@ afterAll(async () => {
 });
 
 test("example", async () => {
-  const db = await pool.child();  // Isolated database
+  const db = await pool.child();  // Isolated database with the schema installed
 
   const conductor = Conductor.create({
     sql: db.sql,
@@ -116,14 +118,12 @@ test("example", async () => {
 
   const orchestrator = Orchestrator.create({ conductor, tasks: [task] });
 
-  // Initialize schema before invoking tasks
-  await conductor.ensureInstalled();
   await conductor.invoke({ name: "example-task" }, {});
   await orchestrator.drain();
 });
 ```
 
-**Important**: Integration tests must call `await conductor.ensureInstalled()` before invoking tasks. Without this, `conductor.invoke()` will fail with "schema pgconductor does not exist".
+**Important**: With `pool.child({ installed: false })`, call `await conductor.ensureInstalled()` before invoking tasks. Without this, `conductor.invoke()` will fail with "schema pgconductor does not exist".
 
 ### Modifying Migrations
 
