@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import pg, { type ClientBase, type Pool, type PoolClient } from "pg";
 import { cancelStatement } from "./cancel-statement.js";
 import type { Statement } from "./sql.js";
 
 export type RunStatement = <Rows>(statement: Statement<Rows>) => Promise<Rows>;
+
+const CLOSE_TIMEOUT_MS = 1_000;
 
 /** Bounds how long the caller waits. */
 export type Bounds = {
@@ -52,10 +55,18 @@ export function createPool(connectionString: string): Pool {
 	});
 }
 
+// A connection that fails while nobody listens would end the process. Postgres can end one in the
+// same packet that opens it, before its user could listen, so each is listened to from the start
+const listenToErrors = (client: PoolClient): void => {
+	client.on("error", () => {});
+};
+
 /** Runs statements on the connections of a pool, one statement at a time on each. */
 export class Connections {
 	/** The prepared statement's name of each text */
 	private readonly names = new Map<string, string>();
+	/** Gives up on each call that waits for a connection or an answer */
+	private readonly waiting = new Set<(reason: unknown) => void>();
 
 	private constructor(
 		/** A pool, or the one connection of a caller, which stays the caller's */
@@ -66,6 +77,7 @@ export class Connections {
 	static of(pool: Pool, options: ConnectionsOptions): Connections {
 		// Without any listener, a failing idle connection would end the process
 		if (pool.listenerCount("error") === 0) pool.on("error", options.onIdleError);
+		if (!pool.listeners("connect").includes(listenToErrors)) pool.on("connect", listenToErrors);
 		return new Connections({ pool }, options);
 	}
 
@@ -116,10 +128,10 @@ export class Connections {
 		bounds?: Bounds,
 	): Promise<T> {
 		return this.use(async ({ client, discard }) => {
-			await client.query("begin");
+			await rowsOf(client, { text: "begin" });
 			try {
 				const result = await run((statement) => rowsOf(client, statement.toQuery()), client);
-				await client.query("commit");
+				await rowsOf(client, { text: "commit" });
 				return result;
 			} catch (error) {
 				await client.query("rollback").catch(discard);
@@ -128,8 +140,14 @@ export class Connections {
 		}, bounds);
 	}
 
+	/** Closes every connection at once; calls that still wait reject. */
 	async close(): Promise<void> {
-		await this.pool.end();
+		const { pool } = this;
+		if (pool.ending) return;
+		const ended = pool.end();
+		for (const giveUp of this.waiting) giveUp(endedError());
+		// The pool also waits for a connection that is just being opened, which may take long
+		await Promise.race([ended, sleep(CLOSE_TIMEOUT_MS, undefined, { ref: false })]);
 	}
 
 	private get pool(): Pool {
@@ -140,19 +158,16 @@ export class Connections {
 	private async use<T>(run: (use: Use) => Promise<T>, bounds: Bounds = {}): Promise<T> {
 		if ("client" in this.source) {
 			const { client } = this.source;
-			return untilAborted(run({ client, discard: () => {} }), bounds.deadline, () => {});
+			return this.wait(run({ client, discard: () => {} }), bounds.deadline, () => {});
 		}
 		const client = await this.connect(bounds.deadline);
-		let lost = false;
 		let discarded = false;
 		let released = false;
 		const discard = () => {
 			discarded = true;
 		};
-		// Without a listener, a connection that fails while it is used would end the process
-		const onError = () => {
-			lost = true;
-		};
+		// For one the pool opened before it was given to us
+		const onError = () => {};
 		const release = () => {
 			if (released) return;
 			released = true;
@@ -175,22 +190,24 @@ export class Connections {
 			} catch (error) {
 				// The pool would hand it out again until its socket closes
 				if (endsConnection(error)) discard();
-				throw lost ? connectionError(error) : error;
+				throw error;
 			} finally {
 				clearTimeout(timer);
 				release();
 			}
 		};
-		return untilAborted(work(), bounds.deadline, () => {
-			if (bounds.cancelAfterMs) timer = setTimeout(cancel, bounds.cancelAfterMs);
+		return this.wait(work(), bounds.deadline, () => {
+			if (bounds.cancelAfterMs && !this.pool.ending)
+				timer = setTimeout(cancel, bounds.cancelAfterMs);
 			else cancel();
 		});
 	}
 
 	private async connect(deadline?: AbortSignal): Promise<PoolClient> {
+		if (this.pool.ending) throw endedError();
 		const connecting = this.pool.connect();
 		try {
-			return await untilAborted(connecting, deadline, () => {
+			return await this.wait(connecting, deadline, () => {
 				void connecting.then(
 					(client) => client.release(),
 					() => {},
@@ -199,6 +216,33 @@ export class Connections {
 		} catch (error) {
 			throw deadline?.aborted ? error : connectionError(error);
 		}
+	}
+
+	/**
+	 * Waits for `pending`, but no longer than until the deadline aborts, whose reason it then rejects
+	 * with, or until `close()`. Then it calls `onGiveUp`.
+	 */
+	private wait<T>(
+		pending: Promise<T>,
+		deadline: AbortSignal | undefined,
+		onGiveUp: () => void,
+	): Promise<T> {
+		return new Promise<T>((resolve, reject) => {
+			const done = () => {
+				this.waiting.delete(giveUp);
+				deadline?.removeEventListener("abort", onAbort);
+			};
+			const giveUp = (reason: unknown) => {
+				done();
+				onGiveUp();
+				reject(reason);
+			};
+			const onAbort = () => giveUp(deadline?.reason);
+			this.waiting.add(giveUp);
+			pending.then(resolve, reject).finally(done);
+			if (deadline?.aborted) onAbort();
+			else deadline?.addEventListener("abort", onAbort, { once: true });
+		});
 	}
 
 	private nameOf(text: string): string {
@@ -212,27 +256,17 @@ export class Connections {
 }
 
 async function rowsOf<Rows>(client: ClientBase, query: pg.QueryConfig): Promise<Rows> {
-	const { rows } = await client.query(query);
-	return rows as Rows;
+	try {
+		const { rows } = await client.query(query);
+		return rows as Rows;
+	} catch (error) {
+		throw connectionError(error);
+	}
 }
 
-/** Rejects with the signal's reason as soon as it aborts, after calling `onAbort`. */
-function untilAborted<T>(
-	pending: Promise<T>,
-	signal: AbortSignal | undefined,
-	onAbort: () => void,
-): Promise<T> {
-	if (!signal) return pending;
-	return new Promise<T>((resolve, reject) => {
-		const abort = () => {
-			onAbort();
-			reject(signal.reason);
-		};
-		pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-		if (signal.aborted) abort();
-		else signal.addEventListener("abort", abort, { once: true });
-	});
-}
+/** Not one of the codes that are retried: a closed pool stays closed. */
+const endedError = (): Error =>
+	Object.assign(new Error("The connections were closed"), { code: "CONNECTION_ENDED" });
 
 /** pg's own errors about a connection have no code, which retries go by: gives them one. */
 function connectionError(error: unknown): unknown {

@@ -133,7 +133,12 @@ function poolOf(client: PoolClient): Pool {
 			return typeof value === "function" ? value.bind(target) : value;
 		},
 	});
-	return { connect: async () => borrowed, listenerCount: () => 1 } as unknown as Pool;
+	return {
+		connect: async () => borrowed,
+		listenerCount: () => 1,
+		listeners: () => [],
+		on: () => {},
+	} as unknown as Pool;
 }
 
 async function transaction<T>(

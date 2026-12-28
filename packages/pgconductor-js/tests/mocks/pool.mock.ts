@@ -10,6 +10,7 @@ export function mockPool(
 		// Nothing listens there: where a cancel request goes
 		host: "127.0.0.1",
 		port: 1,
+		connection: { stream: { destroy: () => {} } },
 		query: async () => ({ rows: await answer() }),
 		on: () => {},
 		off: () => {},
@@ -20,6 +21,7 @@ export function mockPool(
 		connect: async () => client,
 		on: () => {},
 		listenerCount: () => 1,
+		listeners: () => [],
 		end: async () => {},
 	};
 	return pool as unknown as Pool;

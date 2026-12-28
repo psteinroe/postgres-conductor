@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import net from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import pg from "pg";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "vitest";
@@ -206,6 +208,76 @@ test("a prepared statement a schema change outdated runs all the same", async ()
 	} finally {
 		await db.sql`alter table notes drop column text`;
 	}
+});
+
+describe("close()", () => {
+	const closing = (config: pg.PoolConfig = {}) =>
+		Connections.of(new pg.Pool({ connectionString: db.url, max: 1, ...config }), {
+			prepare: true,
+			onIdleError: () => {},
+		});
+
+	test("ends running and waiting statements at once, and more than one call is fine", async () => {
+		const closed = closing();
+		const statements = [closed.run(sql`select pg_sleep(30)`), closed.run(value(1))];
+		const failed = Promise.all(
+			statements.map((each) => expect(each).rejects.toMatchObject({ code: "CONNECTION_ENDED" })),
+		);
+		await waitForCondition(async () => (await activity()).length === 1);
+		const start = Date.now();
+		await Promise.all([closed.close(), closed.close()]);
+		await failed;
+		expect(Date.now() - start).toBeLessThan(1_000);
+		await expect(closed.run(value(1))).rejects.toMatchObject({ code: "CONNECTION_ENDED" });
+	});
+
+	test("does not wait for a server that never answers", async () => {
+		const silent = net.createServer(() => {}).listen(0, "127.0.0.1");
+		await once(silent, "listening");
+		const { port } = silent.address() as net.AddressInfo;
+		const closed = closing({ connectionString: `postgres://postgres@127.0.0.1:${port}/none` });
+		const failed = expect(closed.run(value(1))).rejects.toMatchObject({ code: "CONNECTION_ENDED" });
+		const start = Date.now();
+		await closed.close();
+		await failed;
+		expect(Date.now() - start).toBeLessThan(3_000);
+		silent.close();
+	});
+});
+
+// pg reports the error before whoever asked for the connection could listen to it
+test("a connection the server ends in the packet that opens it fails its statement only", async () => {
+	const message = (type: string, body: Buffer) => {
+		const head = Buffer.alloc(5);
+		head.write(type);
+		head.writeInt32BE(body.length + 4, 1);
+		return Buffer.concat([head, body]);
+	};
+	const server = net.createServer((socket) => {
+		socket.on("error", () => {});
+		socket.once("data", () => {
+			socket.end(
+				Buffer.concat([
+					message("R", Buffer.alloc(4)),
+					message("Z", Buffer.from("I")),
+					message("E", Buffer.from("SFATAL\0C57P01\0Mterminating connection\0\0")),
+				]),
+			);
+		});
+	});
+	server.listen(0, "127.0.0.1");
+	await once(server, "listening");
+	const { port } = server.address() as net.AddressInfo;
+	const ended = Connections.of(
+		new pg.Pool({ connectionString: `postgres://postgres@127.0.0.1:${port}/none` }),
+		{ prepare: true, onIdleError: () => {} },
+	);
+	await expect(ended.run(value(1))).rejects.toMatchObject({ code: "CONNECTION_CLOSED" });
+	await expect(ended.transaction(async () => {})).rejects.toMatchObject({
+		code: "CONNECTION_CLOSED",
+	});
+	await ended.close();
+	server.close();
 });
 
 test("a statement with an undefined value is refused, not sent with null", async () => {
