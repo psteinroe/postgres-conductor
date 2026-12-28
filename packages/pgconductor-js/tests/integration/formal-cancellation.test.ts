@@ -424,7 +424,9 @@ class Harness {
 			from pg_locks l
 			join pgconductor._private_executions e
 				on e.tableoid = l.relation and e.ctid = format('(%s,%s)', l.page, l.tuple)::tid
-			where l.locktype = 'tuple' and cardinality(pg_blocking_pids(l.pid)) > 0
+			-- clones of one template have the same table oids, so a lock may be another database's
+			where l.database = (select oid from pg_database where datname = current_database())
+				and l.locktype = 'tuple' and cardinality(pg_blocking_pids(l.pid)) > 0
 		`;
 		const owner: Json = Object.fromEntries(Object.keys(this.setup.rows).map((n) => [n, "none"]));
 		for (const row of held) {

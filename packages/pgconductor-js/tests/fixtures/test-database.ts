@@ -10,8 +10,8 @@ function databaseUrl(masterUrl: string, name: string): string {
 	return masterUrl.replace(/\/[^/]+$/, `/${name}`);
 }
 
-function uniqueName(prefix: string): string {
-	return `${prefix}_${crypto.randomUUID().replace(/-/g, "_")}`;
+function databaseName(run: string): string {
+	return `pgc_run_${run}_${crypto.randomUUID().replace(/-/g, "")}`;
 }
 
 async function runOnMaster(masterUrl: string, ...statements: string[]): Promise<void> {
@@ -41,8 +41,8 @@ export class TestDatabase {
 	}
 
 	/** A clone of the database `template`, or an empty database without one. */
-	static async create(masterUrl: string, template?: string): Promise<TestDatabase> {
-		const name = uniqueName("pgc_test");
+	static async create(masterUrl: string, run: string, template?: string): Promise<TestDatabase> {
+		const name = databaseName(run);
 		await runOnMaster(
 			masterUrl,
 			template ? `create database ${name} template ${template}` : `create database ${name}`,
@@ -71,34 +71,69 @@ export class TestDatabase {
 	}
 }
 
-/**
- * Creates a database with the latest schema for `TestDatabase.create()` to clone, under a unique
- * name, because a server given by `DATABASE_URL` may be shared. Returns its name and drops it with
- * `drop()`.
- */
-export async function createTemplate(
-	masterUrl: string,
-): Promise<{ name: string; drop: () => Promise<void> }> {
-	const name = uniqueName("pgc_test_template");
-	const drop = () => runOnMaster(masterUrl, `drop database if exists ${name} with (force)`);
+const runLock = (run: string) => `hashtextextended('pgconductor:test-run:${run}', 0)`;
 
+/**
+ * Claims a run id on a server that other runs may use too. The names of the run's databases contain
+ * it, and a session lock shows that the run is alive, so a later run drops the databases of runs that
+ * were killed and never those of a running one. `release()` drops what is left of this run.
+ */
+export async function claimRun(
+	masterUrl: string,
+): Promise<{ id: string; release: () => Promise<void> }> {
+	const id = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+	// One connection for the whole run, because the lock ends with it
+	const sql = postgres(masterUrl, { max: 1, max_lifetime: null, onnotice: () => {} });
+	const dropDatabases = async (run: string) => {
+		const rows = await sql<{ name: string }[]>`
+			select datname as name from pg_database where starts_with(datname, ${`pgc_run_${run}_`})
+		`;
+		for (const { name } of rows) await sql.unsafe(`drop database if exists ${name} with (force)`);
+	};
 	try {
-		await runOnMaster(masterUrl, `create database ${name}`);
-		const sql = postgres(databaseUrl(masterUrl, name), { max: 1, onnotice: () => {} });
-		try {
-			const client = new DatabaseClient({ sql, logger: new DefaultLogger() });
-			await new SchemaManager(client).ensureLatest(new AbortController().signal);
-		} finally {
-			await sql.end();
+		await sql.unsafe(`select pg_advisory_lock(${runLock(id)})`);
+		const runs = await sql<{ run: string }[]>`
+			select distinct substring(datname from '^pgc_run_([0-9a-f]{12})_') as run
+			from pg_database where datname ~ '^pgc_run_[0-9a-f]{12}_'
+		`;
+		for (const { run } of runs) {
+			const [row] = await sql.unsafe<{ dead: boolean }[]>(
+				`select pg_try_advisory_lock(${runLock(run)}) as dead`,
+			);
+			if (!row?.dead) continue;
+			await dropDatabases(run);
+			await sql.unsafe(`select pg_advisory_unlock(${runLock(run)})`);
 		}
-		// Postgres refuses to clone a database someone is connected to
-		await runOnMaster(masterUrl, `alter database ${name} with allow_connections false`);
 	} catch (err) {
-		await drop().catch((dropErr) => console.error(`Failed to drop ${name}`, dropErr));
+		await sql.end();
 		throw err;
 	}
+	return {
+		id,
+		release: async () => {
+			try {
+				await dropDatabases(id);
+			} finally {
+				await sql.end();
+			}
+		},
+	};
+}
 
-	return { name, drop };
+/** Creates a database of the run with the latest schema for `TestDatabase.create()` to clone. */
+export async function createTemplate(masterUrl: string, run: string): Promise<string> {
+	const name = databaseName(run);
+	await runOnMaster(masterUrl, `create database ${name}`);
+	const sql = postgres(databaseUrl(masterUrl, name), { max: 1, onnotice: () => {} });
+	try {
+		const client = new DatabaseClient({ sql, logger: new DefaultLogger() });
+		await new SchemaManager(client).ensureLatest(new AbortController().signal);
+	} finally {
+		await sql.end();
+	}
+	// Postgres refuses to clone a database someone is connected to
+	await runOnMaster(masterUrl, `alter database ${name} with allow_connections false`);
+	return name;
 }
 
 /** `settings` configure the container only, never a server given by `DATABASE_URL`. */
@@ -123,17 +158,18 @@ export class TestDatabasePool {
 
 	private constructor(
 		masterUrl: string,
+		private readonly run: string,
 		private readonly template?: string,
 	) {
 		this.masterUrl = masterUrl;
 	}
 
-	// The integration project's global setup starts one Postgres and provides its URL and the name
+	// The integration project's global setup provides the server's URL, the run's claim and the name
 	// of the template database. A pool of another server has no template
 	static async create(masterUrl?: string): Promise<TestDatabasePool> {
 		return masterUrl
-			? new TestDatabasePool(masterUrl)
-			: new TestDatabasePool(inject("databaseUrl"), inject("templateDatabase"));
+			? new TestDatabasePool(masterUrl, "unclaimed")
+			: new TestDatabasePool(inject("databaseUrl"), inject("testRun"), inject("templateDatabase"));
 	}
 
 	/**
@@ -142,7 +178,11 @@ export class TestDatabasePool {
 	 */
 	async child({ installed = true }: { installed?: boolean } = {}): Promise<TestDatabase> {
 		if (installed && !this.template) throw new Error("This pool has no template database");
-		const db = await TestDatabase.create(this.masterUrl, installed ? this.template : undefined);
+		const db = await TestDatabase.create(
+			this.masterUrl,
+			this.run,
+			installed ? this.template : undefined,
+		);
 		this.children.push(db);
 		return db;
 	}
