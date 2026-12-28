@@ -62,6 +62,9 @@ export type GetExecutionsArgs = {
 	dueWithinMs?: number;
 };
 
+// A partition below this many pages (4 MB) is cheap to scan, whatever its plan
+const STALE_STATISTICS_MIN_PAGES = 512;
+
 export type RemoveExecutionsArgs = {
 	queueName: string;
 	batchSize: number;
@@ -628,6 +631,16 @@ export class QueryBuilder {
 		`;
 	}
 
+	/** Skipped, without a warning, while something else (autovacuum) vacuums or analyzes it */
+	buildAnalyzePartition(partition: string): PendingQuery<Row[]> {
+		return this.sql.unsafe(`
+			do $analyze$ begin
+				perform set_config('client_min_messages', 'error', true);
+				analyze (skip_locked) ${partition};
+			end $analyze$
+		`);
+	}
+
 	/**
 	 * The queue name as an escaped SQL literal. A cached generic plan prunes partitions only by
 	 * constants; with a parameter it covers every queue's partition.
@@ -922,7 +935,8 @@ export class QueryBuilder {
 				), '[]'::jsonb) as signals,
 				coalesce((
 					select jsonb_agg(r.id) from running r where r.cancelled
-				), '[]'::jsonb) as cancelled${
+				), '[]'::jsonb) as cancelled,
+				${this.staleStatistics(queueName)} as stale_statistics${
 					dueWithinMs === undefined
 						? this.sql``
 						: this.sql`,
@@ -2587,6 +2601,33 @@ export class QueryBuilder {
 			order by e.created_at, e.id
 			limit ${limit}::int
 		`;
+	}
+
+	/**
+	 * The queue's partition (named by `_private_manage_queue_partition()`) while its statistics, and
+	 * with them every cached plan, are from when it was far smaller. "sparse": they count next to no
+	 * rows for its size, as after an analyze during an uncommitted insert.
+	 */
+	private staleStatistics(queueName: string) {
+		const queue = this.queueLiteral(queueName);
+		return this.sql`(
+			select jsonb_build_object(
+				'partition', format('pgconductor.%I', c.relname),
+				'reason', case when p.pages >= c.relpages::bigint * 2 then 'grown' else 'sparse' end
+			)
+			from pg_catalog.pg_class c
+			cross join lateral (
+				select pg_relation_size(c.oid) / current_setting('block_size')::bigint as pages
+			) p
+			where c.oid = to_regclass(format('pgconductor.%I',
+					'executions_'
+					|| left(regexp_replace(lower(${queue}), '[^a-z0-9]+', '_', 'g'), 15)
+					|| '_' || left(md5(${queue}), 8)))
+				and p.pages >= ${STALE_STATISTICS_MIN_PAGES}
+				and (p.pages >= c.relpages::bigint * 2 or p.pages > c.reltuples * 64)
+				-- only an owner may analyze it
+				and pg_has_role(c.relowner, 'usage')
+		)`;
 	}
 
 	/**

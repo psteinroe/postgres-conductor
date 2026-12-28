@@ -31,6 +31,7 @@ import { coerceError } from "./lib/coerce-error.js";
 import { TypedAbortController } from "./lib/typed-abort-controller.js";
 import { Telemetry } from "./telemetry.js";
 import { noop } from "./lib/noop.js";
+import { StatisticsRefresher } from "./lib/statistics-refresher.js";
 import type { Middleware, MiddlewareResult } from "./middleware.js";
 import { SignalInbox } from "./signal-inbox.js";
 import { isPermanentError } from "./permanent-error.js";
@@ -495,6 +496,8 @@ export class Worker<
 			this.held.size === 0 &&
 			Date.now() - quietSince >= IDLE_AFTER_MS;
 
+		const statistics = new StatisticsRefresher(this.db, this.signal);
+
 		// When the last claim statement went out; every claim also polls the running executions
 		let lastPollAt = 0;
 		// Claim executions, abort cancelled running ones and hand new signals to their handlers
@@ -511,7 +514,7 @@ export class Worker<
 				after_seq: inbox ? inbox.afterSeq : null,
 			}));
 			if (batchSize === 0 && running.length === 0) return { executions: [] };
-			const { executions, signals, cancelled, due_in_ms } = await this.db.getExecutions(
+			const claimed = await this.db.getExecutions(
 				{
 					orchestratorId,
 					queueName: this.queueName,
@@ -523,6 +526,8 @@ export class Worker<
 				},
 				{ deadline },
 			);
+			statistics.afterClaim(claimed, batchSize);
+			const { executions, signals, cancelled, due_in_ms } = claimed;
 			if (executions.length > 0) quietSince = Date.now();
 			for (const id of cancelled) this._running.get(id)?.controller.abort({ reason: "cancelled" });
 			// A stopping worker starts no more signal handlers: the signals stay undelivered
@@ -676,6 +681,7 @@ export class Worker<
 			}
 			await waitFor(delay, { signal: pipelineEnded });
 		}
+		await statistics.finished();
 	}
 
 	// --- Stage 2: Execute tasks concurrently ---

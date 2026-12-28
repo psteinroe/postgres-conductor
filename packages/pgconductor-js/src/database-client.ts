@@ -373,6 +373,8 @@ export type ClaimResult = {
 	cancelled: string[];
 	/** Milliseconds until the next execution is due, at most `dueWithinMs`; set only with it */
 	due_in_ms?: number;
+	/** The queue's partition while the planner's statistics of it are far out of date */
+	stale_statistics?: { partition: string; reason: "grown" | "sparse" } | null;
 };
 
 export type EventWaitResult =
@@ -908,6 +910,14 @@ export class DatabaseClient {
 			...opts,
 		});
 		return result;
+	}
+
+	/** Refreshes the statistics of a queue's partition, which discards every cached plan that reads it */
+	async analyzePartition(partition: string, opts?: QueryMethodOptions): Promise<void> {
+		await this.query(() => this.builder.buildAnalyzePartition(partition), {
+			label: "analyzePartition",
+			...opts,
+		});
 	}
 
 	/** Cancels the read when the signal aborts, so a read blocked on a lock does not outlive it */
