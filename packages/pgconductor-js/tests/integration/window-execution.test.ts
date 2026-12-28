@@ -6,6 +6,7 @@ import { defineTask } from "../../src/task-definition";
 import { TestDatabasePool } from "../fixtures/test-database";
 import type { TestDatabase } from "../fixtures/test-database";
 import { TaskSchemas } from "../../src/schemas";
+import { waitForCondition } from "../test-utils";
 
 describe("Window Execution", () => {
 	let pool: TestDatabasePool;
@@ -23,6 +24,25 @@ describe("Window Execution", () => {
 	afterAll(async () => {
 		await pool?.destroy();
 	});
+
+	const completed = (db: TestDatabase, id: string) =>
+		waitForCondition(async () => {
+			const rows = await db.sql`
+				select id from pgconductor._private_executions
+				where id = ${id}::uuid and completed_at is not null
+			`;
+			return rows.length === 1;
+		});
+
+	// Released until the window opens on the next day
+	const released = (db: TestDatabase, id: string) =>
+		waitForCondition(async () => {
+			const rows = await db.sql`
+				select id from pgconductor._private_executions
+				where id = ${id}::uuid and locked_by is null and run_at >= '2024-01-02T09:00:00Z'
+			`;
+			return rows.length === 1;
+		});
 
 	test("task releases when hitting step outside window", async () => {
 		const db = await pool.child();
@@ -77,8 +97,7 @@ describe("Window Execution", () => {
 
 		const executionId = await conductor.invoke({ name: "window-task" }, { value: 5 });
 
-		// Wait a bit for execution attempt
-		await new Promise((r) => setTimeout(r, 300));
+		await released(db, executionId);
 
 		// Step should not execute (released before executing)
 		expect(stepFn).not.toHaveBeenCalled();
@@ -157,8 +176,7 @@ describe("Window Execution", () => {
 
 		const executionId = await conductor.invoke({ name: "checkpoint-task" }, {});
 
-		// Wait for execution
-		await new Promise((r) => setTimeout(r, 300));
+		await released(db, executionId);
 
 		// Task starts executing, reaches checkpoint, then gets released because outside window
 		expect(beforeCheckpoint).toHaveBeenCalledTimes(1); // Called before checkpoint
@@ -231,8 +249,7 @@ describe("Window Execution", () => {
 
 		const executionId = await conductor.invoke({ name: "inside-window-task" }, { value: 5 });
 
-		// Wait for completion
-		await new Promise((r) => setTimeout(r, 500));
+		await completed(db, executionId);
 
 		// Both steps should execute
 		expect(stepFn).toHaveBeenCalledTimes(2);
@@ -309,8 +326,8 @@ describe("Window Execution", () => {
 		// Move back inside window (next day at 10:00)
 		await db.clock.set(new Date("2024-01-02T10:00:00Z"));
 
-		// Wait for task to resume and complete
-		await new Promise((r) => setTimeout(r, 500));
+		// The task resumes and completes
+		await completed(db, executionId);
 
 		// Task should now execute
 		expect(stepFn).toHaveBeenCalledTimes(1);
