@@ -27,9 +27,10 @@ export function parseDuration(value: DurationInput): number {
 		throw new Error(`invalid duration: ${value}`);
 	}
 
-	const milliseconds = Number(match[1]) * DURATION_UNITS[match[2] as DurationUnit];
-	if (!Number.isSafeInteger(milliseconds)) {
+	const product = Number(match[1]) * DURATION_UNITS[match[2] as DurationUnit];
+	if (product > Number.MAX_SAFE_INTEGER) {
 		throw new Error(`duration is too large: ${value}`);
 	}
-	return milliseconds;
+	// 15 digits drop the floating-point error: 1.1 * 3_600_000 is 3960000.0000000005
+	return Number.isInteger(product) ? product : Math.trunc(Number(product.toPrecision(15)));
 }
