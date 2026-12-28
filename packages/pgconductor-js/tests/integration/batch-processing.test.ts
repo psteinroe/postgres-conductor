@@ -26,6 +26,16 @@ describe("Batch Processing", () => {
 		await pool?.destroy();
 	});
 
+	// Once every execution of the task ended, no attempt can follow
+	const allEnded = (db: TestDatabase, taskKeys: string[], count: number) =>
+		waitForCondition(async () => {
+			const [row] = await db.sql<{ ended: number }[]>`
+				select count(*)::int as ended from pgconductor._private_executions
+				where task_key = any(${taskKeys}) and (completed_at is not null or failed_at is not null)
+			`;
+			return row?.ended === count;
+		});
+
 	test("executes void batch task - all succeed together", async () => {
 		const db = await pool.child();
 		databases.push(db);
@@ -74,7 +84,7 @@ describe("Batch Processing", () => {
 			conductor.invoke({ name: "batch-void" }, { value: 5 }),
 		]);
 
-		await new Promise((r) => setTimeout(r, 3000));
+		await allEnded(db, ["batch-void"], 5);
 
 		await orchestrator.stop();
 
@@ -132,7 +142,7 @@ describe("Batch Processing", () => {
 			conductor.invoke({ name: "batch-returns" }, { value: 10 }),
 		]);
 
-		await new Promise((r) => setTimeout(r, 2000));
+		await allEnded(db, ["batch-returns"], 2);
 
 		await orchestrator.stop();
 
@@ -185,7 +195,7 @@ describe("Batch Processing", () => {
 			conductor.invoke({ name: "batch-sleep" }, { value: 2 }),
 		]);
 
-		await new Promise((r) => setTimeout(r, 3000));
+		await allEnded(db, ["batch-sleep"], 2);
 
 		await orchestrator.stop();
 
@@ -304,7 +314,7 @@ describe("Batch Processing", () => {
 			conductor.invoke({ name: "batch-fail" }, { value: 2 }),
 		]);
 
-		await new Promise((r) => setTimeout(r, 2000));
+		await allEnded(db, ["batch-fail"], 2);
 
 		await orchestrator.stop();
 
@@ -376,7 +386,7 @@ describe("Batch Processing", () => {
 			conductor.invoke({ name: "normal" }, { value: 4 }),
 		]);
 
-		await new Promise((r) => setTimeout(r, 3000));
+		await allEnded(db, ["batched", "normal"], 4);
 
 		await orchestrator.stop();
 
@@ -452,7 +462,7 @@ describe("Batch Processing", () => {
 		const batchTask = conductor.createTask(
 			{
 				name: "batch-single",
-				batch: { size: 10, timeoutMs: 10000 }, // Large batch size and timeout
+				batch: { size: 10, timeoutMs: 100 }, // Large batch size, which only the timeout ends
 			},
 			{ invocable: true },
 			async (events, ctx) => {

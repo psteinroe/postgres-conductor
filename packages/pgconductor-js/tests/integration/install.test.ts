@@ -9,6 +9,7 @@ import { MigrationStore } from "../../src/migration-store";
 import { Orchestrator } from "../../src/orchestrator";
 import { SchemaManager } from "../../src/schema-manager";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
+import { waitForCondition } from "../test-utils";
 
 const latest = new MigrationStore().getLatestMigrationNumber();
 
@@ -21,6 +22,7 @@ beforeAll(async () => {
 }, 60000);
 
 afterEach(async () => {
+	vi.useRealTimers();
 	vi.restoreAllMocks();
 	await Promise.all(connections.map((sql) => sql.end({ timeout: 1 })));
 	connections.length = 0;
@@ -170,11 +172,22 @@ test("breaking migration waits for an orchestrator that registers after the othe
 		return remaining;
 	});
 
+	// Connections open on a timer, so open them before the timers are faked
+	await registrar.getInstalledMigrationNumber();
+	await db.sql`select 1`;
+	// The wait between two exit checks runs on fake timers
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const pollUntil = (condition: () => boolean | Promise<boolean>) =>
+		waitForCondition(async () => {
+			vi.advanceTimersByTime(2500);
+			return condition();
+		});
+
 	const migrating = new SchemaManager(migrator).ensureLatest(new AbortController().signal);
 	let settled = false;
 	migrating.finally(() => (settled = true)).catch(() => {});
 
-	await until(
+	await pollUntil(
 		async () =>
 			settled ||
 			(
@@ -190,6 +203,7 @@ test("breaking migration waits for an orchestrator that registers after the othe
 	expect(heartbeat?.shutdown_reason).toBe("breaking_migration");
 	await registrar.orchestratorShutdown({ orchestratorId: lateId });
 
+	await pollUntil(() => settled);
 	expect((await migrating).migrated).toBe(true);
 	expect(await registrar.getInstalledMigrationNumber()).toBe(latest + 1);
 }, 30000);

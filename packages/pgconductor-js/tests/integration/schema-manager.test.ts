@@ -84,14 +84,30 @@ describe("SchemaManager", () => {
 			return getMigration.call(this, version);
 		});
 
-		try {
-			const migrating = new SchemaManager(client).ensureLatest(controller.signal);
+		const checks = vi.spyOn(client, "countActiveOrchestratorsBelow");
+		// The wait between two checks runs on fake timers
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		const pollUntil = (condition: () => boolean | Promise<boolean>) =>
+			waitForCondition(async () => {
+				vi.advanceTimersByTime(2500);
+				return condition();
+			});
 
-			const state = await Promise.race([
-				migrating.then(() => "migrated"),
-				waitFor(3000).then(() => "waiting"),
-			]);
-			expect(state).toBe("waiting");
+		try {
+			let settled = false;
+			const migrating = new SchemaManager(client).ensureLatest(controller.signal);
+			const settle = () => {
+				settled = true;
+			};
+			migrating.then(settle, settle);
+			// Two more checks started, so the first of them returned and left it waiting
+			const keepsWaiting = async () => {
+				const seen = checks.mock.calls.length;
+				await pollUntil(() => settled || checks.mock.calls.length >= seen + 2);
+				return settled ? "migrated" : "waiting";
+			};
+
+			expect(await keepsWaiting()).toBe("waiting");
 
 			const heartbeat = await client.orchestratorHeartbeat({ orchestratorId: olderId });
 			expect(heartbeat?.shutdown_reason).toBe("breaking_migration");
@@ -104,23 +120,22 @@ describe("SchemaManager", () => {
 				migrationNumber: latest,
 			});
 			expect(shutdown_reason).toBeNull();
-			await waitForCondition(
+			await pollUntil(
 				async () =>
 					(await client.orchestratorHeartbeat({ orchestratorId: restartedId }))?.shutdown_reason ===
 					"breaking_migration",
-				5000,
 			);
-			expect(
-				await Promise.race([migrating.then(() => "migrated"), waitFor(100).then(() => "waiting")]),
-			).toBe("waiting");
+			expect(await keepsWaiting()).toBe("waiting");
 
 			await client.orchestratorShutdown({ orchestratorId: olderId });
 			await client.orchestratorShutdown({ orchestratorId: restartedId });
 
+			await pollUntil(() => settled);
 			const result = await migrating;
 			expect(result.migrated).toBe(true);
 			expect(await client.getInstalledMigrationNumber()).toBe(next);
 		} finally {
+			vi.useRealTimers();
 			spy.mockRestore();
 		}
 	}, 30000);
