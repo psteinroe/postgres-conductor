@@ -101,7 +101,7 @@ test("example", async () => {
   const db = await pool.child();  // Isolated database
 
   const conductor = Conductor.create({
-    sql: db.sql,
+    pool: db.pool,
     tasks: [taskDefinition],
     context: {},
   });
