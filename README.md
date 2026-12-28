@@ -65,11 +65,10 @@ The Conductor manages task definitions and the database connection:
 ```typescript
 import { Conductor } from "pgconductor-js";
 
-const sql = postgres();
-
 const conductor = Conductor.create({
   connectionString: "postgres://localhost:5432/mydb",
-  tasks: [greetTask]
+  tasks: [greetTask],
+  context: {},
 });
 ```
 
@@ -99,6 +98,7 @@ import { Orchestrator } from "pgconductor-js";
 const orchestrator = Orchestrator.create({
   conductor,
   tasks: [greet],
+  defaultWorker: { concurrency: 10 }, // Run up to 10 executions at once (default: 1)
 });
 
 await orchestrator.start();

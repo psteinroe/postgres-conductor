@@ -82,7 +82,7 @@ The rule exists because registration owns the whole queue. When a worker starts,
 
 Every orchestrator heartbeats every 5 seconds. An orchestrator without a heartbeat for 30 seconds is stale: the next orchestrator to heartbeat removes it and releases its executions, which other workers then claim and retry. A crashed process's executions run again within about 35 seconds while another orchestrator is running. When every process crashed, the first one to start again releases them about 35 seconds after it started (see the outage guard below).
 
-Heartbeats run on a connection of the orchestrator's own, so handlers that hold every connection of the pool, such as long transactions, do not delay them. Each orchestrator keeps this one extra connection open; like the connection postgres.js uses for `listen`, it is not closed for being idle or old.
+Heartbeats run on a connection of the orchestrator's own, so handlers that hold every connection of the pool, such as long transactions, do not delay them. Each orchestrator keeps this one extra connection open; like the connection postgres.js uses for `listen`, it is not closed for being idle or old. Behind a pooler in transaction mode, long transactions can still delay them; see [Connection poolers](../getting-started/installation.md#connection-poolers).
 
 A failed heartbeat is logged as a warning, and as an error once none has succeeded for the stale age.
 
