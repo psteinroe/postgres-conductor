@@ -2,6 +2,7 @@
 // answered, and no error ever ends their statements. The proxy forwards to Postgres until told
 // to swallow everything on the connections it has; new ones work.
 import net from "node:net";
+import pg from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { Conductor } from "../../src/conductor";
 import { DatabaseClient } from "../../src/database-client";
@@ -15,11 +16,13 @@ import { waitForCondition } from "../test-utils";
 
 async function startProxy(target: URL) {
 	const sockets = new Set<net.Socket>();
+	const open: [client: net.Socket, upstream: net.Socket][] = [];
 	const silent = new Set<net.Socket>();
 	// Connections that sent something nobody will answer
 	const waiting = new Set<net.Socket>();
 	const server = net.createServer((client) => {
 		const upstream = net.connect(Number(target.port || 5432), target.hostname);
+		open.push([client, upstream]);
 		const pairs = [
 			[client, upstream],
 			[upstream, client],
@@ -45,8 +48,12 @@ async function startProxy(target: URL) {
 	url.port = String(address.port);
 	return {
 		url: url.toString(),
-		silence: () => {
-			for (const socket of sockets) silent.add(socket);
+		/** Of all connections, or of the one Postgres sees coming from `port` */
+		silence: (port?: number) => {
+			for (const pair of open) {
+				if (port && pair[1].localPort !== port) continue;
+				for (const socket of pair) silent.add(socket);
+			}
 		},
 		waiting: () => waiting.size,
 		close: () => {
@@ -55,8 +62,6 @@ async function startProxy(target: URL) {
 		},
 	};
 }
-
-const silentLogger: Logger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
 
 describe("silent connections", () => {
 	let pool: TestDatabasePool;
@@ -74,7 +79,11 @@ describe("silent connections", () => {
 		await pool?.destroy();
 	});
 
-	async function setup(db: TestDatabase, handler: (n: number) => Promise<void>) {
+	async function setup(
+		db: TestDatabase,
+		handler: (n: number) => Promise<void>,
+		{ poolOptions }: { poolOptions?: pg.PoolConfig } = {},
+	) {
 		const proxy = await startProxy(new URL(db.url));
 		const warnings: string[] = [];
 		const logger: Logger = {
@@ -85,8 +94,10 @@ describe("silent connections", () => {
 			},
 			error: () => {},
 		};
+		const appPool = new pg.Pool({ connectionString: proxy.url, max: 5, ...poolOptions });
+		cleanups.push(() => appPool.end());
 		const conductor = Conductor.create({
-			connectionString: proxy.url,
+			...(poolOptions ? { pool: appPool } : { connectionString: proxy.url }),
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "work" })]),
 			context: {},
 			logger,
@@ -120,32 +131,47 @@ describe("silent connections", () => {
 			`;
 			return row;
 		};
-		const replaced = () => warnings.some((warning) => warning.includes("replacing them"));
-		return { proxy, orchestrator, invoke, count, replaced };
+		const closed = () => warnings.some((warning) => warning.includes("closing them"));
+		return { proxy, orchestrator, invoke, count, closed };
 	}
 
-	test("a worker replaces them, settles what it ran and goes on claiming", async () => {
-		const db = await pool.child();
-		const running = new Deferred<void>();
-		const finish = new Deferred<void>();
-		const t = await setup(db, async (n) => {
-			if (n > 1) return;
-			running.resolve();
-			await finish.promise;
-		});
-		await t.orchestrator.start();
-		await t.invoke();
-		await running.promise;
+	test.each([
+		{ source: "a connection string", poolOptions: undefined },
+		{ source: "the app's pool", poolOptions: {} },
+		{
+			source: "a pool with pipeline, query_timeout and maxLifetimeSeconds",
+			poolOptions: { pipeline: true, query_timeout: 30_000, maxLifetimeSeconds: 1 },
+		},
+	])(
+		"a worker on $source closes them, settles and goes on",
+		async ({ poolOptions }) => {
+			const db = await pool.child();
+			const running = new Deferred<void>();
+			const finish = new Deferred<void>();
+			const t = await setup(
+				db,
+				async (n) => {
+					if (n > 1) return;
+					running.resolve();
+					await finish.promise;
+				},
+				{ poolOptions },
+			);
+			await t.orchestrator.start();
+			await t.invoke();
+			await running.promise;
 
-		t.proxy.silence();
-		finish.resolve();
-		await t.invoke();
+			t.proxy.silence();
+			finish.resolve();
+			await t.invoke();
 
-		await waitForCondition(async () => (await t.count())?.done === 2);
-		// The first one settled with the claim it ran under
-		expect(await t.count()).toEqual({ done: 2, attempts: 1 });
-		expect(t.orchestrator.info.isRunning).toBe(true);
-	}, 40_000);
+			await waitForCondition(async () => (await t.count())?.done === 2);
+			// The first one settled with the claim it ran under
+			expect(await t.count()).toEqual({ done: 2, attempts: 1 });
+			expect(t.orchestrator.info.isRunning).toBe(true);
+		},
+		40_000,
+	);
 
 	test("stop() finishes when a claim waits on one, and settles what the worker ran", async () => {
 		const db = await pool.child();
@@ -171,52 +197,31 @@ describe("silent connections", () => {
 		expect(rows).toHaveLength(0);
 	}, 40_000);
 
-	test("replacing connections ends no statement that cannot run again", async () => {
+	test("when only the heartbeat's falls silent, the worker keeps the one it uses", async () => {
 		const db = await pool.child();
-		const client = new DatabaseClient({ connectionString: db.url, logger: silentLogger });
-		cleanups.push(() => client.close());
-		await db.sql`create table held (id integer primary key)`;
-		await db.sql`insert into held values (1)`;
-		const backends = async () => {
-			const [row] = await db.sql<{ count: number }[]>`
-				select count(*)::integer as count from pg_stat_activity
+		const t = await setup(db, async () => {});
+		await t.orchestrator.start();
+		const backends = (heartbeat: boolean) =>
+			db.sql<{ pid: number; port: number }[]>`
+				select pid, client_port as port from pg_stat_activity
 				where datname = current_database() and pid <> pg_backend_pid()
+					and (query like '%last_heartbeat_at = clock_timestamp()%') = ${heartbeat}
 			`;
-			return row?.count || 0;
-		};
-		const query = client["query"].bind(client);
-		const old = client["sql"];
-		let runs = 0;
-		let unrepeatable: Promise<unknown> | undefined;
-		let repeatable: Promise<unknown> | undefined;
-		await db.sql.begin(async (tx) => {
-			await tx`select id from held for update`;
-			const wait = (sql: typeof old) => sql`select id from held for update`;
-			unrepeatable = query(wait);
-			repeatable = query(
-				(sql) => {
-					runs++;
-					return wait(sql);
-				},
-				{ signal: new AbortController().signal },
-			);
-			await waitForCondition(async () => {
-				const [row] = await tx<{ count: number }[]>`
-					select count(*)::integer as count from pg_locks where not granted
-				`;
-				return (row?.count || 0) >= 2;
-			});
-			client.replaceConnections();
-			await waitForCondition(() => runs === 2);
-		});
-		expect(await unrepeatable).toHaveLength(1);
-		expect(await repeatable).toHaveLength(1);
-		// The old pool is closed, and only the new one's connection is left
-		await waitForCondition(async () => (await backends()) === 1);
-		await expect(old`select 1`).rejects.toMatchObject({ code: "CONNECTION_ENDED" });
+		await waitForCondition(async () => (await backends(true)).length === 1);
+		const [heartbeat] = await backends(true);
+		const before = (await backends(false)).map(({ pid }) => pid);
+
+		t.proxy.silence(heartbeat?.port);
+		await waitForCondition(() => t.closed());
+		await t.invoke();
+		await waitForCondition(async () => (await t.count())?.done === 1);
+
+		expect(await t.count()).toEqual({ done: 1, attempts: 1 });
+		const after = (await backends(false)).map(({ pid }) => pid);
+		expect(before.some((pid) => after.includes(pid))).toBe(true);
 	}, 40_000);
 
-	test("a blocked event loop replaces nothing", async () => {
+	test("a blocked event loop closes nothing", async () => {
 		const db = await pool.child();
 		const t = await setup(db, async () => {});
 		await t.orchestrator.start();
@@ -239,7 +244,7 @@ describe("silent connections", () => {
 		cleanups.push(() => spy.mockRestore());
 		await waitForCondition(() => blocked >= 4);
 
-		expect(t.replaced()).toBe(false);
+		expect(t.closed()).toBe(false);
 		await t.invoke();
 		await waitForCondition(async () => (await t.count())?.done === 1);
 	}, 40_000);
@@ -272,6 +277,6 @@ describe("silent connections", () => {
 
 		await waitForCondition(async () => (await t.count())?.done === 1);
 		expect(await t.count()).toEqual({ done: 1, attempts: 1 });
-		expect(t.replaced()).toBe(false);
+		expect(t.closed()).toBe(false);
 	}, 40_000);
 });

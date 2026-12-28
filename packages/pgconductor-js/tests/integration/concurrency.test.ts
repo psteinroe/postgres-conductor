@@ -1,4 +1,4 @@
-import { test, expect, describe, beforeAll, afterAll, afterEach } from "vitest";
+import { test, expect, describe, beforeAll, afterAll, afterEach, vi } from "vitest";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
 import { defineTask } from "../../src/task-definition";
@@ -6,6 +6,7 @@ import { TestDatabasePool } from "../fixtures/test-database";
 import type { TestDatabase } from "../fixtures/test-database";
 import { TaskSchemas } from "../../src/schemas";
 import { Deferred } from "../../src/lib/deferred";
+import { waitForCondition } from "../test-utils";
 
 describe("Task-Level Concurrency", () => {
 	let pool: TestDatabasePool;
@@ -31,7 +32,7 @@ describe("Task-Level Concurrency", () => {
 		const taskDef = defineTask({ name: "serial-task" });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -109,7 +110,7 @@ describe("Task-Level Concurrency", () => {
 		const taskDef = defineTask({ name: "parallel-task" });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -150,10 +151,10 @@ describe("Task-Level Concurrency", () => {
 			await conductor.invoke({ name: "parallel-task" }, {});
 		}
 
-		// wait for tasks to start (should be 4 max)
-		await new Promise((r) => setTimeout(r, 500));
-		expect(maxRunningCount).toBeGreaterThan(0);
-		expect(maxRunningCount).toBeLessThanOrEqual(4);
+		await waitForCondition(() => runningCount === 4);
+		// a few polls more would start a fifth if the limit did not hold
+		await new Promise((r) => setTimeout(r, 150));
+		expect(maxRunningCount).toBe(4);
 
 		// release all tasks
 		blocker.resolve();
@@ -169,7 +170,7 @@ describe("Task-Level Concurrency", () => {
 		const taskDef = defineTask({ name: "unlimited-task" });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -209,10 +210,8 @@ describe("Task-Level Concurrency", () => {
 			await conductor.invoke({ name: "unlimited-task" }, {});
 		}
 
-		// wait for tasks to start (should be limited by worker concurrency=10)
-		await new Promise((r) => setTimeout(r, 500));
-		expect(maxRunningCount).toBeGreaterThan(0);
-		expect(maxRunningCount).toBeLessThanOrEqual(10);
+		// limited only by the worker's concurrency
+		await waitForCondition(() => runningCount === 10);
 
 		blocker.resolve();
 
@@ -228,7 +227,7 @@ describe("Task-Level Concurrency", () => {
 		const unlimitedDef = defineTask({ name: "unlimited-task" });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([limitedDef, unlimitedDef]),
 			context: {},
 		});
@@ -277,12 +276,11 @@ describe("Task-Level Concurrency", () => {
 			await conductor.invoke({ name: "unlimited-task" }, {});
 		}
 
-		// wait for tasks to start
-		await new Promise((r) => setTimeout(r, 500));
+		await waitForCondition(() => limitedRunning === 2 && unlimitedRunning === 5);
+		await new Promise((r) => setTimeout(r, 150));
 
 		// limited should have max 2, unlimited can use remaining worker slots
-		expect(limitedMaxRunning).toBeGreaterThan(0);
-		expect(limitedMaxRunning).toBeLessThanOrEqual(2);
+		expect(limitedMaxRunning).toBe(2);
 		expect(unlimitedMaxRunning).toBeGreaterThan(0);
 
 		limitedBlocker.resolve();
@@ -302,7 +300,7 @@ describe("Task-Level Concurrency", () => {
 
 		const create = () => {
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				tasks: TaskSchemas.fromSchema([taskDef]),
 				context: {},
 			});
@@ -333,11 +331,13 @@ describe("Task-Level Concurrency", () => {
 		);
 
 		// give the busy worker time to prefetch
-		await new Promise((r) => setTimeout(r, 500));
+		await waitForCondition(() => started === 1);
+		await new Promise((r) => setTimeout(r, 150));
 
 		const second = create();
 		await second.start();
-		await new Promise((r) => setTimeout(r, 500));
+		await waitForCondition(() => started === 2);
+		await new Promise((r) => setTimeout(r, 150));
 
 		const locks = await db.sql<{ locked_by: string; count: number }[]>`
 			select locked_by::text, count(*)::int as count
@@ -353,5 +353,221 @@ describe("Task-Level Concurrency", () => {
 		blocker.resolve();
 		await first.stop();
 		await second.stop();
+	}, 30000);
+
+	// Polls are a minute apart, so only a settlement can start the next execution in time
+	async function setupSlowPoll(
+		limits: { limited: number; other?: boolean },
+		handler: () => Promise<void>,
+	) {
+		const db = await pool.child();
+		databases.push(db);
+		const limitedDef = defineTask({ name: "limited-task" });
+		const otherDef = defineTask({ name: "other-task" });
+		const conductor = Conductor.create({
+			pool: db.pool,
+			tasks: TaskSchemas.fromSchema([limitedDef, otherDef]),
+			context: {},
+		});
+		await conductor.ensureInstalled();
+		const limited = conductor.createTask(
+			{ name: "limited-task", concurrency: limits.limited },
+			{ invocable: true },
+			handler,
+		);
+		const other = conductor.createTask({ name: "other-task" }, { invocable: true }, async () => {});
+		const claims = vi.spyOn(conductor.db, "getExecutions");
+		const settlements = vi.spyOn(conductor.db, "returnExecutions");
+		const orchestrator = Orchestrator.create({
+			conductor,
+			tasks: limits.other ? [limited, other] : [limited],
+			defaultWorker: { pollIntervalMs: 60_000, concurrency: 10 },
+		});
+		const completed = async () => {
+			const [row] = await db.sql<{ count: number }[]>`
+				select count(*)::int as count from pgconductor._private_executions
+				where task_key = 'limited-task' and completed_at is not null
+			`;
+			return row?.count;
+		};
+		return { conductor, orchestrator, claims, settlements, completed };
+	}
+
+	test.each([
+		{ name: "alone in its queue", limited: 1, other: false },
+		{ name: "beside an unlimited task", limited: 1, other: true },
+		{ name: "with a limit of 3", limited: 3, other: false },
+	])(
+		"a settlement starts the next execution of a limited task $name",
+		async (limits) => {
+			let running = 0;
+			let maxRunning = 0;
+			const { conductor, orchestrator, claims, completed } = await setupSlowPoll(
+				limits,
+				async () => {
+					maxRunning = Math.max(maxRunning, ++running);
+					await new Promise((r) => setTimeout(r, 5));
+					running--;
+				},
+			);
+			await conductor.invoke(
+				{ name: "limited-task" },
+				Array.from({ length: 9 }, () => ({ payload: {} })),
+			);
+			await orchestrator.start();
+			try {
+				await waitForCondition(async () => (await completed()) === 9);
+				expect(maxRunning).toBeLessThanOrEqual(limits.limited);
+				// At most a claim before and one after each settlement
+				expect(claims.mock.calls.length).toBeLessThanOrEqual(2 * 9 + 2);
+			} finally {
+				await orchestrator.stop();
+			}
+		},
+		30000,
+	);
+
+	test("a limited task without a backlog causes one empty claim, not one per settlement", async () => {
+		const blockers = Array.from({ length: 5 }, () => new Deferred<void>());
+		let started = 0;
+		const { conductor, orchestrator, claims, settlements, completed } = await setupSlowPoll(
+			{ limited: 10 },
+			async () => blockers[started++]?.promise,
+		);
+		await conductor.invoke(
+			{ name: "limited-task" },
+			Array.from({ length: 5 }, () => ({ payload: {} })),
+		);
+		await orchestrator.start();
+		try {
+			await waitForCondition(() => started === 5 && claims.mock.calls.length === 2);
+			for (const [index, blocker] of blockers.entries()) {
+				blocker.resolve();
+				await waitForCondition(async () => (await completed()) === index + 1);
+			}
+			expect(settlements.mock.calls.length).toBe(5);
+			await new Promise((r) => setTimeout(r, 250));
+			expect(claims.mock.calls.length).toBe(3);
+		} finally {
+			await orchestrator.stop();
+		}
+	}, 30000);
+
+	test("stop() ends the wait for a slot", async () => {
+		const release = new Deferred<void>();
+		const started = new Deferred<void>();
+		const { conductor, orchestrator, claims, completed } = await setupSlowPoll(
+			{ limited: 1 },
+			() => {
+				started.resolve();
+				return release.promise;
+			},
+		);
+		await conductor.invoke({ name: "limited-task" }, [{ payload: {} }, { payload: {} }]);
+		await orchestrator.start();
+		await started.promise;
+		const stopped = orchestrator.stop();
+		release.resolve();
+		await stopped;
+		// The slot it freed on the way out starts nothing
+		expect(await completed()).toBe(1);
+		// Polls of size 0 only read cancellations while handlers finish
+		expect(claims.mock.calls.map(([{ batchSize }]) => batchSize).filter(Boolean)).toHaveLength(1);
+	}, 30000);
+
+	test.each<{ name: string; end: (ctx: { sleep: () => Promise<void> }) => Promise<void> }>([
+		{ name: "fails and will be retried", end: () => Promise.reject(new Error("boom")) },
+		{ name: "suspends", end: (ctx) => ctx.sleep() },
+	])(
+		"the next execution starts when the running one $name",
+		async ({ end }) => {
+			const db = await pool.child();
+			databases.push(db);
+			const conductor = Conductor.create({
+				pool: db.pool,
+				tasks: TaskSchemas.fromSchema([defineTask({ name: "limited-task" })]),
+				context: {},
+			});
+			await conductor.ensureInstalled();
+			const started = new Set<string>();
+			const task = conductor.createTask(
+				{ name: "limited-task", concurrency: 1 },
+				{ invocable: true },
+				async (_event, ctx) => {
+					started.add(ctx.executionId);
+					await end({ sleep: () => ctx.sleep("pause", "1h") });
+				},
+			);
+			const orchestrator = Orchestrator.create({
+				conductor,
+				tasks: [task],
+				defaultWorker: { pollIntervalMs: 60_000, concurrency: 10 },
+			});
+			await conductor.invoke(
+				{ name: "limited-task" },
+				Array.from({ length: 4 }, () => ({ payload: {} })),
+			);
+			await orchestrator.start();
+			try {
+				await waitForCondition(() => started.size === 4);
+			} finally {
+				await orchestrator.stop();
+			}
+		},
+		30000,
+	);
+
+	test("the next execution starts after a settlement that had to be repeated one by one", async () => {
+		let started = 0;
+		const { conductor, orchestrator, settlements, completed } = await setupSlowPoll(
+			{ limited: 1 },
+			async () => {
+				started++;
+			},
+		);
+		await conductor.invoke({ name: "limited-task" }, [{ payload: {} }, { payload: {} }]);
+		settlements.mockRejectedValueOnce(new Error("rejected batch"));
+		await orchestrator.start();
+		try {
+			await waitForCondition(async () => (await completed()) === 2);
+			expect(started).toBe(2);
+		} finally {
+			await orchestrator.stop();
+		}
+	}, 30000);
+
+	test("batches of a limited task follow each other", async () => {
+		const db = await pool.child();
+		databases.push(db);
+		const conductor = Conductor.create({
+			pool: db.pool,
+			tasks: TaskSchemas.fromSchema([defineTask({ name: "batched" })]),
+			context: {},
+		});
+		await conductor.ensureInstalled();
+		const sizes: number[] = [];
+		const task = conductor.createTask(
+			{ name: "batched", concurrency: 3, batch: { size: 3, timeoutMs: 50 } },
+			{ invocable: true },
+			async (events) => {
+				sizes.push(events.length);
+			},
+		);
+		const orchestrator = Orchestrator.create({
+			conductor,
+			tasks: [task],
+			defaultWorker: { pollIntervalMs: 60_000, concurrency: 4, fetchBatchSize: 12 },
+		});
+		await conductor.invoke(
+			{ name: "batched" },
+			Array.from({ length: 9 }, () => ({ payload: {} })),
+		);
+		await orchestrator.start();
+		try {
+			await waitForCondition(() => sizes.reduce((sum, size) => sum + size, 0) === 9);
+			expect(Math.max(...sizes)).toBeLessThanOrEqual(3);
+		} finally {
+			await orchestrator.stop();
+		}
 	}, 30000);
 });

@@ -9,7 +9,7 @@ type IDatabaseClient = PublicMethodsOf<DatabaseClient>;
 
 export class MockDatabaseClient implements IDatabaseClient {
 	close = vi.fn(async () => {});
-	replaceConnections = vi.fn(() => {});
+	closeSilentConnections = vi.fn(() => {});
 	onWork = vi.fn((_listener: () => void) => () => {});
 	withOwnConnection = vi.fn((): DatabaseClient => {
 		throw new Error("MockDatabaseClient has no connection");
@@ -28,9 +28,15 @@ export class MockDatabaseClient implements IDatabaseClient {
 	getEvent = vi.fn(async () => null);
 	listEvents = vi.fn(async () => []);
 	countEvents = vi.fn(async () => 0);
+	analyzePartition = vi.fn(async () => {});
 	getExecutions = vi.fn(async () => ({ executions: [], signals: [], cancelled: [] }));
 	returnExecutions = vi.fn(async (_results) => {});
-	removeExecutions = vi.fn(async () => false);
+	removeExecutions = vi.fn(
+		async (): Promise<{ hasMore: boolean; upTo: string | null }> => ({
+			hasMore: false,
+			upTo: null,
+		}),
+	);
 	failUnregisteredExecutions = vi.fn(async () => false);
 	registerWorker = vi.fn(async (): Promise<string[]> => []);
 	scheduleCronExecution = vi.fn(async () => true);
@@ -40,6 +46,8 @@ export class MockDatabaseClient implements IDatabaseClient {
 	invokeChild = vi.fn(async () => "mock-child-id");
 	invokeBatch = vi.fn(async () => ["mock-id"]);
 	loadStep = vi.fn(async () => null);
+	listSteps = vi.fn(async () => []);
+	loadSteps = vi.fn(async () => []);
 	countSteps = vi.fn(async () => 0);
 	getSteps = vi.fn(async () => ({ count: 0, recent: [] }));
 	saveStep = vi.fn(async (_args) => ({ existing: null }));

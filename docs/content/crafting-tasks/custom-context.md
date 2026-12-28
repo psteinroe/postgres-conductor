@@ -11,7 +11,7 @@ import { EmailService } from "./services/email";
 import { S3Client } from "./services/storage";
 
 const conductor = Conductor.create({
-  sql,
+  pool,
   tasks: [myTask],
   context: {
     email: new EmailService(),
@@ -55,7 +55,7 @@ TypeScript infers the context type automatically.
 
 ```typescript
 const conductor = Conductor.create({
-  sql,
+  pool,
   tasks: [myTask],
   context: { db },
   middleware: [
@@ -79,6 +79,23 @@ Each middleware receives the execution and the task context, and returns the res
 - `metadata`: the [execution metadata](execution-metadata.md), typed by the metadata schema and `undefined` when the execution has none
 
 `next` settles when the attempt ends. It resolves when the handler returns, suspends (sleep, event wait, child invocation), is cancelled or times out, and rejects when the handler throws, so `try`/`finally` cleanup runs for every attempt. Use `ctx.signal.aborted` to tell these apart from a completed handler. An abort always wins: whatever middleware returns or throws after the attempt was suspended, cancelled or timed out is ignored.
+
+### Running code once an execution is done
+
+Middleware runs once per attempt, so work that must happen once per execution goes in a step. A step called before `next` runs before the first attempt only; one called after `next` when `ctx.signal` is not aborted runs once the handler has returned. Both are saved like any step, so retries and resumes skip them:
+
+```typescript
+async ({ execution, ctx }, next) => {
+  await ctx.step("$audit:started", () => audit.started(execution.id));
+  const result = await next(ctx);
+  if (!ctx.signal.aborted) {
+    await ctx.step("$audit:finished", () => audit.finished(execution.id));
+  }
+  return result;
+};
+```
+
+Name these steps so they cannot collide with the handler's. If the step after `next` throws, the attempt fails and is retried: the handler runs again from the top, returning its saved steps, and the step runs again. An execution that fails for good never gets there; react to that with a [dead letter](../task-execution/dead-letter-queue.md).
 
 An error thrown by middleware fails the attempt like a handler error, and the execution is retried.
 

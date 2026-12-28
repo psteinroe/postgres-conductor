@@ -47,7 +47,7 @@ describe("idle polling", () => {
 		} = {},
 	) {
 		const db = await pool.child();
-		const conductor = Conductor.create({ sql: db.sql, tasks, context: {} });
+		const conductor = Conductor.create({ pool: db.pool, tasks, context: {} });
 		await conductor.ensureInstalled();
 		const task = conductor.createTask(
 			{ name: "work", ...options },
@@ -237,10 +237,46 @@ describe("idle polling", () => {
 
 	async function installed() {
 		const db = await pool.child();
-		const conductor = Conductor.create({ sql: db.sql, tasks, context: {} });
+		const conductor = Conductor.create({ pool: db.pool, tasks, context: {} });
 		await conductor.ensureInstalled();
 		return { db, conductor };
 	}
+
+	test("a claim too large for Postgres ends the quiet and is retried smaller", async () => {
+		const started: number[] = [];
+		const { db, run, onClaim } = await setup(async () => {
+			started.push(Date.now());
+		});
+		// Idle for long enough to wait the long interval
+		await run(60_000);
+		let failures = 0;
+		onClaim(async (result) => {
+			if (failures >= 2) return result;
+			failures++;
+			// As if the statement had failed: nothing is claimed
+			await db.sql`
+				update pgconductor._private_executions
+				set locked_by = null, locked_at = null, attempts = 0
+				where task_key = 'work'
+			`;
+			throw Object.assign(new Error("total size of jsonb array elements"), { code: "54000" });
+		});
+		// Another process writes it, so nothing nudges the worker
+		await db.sql`
+			insert into pgconductor._private_executions (id, task_key, queue, payload)
+			values (gen_random_uuid(), 'work', 'default', '{}'::jsonb)
+		`;
+		let failedAt = 0;
+		await run(IDLE + BASE, () => {
+			if (failures >= 2) failedAt ||= Date.now();
+			return failures >= 2;
+		});
+		expect(failures).toBe(2);
+		await run(10_000, () => started.length > 0);
+		// Two executions, then one; that one failed too, so the next claim follows the error wait
+		expect(started.length).toBe(1);
+		expect((started[0] || 0) - failedAt).toBeLessThanOrEqual(2_000 + BASE + 2 * STEP);
+	});
 
 	test("only claimable rows due within the interval shorten the wait", async () => {
 		const { db } = await installed();

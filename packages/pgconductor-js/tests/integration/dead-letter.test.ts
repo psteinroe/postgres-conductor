@@ -36,7 +36,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 			payload: payloadSchema,
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([sourceDefinition, destinationDefinition]),
 			context: {},
 		});
@@ -152,7 +152,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 			payload: payloadSchema,
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([sourceDefinition, destinationDefinition]),
 			context: {},
 		});
@@ -225,7 +225,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 	test("removes a source whose delivery already exists", async () => {
 		const db = await pool.child();
 		databases.push(db);
-		const conductor = Conductor.create({ sql: db.sql, context: {} });
+		const conductor = Conductor.create({ pool: db.pool, context: {} });
 		await conductor.ensureInstalled();
 		await db.client.registerWorker({
 			queueName: "default",
@@ -296,7 +296,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 			payload: z.object({}),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([sourceDefinition, destinationDefinition]),
 			context: {},
 		});
@@ -335,7 +335,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 	test("removes a claimed cancellation without delivering to the DLQ", async () => {
 		const db = await pool.child();
 		databases.push(db);
-		const conductor = Conductor.create({ sql: db.sql, context: {} });
+		const conductor = Conductor.create({ pool: db.pool, context: {} });
 		await conductor.ensureInstalled();
 		await db.client.registerWorker({
 			queueName: "default",
@@ -395,7 +395,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 	test("removes a parent failed by a claimed child cancellation without delivering to the DLQ", async () => {
 		const db = await pool.child();
 		databases.push(db);
-		const conductor = Conductor.create({ sql: db.sql, context: {} });
+		const conductor = Conductor.create({ pool: db.pool, context: {} });
 		await conductor.ensureInstalled();
 		await db.client.registerWorker({
 			queueName: "default",
@@ -489,7 +489,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 		const note = incompressible(10_000);
 		const db = await pool.child();
 		databases.push(db);
-		const conductor = Conductor.create({ sql: db.sql, context: {} });
+		const conductor = Conductor.create({ pool: db.pool, context: {} });
 		await conductor.ensureInstalled();
 		const queues = {
 			workflows: [{ key: "root", queue: "workflows" }],
@@ -599,7 +599,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 	test("rejects direct self-targets in the database but permits cross-queue identity", async () => {
 		const db = await pool.child();
 		databases.push(db);
-		const conductor = Conductor.create({ sql: db.sql, context: {} });
+		const conductor = Conductor.create({ pool: db.pool, context: {} });
 		await conductor.ensureInstalled();
 		await expect(
 			db.client.registerWorker({
@@ -646,7 +646,7 @@ describe("dead-letter queues (Postgres integration)", () => {
 			payload: payloadSchema,
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([sourceDefinition, destinationDefinition]),
 			context: {},
 		});

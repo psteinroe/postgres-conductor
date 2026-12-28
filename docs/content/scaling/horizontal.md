@@ -82,7 +82,7 @@ The rule exists because registration owns the whole queue. When a worker starts,
 
 Every orchestrator heartbeats every 5 seconds. An orchestrator without a heartbeat for 30 seconds is stale: the next orchestrator to heartbeat removes it and releases its executions, which other workers then claim and retry. A crashed process's executions run again within about 35 seconds while another orchestrator is running. When every process crashed, the first one to start again releases them about 35 seconds after it started (see the outage guard below).
 
-Heartbeats run on a connection of the orchestrator's own, so handlers that hold every connection of the pool, such as long transactions, do not delay them. Each orchestrator keeps this one extra connection open; like the connection postgres.js uses for `listen`, it is not closed for being idle or old. Behind a pooler in transaction mode, long transactions can still delay them; see [Connection poolers](../getting-started/installation.md#connection-poolers).
+Heartbeats run on a connection of the orchestrator's own, so handlers that hold every connection of the pool, such as long transactions, do not delay them. Each orchestrator keeps this one extra connection open; it is not closed for being idle or old. Behind a pooler in transaction mode, long transactions can still delay them; see [Connection poolers](../getting-started/installation.md#connection-poolers).
 
 A failed heartbeat is logged as a warning, and as an error once none has succeeded for the stale age.
 
@@ -105,9 +105,14 @@ After a database outage, every orchestrator's last heartbeat is old. An orchestr
 
 ### Connections That Fall Silent
 
-After a failover, or when a host or a network device dies, connections can fall silent: nothing is answered, but no error arrives either. Postgres Conductor sends a heartbeat that gets no answer for a third of the stale age (10 seconds) again on a new connection. If that one is answered, it replaces its connections, so workers continue about 11 to 16 seconds after the connections fell silent. A `conductor.invoke()` waiting on an old connection is not sent again, since it may have arrived: it fails when the operating system gives up. The same connections can keep a process alive after `orchestrator.stop()`, so end it with `process.exit()`.
+After a failover, or when a host or a network device dies, connections can fall silent: nothing is answered, but no error arrives either. Without help, statements on them wait until the operating system gives up, about 15 minutes on Linux.
 
-This needs a pool that Postgres Conductor created from `connectionString`. It never replaces a `sql` instance you pass in: other orchestrators recover the executions, but the workers of that process wait until the operating system gives up on the connections, about 15 minutes on Linux by default. The `keep_alive` option of postgres.js does not shorten this, because keepalive does not run while a sent statement is unacknowledged. The Linux setting `net.ipv4.tcp_retries2` does: with `docker run --sysctl net.ipv4.tcp_retries2=5`, workers continued after about 30 seconds in our test. It applies to every TCP connection of the container.
+Postgres Conductor sends a heartbeat that gets no answer for a third of the stale age (10 seconds) again on a new connection. If only that one is answered, it closes the connections that have not answered anything since, and its statements run again on new ones. Workers continue about 11 to 18 seconds after the connections fell silent. This works with `connectionString` and with a `pool` you pass in.
+
+Two kinds of statements are left waiting, and keep their connection of the pool until they end:
+
+- Statements that must not run twice, such as a `conductor.invoke()` outside a task, since it may have arrived.
+- Your own statements on a `pool` you pass in. Set node-postgres's `query_timeout` to bound them, but above your longest statement: it also bounds those of Postgres Conductor on that pool, which may wait on locks.
 
 Liveness uses the database's real time, so the fake time of [tests](../crafting-tasks/testing.md#controlling-time) does not make orchestrators stale.
 

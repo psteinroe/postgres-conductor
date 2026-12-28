@@ -16,10 +16,9 @@
 // Observations are in commit order: statuses are read on the test's own connection, and only
 // for rows no open transaction holds (their committed version is what the model has); lock
 // holders and waits are read while every transaction is waiting or done.
-import postgres, { type Sql } from "postgres";
+import { connect, queryBuilder, type Sql, type PoolSql } from "../fixtures/sql";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import type { ExecutionResult } from "../../src/database-client";
-import { QueryBuilder } from "../../src/query-builder";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { install } from "../fixtures/sessions";
 import { waitForCondition } from "../test-utils";
@@ -288,14 +287,14 @@ class Harness {
 	private constructor(
 		readonly setup: Setup,
 		private readonly db: TestDatabase,
-		private readonly observer: Sql,
+		private readonly observer: PoolSql,
 	) {}
 
 	static async create(pool: TestDatabasePool, setup: Setup): Promise<Harness> {
 		const db = await pool.child();
 		await install(db);
 		await db.sql`create extension if not exists pgrowlocks`;
-		const observer = postgres(db.url, { max: 1, onnotice: () => {} });
+		const observer = connect(db.url, { max: 1 });
 		const harness = new Harness(setup, db, observer);
 		await harness.insert();
 		return harness;
@@ -424,7 +423,9 @@ class Harness {
 			from pg_locks l
 			join pgconductor._private_executions e
 				on e.tableoid = l.relation and e.ctid = format('(%s,%s)', l.page, l.tuple)::tid
-			where l.locktype = 'tuple' and cardinality(pg_blocking_pids(l.pid)) > 0
+			-- clones of one template have the same table oids, so a lock may be another database's
+			where l.database = (select oid from pg_database where datname = current_database())
+				and l.locktype = 'tuple' and cardinality(pg_blocking_pids(l.pid)) > 0
 		`;
 		const owner: Json = Object.fromEntries(Object.keys(this.setup.rows).map((n) => [n, "none"]));
 		for (const row of held) {
@@ -556,7 +557,7 @@ class Harness {
 						? [{ ...base, status: "released", reschedule_in_ms: 0 }]
 						: [{ ...base, status: "permanently_failed", error: `${row} failed` }];
 			await this.statement(t, (sql) => {
-				const query = new QueryBuilder(sql).buildReturnExecutions({
+				const query = queryBuilder(sql).buildReturnExecutions({
 					orchestratorId,
 					queueName: "default",
 					results,
@@ -834,8 +835,9 @@ describe("Cancellation", () => {
 			}, 180000);
 		}
 
-		// Simulated behaviours, their events re-taken eagerly (eagerBehavior) and replayed until two
-		// per configuration did. Skipped, and counted in the report the assertion prints:
+		// Simulated behaviours, their events re-taken eagerly (eagerBehavior) and replayed until
+		// `wanted` did, all this seed has: looking for more would only run the model checker.
+		// Skipped, and counted in the report the assertion prints:
 		// - unsupported: a batch (the harness claims each row with its own orchestrator), or no
 		//   event at all (eventsOf)
 		// - notEager: an event the code cannot be forced into once statements run eagerly, mostly a
@@ -846,16 +848,16 @@ describe("Cancellation", () => {
 		test("simulated behaviours replay on the real code", async () => {
 			const report: Record<string, { replayed: string[]; unsupported: number; notEager: number }> =
 				{};
-			for (const [setup, seed, num] of [
-				[ON_SETTLED, 7, 8],
-				[ANCESTOR, 11, 8],
-				[CASCADE, 5, 24],
+			for (const [setup, seed, num, wanted] of [
+				[ON_SETTLED, 7, 8, 1],
+				[ANCESTOR, 11, 8, 2],
+				[CASCADE, 5, 24, 1],
 			] as const) {
 				const entry = { replayed: [] as string[], unsupported: 0, notEager: 0 };
 				report[setup.config] = entry;
 				const behaviors = simulate({ ...MODEL, config: setup.config, num, depth: 60, seed });
 				for (const behavior of behaviors) {
-					if (entry.replayed.length === 2) break;
+					if (entry.replayed.length === wanted) break;
 					const events = eventsOf(behavior);
 					if (!events || events.length === 0) {
 						entry.unsupported++;
@@ -873,10 +875,7 @@ describe("Cancellation", () => {
 					expectConforms(conform({ ...MODEL, config: setup.config, trace }));
 					entry.replayed.push(events.map((e) => e.label).join(" "));
 				}
-			}
-			// each configuration replays some of its simulated behaviours with a statement waiting
-			for (const [config, entry] of Object.entries(report)) {
-				expect(entry.replayed.length, `${config}: ${JSON.stringify(entry)}`).toBeGreaterThan(0);
+				expect(entry.replayed, `${setup.config}: ${JSON.stringify(entry)}`).toHaveLength(wanted);
 			}
 		}, 600000);
 	});

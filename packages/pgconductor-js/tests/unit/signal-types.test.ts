@@ -1,3 +1,4 @@
+import { mockPool } from "../mocks/pool.mock";
 import { test, describe } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { z } from "zod";
@@ -12,11 +13,6 @@ import {
 	type SettledSignal,
 } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
-
-const mockSql = Object.assign((() => Promise.resolve([])) as any, {
-	json: (val: any) => val,
-	unsafe: () => Promise.resolve([]),
-});
 
 const Delivery = z.object({ text: z.string(), from: z.string() });
 type Delivery = z.infer<typeof Delivery>;
@@ -50,7 +46,7 @@ type Untyped = DefineTask<{ name: "untyped"; payload: { id: string } }>;
 
 describe("signal types", () => {
 	const conductor = Conductor.create({
-		sql: mockSql,
+		pool: mockPool(),
 		tasks: TaskSchemas.fromSchema([session, report, plain]).fromUnion<Approval | Untyped>(),
 		context: {},
 	});
@@ -216,23 +212,23 @@ describe("signal types", () => {
 			// By execution id alone, untyped as before
 			await conductor.signal("execution-id", { name: "input", id: "7", payload: "anything" });
 
-			// @ts-expect-error - not a Delivery
 			await conductor.signal(
+				// @ts-expect-error - not a Delivery
 				{ task: { name: "session" }, key: "k" },
 				{ name: "input", id: "1", payload: { text: 1 } },
 			);
-			// @ts-expect-error - a declared signal needs its payload
 			await conductor.signal(
+				// @ts-expect-error - a declared signal needs its payload
 				{ task: { name: "session" }, id: "execution-id" },
 				{ name: "input", id: "1" },
 			);
-			// @ts-expect-error - not a status
 			await conductor.signal(
+				// @ts-expect-error - not a status
 				{ task: { name: "approval" }, key: "k" },
 				{ name: "decision", id: "4", payload: { status: "maybe", by: "u1" } },
 			);
-			// @ts-expect-error - not a task of the catalog
 			await conductor.signal(
+				// @ts-expect-error - not a task of the catalog
 				{ task: { name: "missing" }, id: "execution-id" },
 				{ name: "input", id: "1" },
 			);
@@ -291,8 +287,8 @@ describe("signal types", () => {
 				input: { thread: "t" },
 			});
 			if (false) {
-				// @ts-expect-error - not a Delivery
 				await ctx.sendSignal(
+					// @ts-expect-error - not a Delivery
 					{ task: { name: "session" }, id: "execution-id" },
 					{ name: "input", id: "1", payload: { from: "u1" } },
 				);

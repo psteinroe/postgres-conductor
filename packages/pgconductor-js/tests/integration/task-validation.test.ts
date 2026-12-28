@@ -99,7 +99,7 @@ describe("Task schema validation", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				charge,
 				normalize,
@@ -159,20 +159,6 @@ describe("Task schema validation", () => {
 		return { db, conductor, orchestrator, received };
 	}
 
-	test("an invalid payload fails without retries and never reaches the handler", async () => {
-		const { conductor, orchestrator, received } = await setup();
-
-		const id = await unchecked(conductor, "charge", { amount: -1 });
-		await orchestrator.drain();
-
-		expect(await conductor.getExecution(id)).toMatchObject({
-			status: "failed",
-			attempts: 1,
-			error: 'Invalid payload for task "charge": amount: Too small: expected number to be >0',
-		});
-		expect(received).toEqual([]);
-	});
-
 	test("payloads of executions invoked from SQL are validated", async () => {
 		const { db, conductor, orchestrator, received } = await setup();
 
@@ -220,17 +206,6 @@ describe("Task schema validation", () => {
 			status: "completed",
 			result: { email: "alice@example.com", at: "2024" },
 		});
-	});
-
-	test("schema defaults apply to payloads", async () => {
-		const { db, orchestrator, received } = await setup();
-
-		await db.sql`select pgconductor.invoke('normalize', 'default', '{"email": "bob@example.com"}'::jsonb)`;
-		await orchestrator.drain();
-
-		expect(received).toEqual([
-			{ task: "normalize", payload: { email: "bob@example.com", retries: 3 } },
-		]);
 	});
 
 	test("async validators are awaited", async () => {

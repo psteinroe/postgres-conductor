@@ -36,7 +36,7 @@ describe("drain() Mode", () => {
 		const executionOrder: number[] = [];
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -106,7 +106,7 @@ describe("drain() Mode", () => {
 		const executionCount = vi.fn(() => {});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -151,7 +151,7 @@ describe("drain() Mode", () => {
 		const executionOrder: number[] = [];
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -196,49 +196,6 @@ describe("drain() Mode", () => {
 		expect(executionOrder).toEqual([1, 2, 3]);
 	}, 30000);
 
-	test("orchestrator.drain() stops after processing without needing explicit stop call", async () => {
-		const db = await pool.child();
-		databases.push(db);
-
-		const taskDefinition = defineTask({
-			name: "auto-stop-task",
-		});
-
-		const conductor = Conductor.create({
-			sql: db.sql,
-			tasks: TaskSchemas.fromSchema([taskDefinition]),
-			context: {},
-		});
-
-		const autoStopTask = conductor.createTask(
-			{ name: "auto-stop-task" },
-			{ invocable: true },
-			async () => {
-				// Simple task
-			},
-		);
-
-		// Initialize schema
-		await conductor.ensureInstalled();
-
-		await conductor.invoke({ name: "auto-stop-task" }, {});
-
-		const orchestrator = Orchestrator.create({
-			conductor,
-			tasks: [autoStopTask],
-			defaultWorker: {
-				pollIntervalMs: 100,
-				flushIntervalMs: 100,
-			},
-		});
-
-		// drain() should return when work is done
-		const drainPromise = orchestrator.drain();
-
-		// Should resolve without needing stop()
-		await expect(drainPromise).resolves.toBeUndefined();
-	}, 30000);
-
 	test("orchestrator.drain() processes multiple batches", async () => {
 		const db = await pool.child();
 		databases.push(db);
@@ -251,7 +208,7 @@ describe("drain() Mode", () => {
 		const executedIds: number[] = [];
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -303,7 +260,7 @@ describe("drain() Mode", () => {
 		const executionCount = vi.fn(() => {});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});

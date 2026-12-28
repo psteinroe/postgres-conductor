@@ -1,3 +1,4 @@
+import { mockPool } from "../mocks/pool.mock";
 import { test, expect, describe } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { Conductor } from "../../src/conductor";
@@ -15,7 +16,7 @@ describe("batch task types", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -59,7 +60,7 @@ describe("batch task types", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -96,7 +97,7 @@ describe("batch task types", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -148,7 +149,7 @@ describe("batch task types", () => {
 	// 	});
 
 	// 	const conductor = Conductor.create({
-	// 		sql: {} as any,
+	// 		pool: mockPool(),
 	// 		tasks: TaskSchemas.fromSchema([taskDef]),
 	// 		events: [orderPlaced],
 	// 		context: {},
@@ -186,7 +187,7 @@ describe("batch task types", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -227,7 +228,7 @@ describe("batch task types", () => {
 	// 	});
 
 	// 	const conductor = Conductor.create({
-	// 		sql: {} as any,
+	// 		pool: mockPool(),
 	// 		tasks: TaskSchemas.fromSchema([taskDef]),
 	// 		events: [userCreated, userDeleted],
 	// 		context: {},
@@ -274,7 +275,7 @@ describe("batch task types", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -309,7 +310,7 @@ describe("batch task types", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -331,7 +332,7 @@ describe("batch task types", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -370,7 +371,7 @@ describe("batch task types", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});

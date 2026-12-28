@@ -1,10 +1,10 @@
+import { queryBuilder } from "../fixtures/sql";
 import { z } from "zod";
 import { afterAll, afterEach, beforeAll, describe, expect, expectTypeOf, test } from "vitest";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
 import { TaskSchemas } from "../../src/schemas";
 import { defineTask } from "../../src/task-definition";
-import { QueryBuilder } from "../../src/query-builder";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 
 const requestDefinition = defineTask({
@@ -34,7 +34,7 @@ describe("listing executions", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([requestDefinition]),
 			context: {},
 		});
@@ -94,7 +94,7 @@ describe("listing executions", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([requestDefinition]),
 			metadata: z.object({ origin: z.object({ thread: z.string() }), tenant: z.string() }),
 			context: {},
@@ -172,14 +172,14 @@ describe("listing executions", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([requestDefinition]),
 			context: {},
 		});
 		await conductor.ensureInstalled();
 		await db.sql`insert into pgconductor._private_queues (name) values ('default'), ('other') on conflict do nothing`;
 
-		const query = new QueryBuilder(db.sql).buildListExecutions({
+		const query = queryBuilder(db.sql).buildListExecutions({
 			task: { key: "request", queue: "default" },
 			metadata: { tenant: "acme" },
 			open: true,
@@ -189,7 +189,7 @@ describe("listing executions", () => {
 		});
 		await db.sql`set enable_seqscan = off`;
 		await db.sql`set plan_cache_mode = force_generic_plan`;
-		const { string } = await query.describe();
+		const { text: string } = query.toQuery();
 		await db.sql.unsafe(`prepare list as ${string}`);
 		const plan = await db.sql.unsafe<{ "QUERY PLAN": string }[]>(
 			`explain execute list('request', 'default', '{"tenant": "acme"}', 100, 0)`,

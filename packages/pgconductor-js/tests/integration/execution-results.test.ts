@@ -45,7 +45,7 @@ describe("Execution results", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([addDefinition, failingDefinition, slowDefinition]),
 			context: {},
 		});
@@ -226,6 +226,8 @@ describe("Execution results", () => {
 			const read = await db.client.getExecutionResult({ executionId });
 
 			expect(read).toEqual({
+				taskKey: "add",
+				queue: "default",
 				status,
 				result: status === "completed" ? { sum: 3 } : null,
 				error,

@@ -51,7 +51,7 @@ const orchestrator = Orchestrator.create({
 
 ### concurrency
 
-Maximum tasks processed simultaneously:
+Maximum tasks processed simultaneously (default: 1, for the default worker and custom workers alike):
 
 ```typescript
 {
@@ -61,9 +61,11 @@ Maximum tasks processed simultaneously:
 
 **Considerations:**
 
-- CPU-bound tasks: Match CPU cores
-- I/O-bound tasks: Higher concurrency
-- Memory-intensive tasks: Lower concurrency
+- **I/O-bound tasks** (API calls, queries): start with 10 and raise it while the process, the database and the APIs keep up. With handlers that mostly wait, throughput grows almost in step with the concurrency
+- **CPU-bound tasks:** keep it low. A process runs JavaScript on one thread, so more slots only make executions wait for each other; run more processes instead, about one per CPU core
+- **Memory-intensive tasks:** keep it low, since up to `concurrency` payloads and handlers are in memory at once. For a batched task, each slot runs a whole batch
+- **Order and shared state:** above 1, executions overlap and can finish in another order than they started. Keep 1 where handlers must not overlap within a process, or limit a single task across processes with [task-level concurrency](../task-execution/concurrency.md)
+- **Connection pool:** when handlers use the pool you pass to the Conductor as `pool`, keep the concurrency of all workers together below its size (node-postgres opens up to 10 connections by default). Handlers that call `ctx.step()` or another `ctx` method while they hold a transaction on that pool need a second connection: once they hold every one, all of them hang. With `connectionString` the Conductor has a pool of its own, which handlers do not use up
 
 ### pollIntervalMs
 
@@ -82,7 +84,7 @@ How often to check for new work (milliseconds):
 
 ### idlePollIntervalMs
 
-How often an idle worker checks for new work (milliseconds, default: `pollIntervalMs`, and never less than it). An idle worker polls as often as a busy one, although nearly every poll finds nothing, and every poll is a transaction that writes. Set it higher to save those:
+How often an idle worker checks for new work (milliseconds, default: `pollIntervalMs`, and never less than it). An idle worker polls as often as a busy one, although nearly every poll finds nothing. Such a poll writes nothing, but it is still a query and a round trip. Set it higher to save those:
 
 ```typescript
 {
@@ -104,7 +106,7 @@ What becomes due while the worker waits still runs on time: sleeps, retries, ala
 
 ### flushIntervalMs
 
-The longest a finished execution's result waits before it is written (default 2000). While polls find a backlog (as much work as they asked for), a worker writes its results in batches: when `flushBatchSize` of them wait, or this interval after the first. Once a poll finds less work than it asked for, nothing more is ready to run, so the worker writes results as they arrive (those that arrive during a write go into the next one), which unblocks what waits on them, such as a [concurrency](../task-execution/concurrency.md) limit or a waiting parent. Batches form when the database is busiest:
+The longest a finished execution's result waits before it is written (default 2000). While polls find a backlog (as much work as they asked for), a worker writes its results in batches: when `flushBatchSize` of them wait, when no further result arrived for 200 ms (or a tenth of this interval, if longer), or this interval after the first. So results of slow handlers do not wait for a batch that fills slowly. Once a poll finds less work than it asked for, nothing more is ready to run, so the worker writes results as they arrive (those that arrive during a write go into the next one), which unblocks what waits on them, such as a [concurrency](../task-execution/concurrency.md) limit or a waiting parent. Batches form when the database is busiest:
 
 ```typescript
 {
@@ -119,7 +121,7 @@ The longest a finished execution's result waits before it is written (default 20
 
 ### flushBatchSize
 
-Results written per statement while polls find a backlog (default: `concurrency`, at least 10):
+Results written per statement while polls find a backlog (default: like `fetchBatchSize`, at least 10):
 
 ```typescript
 {
@@ -129,13 +131,15 @@ Results written per statement while polls find a backlog (default: `concurrency`
 
 ### fetchBatchSize
 
-Maximum executions fetched per poll (default: `concurrency`). A worker never claims more executions than its free slots can run (a slot runs one execution, or one batch of a batched task), so the rest stays available to other workers. A poll takes a whole batch per free slot only when every task of the queue is batched; a queue that also has other tasks claims one execution per free slot, and its batches fill over several polls:
+Maximum executions fetched per poll. The default is `concurrency`, or, when every task of the worker is [batched](../task-execution/batching.md), `concurrency` times the smallest `batch.size`, up to 100. A worker never claims more executions than its free slots can run (a slot runs one execution, or one batch of a batched task), so the rest stays available to other workers. A poll takes a whole batch per free slot only when every task of the queue is batched; a queue that also has other tasks claims one execution per free slot, and its batches fill over several polls:
 
 ```typescript
 {
   fetchBatchSize: 10  // Fetch up to 10 tasks
 }
 ```
+
+Postgres cannot return more than 256 MB of payloads and signals from one poll. When a poll exceeds that, the worker logs a warning and fetches fewer executions, then slowly more again.
 
 **Considerations:**
 

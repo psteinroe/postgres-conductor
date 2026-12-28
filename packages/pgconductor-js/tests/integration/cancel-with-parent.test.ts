@@ -44,7 +44,7 @@ describe("ctx.invoke with cancelWithParent (Postgres integration)", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "parent", payload: z.object({ end: z.string() }) }),
 				defineTask({ name: "child", payload: z.object({ label: z.string(), mode }) }),
@@ -202,7 +202,7 @@ describe("ctx.invoke with cancelWithParent (Postgres integration)", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "parent", returns: z.object({ id: z.string() }) }),
 				defineTask({ name: "work", returns: z.object({ done: z.boolean() }) }),
@@ -262,7 +262,7 @@ describe("ctx.invoke with cancelWithParent (Postgres integration)", () => {
 			const db = await pool.child();
 			databases.push(db);
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				tasks: TaskSchemas.fromSchema([
 					defineTask({ name: "parent" }),
 					defineTask({ name: "work", payload: z.object({ mode: z.string() }) }),
@@ -342,7 +342,7 @@ describe("ctx.invoke with cancelWithParent (Postgres integration)", () => {
 		const db = await pool.child();
 		databases.push(db);
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "parent" }), defineTask({ name: "work" })]),
 			context: {},
 		});

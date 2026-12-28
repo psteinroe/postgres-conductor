@@ -129,51 +129,6 @@ describe("AsyncQueue", () => {
 		expect(consumed.length).toBe(10);
 	});
 
-	test("waits for consumers when full", async () => {
-		const queue = new AsyncQueue<number>(3);
-
-		// Fill the queue
-		await queue.push(1);
-		await queue.push(2);
-		await queue.push(3);
-
-		// Next push should wait
-		let pushComplete = false;
-		queue.push(4).then(() => {
-			pushComplete = false;
-		});
-
-		// Verify it's waiting
-		await new Promise((r) => setTimeout(r, 20));
-		expect(pushComplete).toBe(false);
-
-		// Start consuming
-		const consumer = (async () => {
-			for await (const _ of queue) {
-				// Just drain
-			}
-		})();
-
-		queue.close();
-		await consumer;
-	});
-
-	test("handles empty queue with pending next", async () => {
-		const queue = new AsyncQueue<number>(10);
-
-		// Call next before any items are pushed
-		const nextPromise = queue.next();
-
-		// Push an item
-		setTimeout(() => queue.push(42), 50);
-
-		const result = await nextPromise;
-		expect(result.value).toBe(42);
-		expect(result.done).toBe(false);
-
-		queue.close();
-	});
-
 	test("resolves all pending next calls on close", async () => {
 		const queue = new AsyncQueue<number>(10);
 

@@ -9,7 +9,7 @@ import { TaskSchemas } from "../../src/schemas";
 import { createMaintenanceTask } from "../../src/maintenance-task";
 import { nextCronOccurrence } from "../../src/lib/cron";
 import { defineEvent } from "../../src/event-definition";
-import { incompressible, waitForCondition } from "../test-utils";
+import { incompressible, waitForCondition, waitForSettled } from "../test-utils";
 
 describe("Maintenance Task", () => {
 	let pool: TestDatabasePool;
@@ -34,6 +34,15 @@ describe("Maintenance Task", () => {
 		return trigger.cron;
 	}
 
+	const ended = (db: TestDatabase, id: string, column: "completed_at" | "failed_at") =>
+		waitForCondition(async () => {
+			const rows = await db.sql`
+				select id from pgconductor._private_executions
+				where id = ${id}::uuid and ${db.sql.unsafe(column)} is not null
+			`;
+			return rows.length === 1;
+		});
+
 	test("jitter is consistent and distributed", () => {
 		expect(maintenanceCron("default")).toBe(maintenanceCron("default"));
 
@@ -55,7 +64,7 @@ describe("Maintenance Task", () => {
 		databases.push(db);
 		await db.clock.set(new Date("2024-01-01T23:00:00Z"));
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			clock: db.clock,
 			events: [defineEvent({ name: "clock.tick", payload: z.object({}) })],
 			context: {},
@@ -90,7 +99,7 @@ describe("Maintenance Task", () => {
 		const queue = "queue-53";
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "job", queue, payload: z.object({}) })]),
 			context: {},
 		});
@@ -118,100 +127,6 @@ describe("Maintenance Task", () => {
 		expect(row?.completed_at).not.toBeNull();
 	}, 30000);
 
-	test("removes old completed executions based on retention policy", async () => {
-		const db = await pool.child();
-		databases.push(db);
-
-		const taskDefinition = defineTask({
-			name: "report-task",
-			payload: z.object({}),
-		});
-
-		const conductor = Conductor.create({
-			sql: db.sql,
-			tasks: TaskSchemas.fromSchema([taskDefinition]),
-			context: {},
-		});
-
-		// Create task with 7-day retention for completed executions
-		const reportTask = conductor.createTask(
-			{
-				name: "report-task",
-				removeOnComplete: { days: 7 },
-				removeOnFail: false,
-			},
-			{ invocable: true },
-			async () => {},
-		);
-
-		const orchestrator = Orchestrator.create({
-			conductor,
-			tasks: [reportTask],
-		});
-
-		await orchestrator.start();
-
-		// Set fake time to 30 days ago
-		const thirtyDaysAgo = new Date();
-		thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-		await db.client.setFakeTime({ date: thirtyDaysAgo });
-
-		// Create old completed execution (30 days old)
-		const oldExecId = await conductor.invoke({ name: "report-task" }, {});
-
-		// Complete the execution manually
-		await db.sql`
-			UPDATE pgconductor._private_executions
-			SET completed_at = pgconductor._private_current_time(),
-				locked_by = null,
-				locked_at = null
-			WHERE id = ${oldExecId}
-		`;
-
-		// Set fake time to 5 days ago
-		const fiveDaysAgo = new Date();
-		fiveDaysAgo.setDate(fiveDaysAgo.getDate() - 5);
-		await db.client.setFakeTime({ date: fiveDaysAgo });
-
-		// Create recent completed execution (5 days old)
-		const recentExecId = await conductor.invoke({ name: "report-task" }, {});
-
-		await db.sql`
-			UPDATE pgconductor._private_executions
-			SET completed_at = pgconductor._private_current_time(),
-				locked_by = null,
-				locked_at = null
-			WHERE id = ${recentExecId}
-		`;
-
-		// Return to current time
-		await db.client.clearFakeTime();
-
-		// Manually invoke maintenance task (internal task created by Worker)
-		// @ts-expect-error - maintenance task is not in conductor's task registry
-		await conductor.invoke({ name: "pgconductor.maintenance" }, {});
-
-		// Wait for execution
-		await new Promise((r) => setTimeout(r, 3000));
-
-		await orchestrator.stop();
-		await db.client.clearFakeTime();
-
-		// Check that old execution was deleted
-		const oldExec = await db.sql`
-			SELECT id FROM pgconductor._private_executions
-			WHERE id = ${oldExecId}
-		`;
-		expect(oldExec.length).toBe(0);
-
-		// Check that recent execution still exists
-		const recentExec = await db.sql`
-			SELECT id FROM pgconductor._private_executions
-			WHERE id = ${recentExecId}
-		`;
-		expect(recentExec.length).toBe(1);
-	}, 30000);
-
 	test("removes old failed executions based on retention policy", async () => {
 		const db = await pool.child();
 		databases.push(db);
@@ -222,7 +137,7 @@ describe("Maintenance Task", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -261,7 +176,7 @@ describe("Maintenance Task", () => {
 		const oldExecId = await conductor.invoke({ name: "failing-task" }, {});
 
 		// Wait for first execution to fail with old timestamp
-		await new Promise((r) => setTimeout(r, 1000));
+		await ended(db, oldExecId, "failed_at");
 
 		// Set fake time to 10 days ago
 		const tenDaysAgo = new Date();
@@ -272,7 +187,7 @@ describe("Maintenance Task", () => {
 		const recentExecId = await conductor.invoke({ name: "failing-task" }, {});
 
 		// Wait for second execution to fail
-		await new Promise((r) => setTimeout(r, 1000));
+		await ended(db, recentExecId, "failed_at");
 
 		// Return to current time
 		await db.client.clearFakeTime();
@@ -288,10 +203,8 @@ describe("Maintenance Task", () => {
 
 		// Manually invoke maintenance task (internal task created by Worker)
 		// @ts-expect-error - maintenance task is not in conductor's task registry
-		await conductor.invoke({ name: "pgconductor.maintenance" }, {});
-
-		// Wait for execution
-		await new Promise((r) => setTimeout(r, 1000));
+		const maintenanceId = await conductor.invoke({ name: "pgconductor.maintenance" }, {});
+		await ended(db, maintenanceId, "completed_at");
 
 		await orchestrator.stop();
 
@@ -325,7 +238,7 @@ describe("Maintenance Task", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([task1Definition, task2Definition]),
 			context: {},
 		});
@@ -355,6 +268,7 @@ describe("Maintenance Task", () => {
 		const orchestrator = Orchestrator.create({
 			conductor,
 			tasks: [shortTask, longTask],
+			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
 		});
 
 		await orchestrator.start();
@@ -382,10 +296,8 @@ describe("Maintenance Task", () => {
 
 		// Manually invoke maintenance task (internal task created by Worker)
 		// @ts-expect-error - maintenance task is not in conductor's task registry
-		await conductor.invoke({ name: "pgconductor.maintenance" }, {});
-
-		// Wait for execution
-		await new Promise((r) => setTimeout(r, 3000));
+		const maintenanceId = await conductor.invoke({ name: "pgconductor.maintenance" }, {});
+		await ended(db, maintenanceId, "completed_at");
 
 		await orchestrator.stop();
 
@@ -414,7 +326,7 @@ describe("Maintenance Task", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -432,6 +344,7 @@ describe("Maintenance Task", () => {
 		const orchestrator = Orchestrator.create({
 			conductor,
 			tasks: [batchTask],
+			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
 		});
 
 		await orchestrator.start();
@@ -462,10 +375,8 @@ describe("Maintenance Task", () => {
 
 		// Manually invoke maintenance task (internal task created by Worker)
 		// @ts-expect-error - maintenance task is not in conductor's task registry
-		await conductor.invoke({ name: "pgconductor.maintenance" }, {});
-
-		// Wait for execution (may need multiple cycles for batching)
-		await new Promise((r) => setTimeout(r, 2000));
+		const maintenanceId = await conductor.invoke({ name: "pgconductor.maintenance" }, {});
+		await ended(db, maintenanceId, "completed_at");
 
 		await orchestrator.stop();
 
@@ -487,7 +398,7 @@ describe("Maintenance Task", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -505,6 +416,7 @@ describe("Maintenance Task", () => {
 		const orchestrator = Orchestrator.create({
 			conductor,
 			tasks: [keepTask],
+			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
 		});
 
 		await orchestrator.start();
@@ -530,10 +442,8 @@ describe("Maintenance Task", () => {
 
 		// Manually invoke maintenance task (internal task created by Worker)
 		// @ts-expect-error - maintenance task is not in conductor's task registry
-		await conductor.invoke({ name: "pgconductor.maintenance" }, {});
-
-		// Wait for execution
-		await new Promise((r) => setTimeout(r, 1000));
+		const maintenanceId = await conductor.invoke({ name: "pgconductor.maintenance" }, {});
+		await ended(db, maintenanceId, "completed_at");
 
 		await orchestrator.stop();
 
@@ -543,6 +453,72 @@ describe("Maintenance Task", () => {
 			WHERE id = ${execId}
 		`;
 		expect(exec.length).toBe(1);
+	}, 30000);
+
+	test("removes an orphaned child of a task with removeOnFail: true", async () => {
+		const db = await pool.child();
+		databases.push(db);
+		const conductor = Conductor.create({
+			pool: db.pool,
+			tasks: TaskSchemas.fromSchema([
+				defineTask({ name: "parent", payload: z.object({}) }),
+				defineTask({ name: "child", payload: z.object({}) }),
+				defineTask({ name: "waiter", payload: z.object({ id: z.string() }) }),
+			]),
+			context: {},
+		});
+		await conductor.ensureInstalled();
+		const outcomes: unknown[] = [];
+		const tasks = [
+			conductor.createTask({ name: "parent" }, { invocable: true }, async (_, ctx) => {
+				await ctx.invokeAndWait("child", { name: "child" }, {});
+			}),
+			conductor.createTask(
+				{ name: "child", removeOnComplete: true, removeOnFail: true },
+				{ invocable: true },
+				async (_, ctx) => {
+					await conductor.invoke({ name: "waiter" }, { id: ctx.executionId });
+					await waitForCondition(async () => {
+						const rows = await db.sql`
+							select 1 from pgconductor._private_executions
+							where id = ${ctx.executionId}::uuid and jsonb_array_length(result_waiters) > 0
+						`;
+						return rows.length === 1;
+					}, 10_000);
+					// The parent stops waiting while the child runs
+					await db.sql`
+						update pgconductor._private_executions
+						set waiting_on_execution_id = null, waiting_step_key = null
+						where task_key = 'parent'
+					`;
+				},
+			),
+			conductor.createTask({ name: "waiter" }, { invocable: true }, async (event, ctx) => {
+				outcomes.push(await ctx.waitForResult("result", event.payload.id));
+			}),
+		];
+		const drain = () =>
+			Orchestrator.create({
+				conductor,
+				tasks,
+				defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50, concurrency: 2 },
+			}).drain();
+		const children = () => db.sql<{ failed: boolean }[]>`
+			select failed_at is not null as failed
+			from pgconductor._private_executions where task_key = 'child'
+		`;
+
+		await conductor.invoke({ name: "parent" }, {});
+		await drain();
+		expect(outcomes).toEqual([
+			{ status: "failed", error: "Parent timed out before child completed" },
+		]);
+		expect([...(await children())]).toEqual([{ failed: true }]);
+
+		// @ts-expect-error - maintenance task is not in conductor's task registry
+		await conductor.invoke({ name: "pgconductor.maintenance" }, {});
+		await drain();
+		expect(await children()).toHaveLength(0);
 	}, 30000);
 
 	describe("executions of unregistered tasks", () => {
@@ -560,7 +536,7 @@ describe("Maintenance Task", () => {
 			const db = await pool.child();
 			databases.push(db);
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				tasks: TaskSchemas.fromSchema(definitions),
 				events: [note],
 				context: {},

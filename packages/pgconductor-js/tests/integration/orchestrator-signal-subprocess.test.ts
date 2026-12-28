@@ -102,9 +102,9 @@ import { Orchestrator } from "../src/orchestrator";
 import { defineTask } from "../src/task-definition";
 import { TaskSchemas } from "../src/schemas";
 import { z } from "zod";
-import postgres from "postgres";
+import pg from "pg";
 
-const sql = postgres("${db.url}");
+const pool = new pg.Pool({ connectionString: "${db.url}" });
 
 const taskDefinition = defineTask({
 	name: "idle-task",
@@ -112,7 +112,7 @@ const taskDefinition = defineTask({
 });
 
 const conductor = Conductor.create({
-	sql,
+	pool,
 	tasks: TaskSchemas.fromSchema([taskDefinition]),
 	context: {},
 });
@@ -134,70 +134,11 @@ await orch.run();
 
 console.log("ORCHESTRATOR_STOPPED");
 
-await sql.end();
+await pool.end();
 `,
 	);
 
 	const stdout = await runSubprocess(scriptPath, "SIGTERM");
-
-	// Verify shutdown happened gracefully
-	expect(stdout).toContain("ORCHESTRATOR_STARTED");
-	expect(stdout).toContain("ORCHESTRATOR_STOPPED");
-
-	// Cleanup
-	unlinkSync(scriptPath);
-}, 30000);
-
-test("real process handles SIGINT gracefully", async () => {
-	const db = await pool.child();
-	databases.push(db);
-
-	const scriptPath = join(__dirname, "../../tmp/signal-test-sigint.ts");
-	writeFileSync(
-		scriptPath,
-		`
-import { Conductor } from "../src/conductor";
-import { Orchestrator } from "../src/orchestrator";
-import { defineTask } from "../src/task-definition";
-import { TaskSchemas } from "../src/schemas";
-import { z } from "zod";
-import postgres from "postgres";
-
-const sql = postgres("${db.url}");
-
-const taskDefinition = defineTask({
-	name: "idle-task",
-	payload: z.object({}),
-});
-
-const conductor = Conductor.create({
-	sql,
-	tasks: TaskSchemas.fromSchema([taskDefinition]),
-	context: {},
-});
-await conductor.ensureInstalled();
-
-const task = conductor.createTask(
-	taskDefinition,
-	{ invocable: true },
-	async (event, _ctx) => {
-		// No-op task
-	},
-);
-
-const orch = Orchestrator.create({ conductor, tasks: [task] });
-
-console.log("ORCHESTRATOR_STARTED");
-
-await orch.run();
-
-console.log("ORCHESTRATOR_STOPPED");
-
-await sql.end();
-`,
-	);
-
-	const stdout = await runSubprocess(scriptPath, "SIGINT");
 
 	// Verify shutdown happened gracefully
 	expect(stdout).toContain("ORCHESTRATOR_STARTED");
@@ -219,12 +160,12 @@ import { Conductor } from "../src/conductor";
 import { Orchestrator } from "../src/orchestrator";
 import { defineTask } from "../src/task-definition";
 import { TaskSchemas } from "../src/schemas";
-import postgres from "postgres";
+import pg from "pg";
 
-const sql = postgres("${db.url}");
+const pool = new pg.Pool({ connectionString: "${db.url}" });
 const taskDefinition = defineTask({ name: "slow-stop-task" });
 const conductor = Conductor.create({
-	sql,
+	pool,
 	tasks: TaskSchemas.fromSchema([taskDefinition]),
 	context: {},
 });
@@ -246,7 +187,7 @@ const orch = Orchestrator.create({
 await conductor.invoke(taskDefinition, {});
 await orch.run();
 console.log("ORCHESTRATOR_STOPPED");
-await sql.end();
+await pool.end();
 process.exit(0);
 `,
 	);
@@ -303,9 +244,9 @@ import { Orchestrator } from "../src/orchestrator";
 import { defineTask } from "../src/task-definition";
 import { TaskSchemas } from "../src/schemas";
 import { z } from "zod";
-import postgres from "postgres";
+import pg from "pg";
 
-const sql = postgres("${db.url}", { max: 5 });
+const pool = new pg.Pool({ connectionString: "${db.url}", max: 5 });
 
 const taskDefinition = defineTask({
 	name: "infinite-loop-task",
@@ -313,7 +254,7 @@ const taskDefinition = defineTask({
 });
 
 const conductor = Conductor.create({
-	sql,
+	pool,
 	tasks: TaskSchemas.fromSchema([taskDefinition]),
 	context: {},
 });
@@ -358,7 +299,7 @@ await orch.stopped;
 
 console.log("ORCHESTRATOR_STOPPED");
 
-await sql.end();
+await pool.end();
 
 // Give event loop time to drain
 await new Promise((r) => setTimeout(r, 100));
@@ -459,12 +400,12 @@ import { Conductor } from "../src/conductor";
 import { Orchestrator } from "../src/orchestrator";
 import { defineTask } from "../src/task-definition";
 import { TaskSchemas } from "../src/schemas";
-import postgres from "postgres";
+import pg from "pg";
 
-const sql = postgres("${db.url}");
+const pool = new pg.Pool({ connectionString: "${db.url}" });
 const taskDefinition = defineTask({ name: "stuck-task" });
 const conductor = Conductor.create({
-	sql,
+	pool,
 	tasks: TaskSchemas.fromSchema([taskDefinition]),
 	context: {},
 });

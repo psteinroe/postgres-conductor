@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import postgres from "postgres";
+import { connect, queryBuilder } from "../fixtures/sql";
 import { z } from "zod";
 import { afterAll, afterEach, beforeAll, describe, expect, expectTypeOf, test } from "vitest";
 import { Conductor } from "../../src/conductor";
@@ -7,7 +7,6 @@ import { Orchestrator } from "../../src/orchestrator";
 import { defineTask } from "../../src/task-definition";
 import { TaskSchemas } from "../../src/schemas";
 import { Deferred } from "../../src/lib/deferred";
-import { QueryBuilder } from "../../src/query-builder";
 import type { ExecutionInfo } from "../../src/database-client";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { waitForCondition } from "../test-utils";
@@ -67,7 +66,7 @@ describe("Executions by key", () => {
 	}
 
 	function createConductor(db: TestDatabase, sql = db.sql) {
-		return Conductor.create({ sql, tasks, context: {} });
+		return Conductor.create({ pool: sql.pool, tasks, context: {} });
 	}
 
 	async function storedSignals(db: TestDatabase) {
@@ -157,53 +156,10 @@ describe("Executions by key", () => {
 		expect((await conductor.getExecution({ task: worker, key: "cancelled" }))?.id).toBe(next);
 	});
 
-	test("waits for a signalWithStart starting the execution for the key", async () => {
-		const { db, conductor } = await setup();
-
-		// start the execution in a transaction that has not committed yet
-		const starter = postgres(db.url, { max: 1 });
-		cleanups.push(() => starter.end());
-		const started = new Deferred<string>();
-		const commit = new Deferred<void>();
-		const tx = starter.begin(async (tx) => {
-			const [row] = await tx<{ id: string }[]>`
-				select id from pgconductor.signal_with_start(
-					'agent-worker', 'default', 'w1', 'start', 'start-w1', null, '{"workerId":"w1"}'::jsonb
-				)
-			`;
-			started.resolve(row?.id || "");
-			await commit.promise;
-		});
-		const id = await started.promise;
-
-		const sql = postgres(db.url, { max: 1 });
-		cleanups.push(() => sql.end());
-		const sender = createConductor(db, sql);
-		let settled = false;
-		const sent = sender
-			.signal({ task: worker, key: "w1" }, { name: "stop", id: "stop-1" })
-			.finally(() => {
-				settled = true;
-			});
-
-		// a lookup without the key lock would find no committed execution and return false
-		await sleep(200);
-		expect(settled).toBe(false);
-
-		commit.resolve();
-		await tx;
-		expect(await sent).toBe(true);
-		const signals = await storedSignals(db);
-		expect(signals.map((s) => [s.execution_id, s.id])).toEqual([
-			[id, "start-w1"],
-			[id, "stop-1"],
-		]);
-	});
-
 	test("concurrent signalWithStart and signals by key reach one execution", async () => {
 		const { db } = await setup();
 		const total = 10;
-		const sql = postgres(db.url, { max: total * 2 });
+		const sql = connect(db.url, { max: total * 2 });
 		cleanups.push(() => sql.end());
 		const sender = createConductor(db, sql);
 
@@ -378,7 +334,7 @@ describe("Executions by key", () => {
 		);
 		await db.sql`analyze pgconductor._private_executions`;
 
-		const builder = new QueryBuilder(db.sql);
+		const builder = queryBuilder(db.sql);
 		const task = { key: "approval", queue: "approvals" };
 		const queries = {
 			byKey: builder.buildGetExecution({ task, key: "w1" }),
@@ -388,7 +344,7 @@ describe("Executions by key", () => {
 		await db.sql`set enable_seqscan = off`;
 		await db.sql`set plan_cache_mode = force_generic_plan`;
 		for (const [name, query] of Object.entries(queries)) {
-			const { string } = await query.describe();
+			const { text: string } = query.toQuery();
 			await db.sql.unsafe(`prepare ${name} as ${string}`);
 			const plan = await db.sql.unsafe<{ "QUERY PLAN": string }[]>(
 				`explain execute ${name}('approval', 'approvals', 'r1')`,

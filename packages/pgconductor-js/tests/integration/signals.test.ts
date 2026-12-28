@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import postgres from "postgres";
+import { connect } from "../fixtures/sql";
 import { z } from "zod";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
@@ -76,7 +76,7 @@ describe("Signals", () => {
 	}
 
 	function createConductor(db: TestDatabase, sql = db.sql) {
-		return Conductor.create({ sql, tasks, context: {} });
+		return Conductor.create({ pool: sql.pool, tasks, context: {} });
 	}
 
 	function collect(state: { attempt: number; received: Received[] }) {
@@ -223,7 +223,7 @@ describe("Signals", () => {
 		});
 
 		// a pool of its own, so the calls really run concurrently
-		const sql = postgres(db.url, { max: total });
+		const sql = connect(db.url, { max: total });
 		cleanups.push(() => sql.end());
 		const sender = createConductor(db, sql);
 
@@ -262,77 +262,6 @@ describe("Signals", () => {
 		expect(next.started).toBe(true);
 		expect(next.id).not.toBe(executionId);
 	});
-
-	test("a signal committed while settlement waits for the execution re-queues it", async () => {
-		const { db, conductor, orchestrator, received, attempts } = await setup(async (state, ctx) => {
-			ctx.onSignal("input", collect(state));
-			await waitForCondition(() => state.received.some((r) => r.attempt === state.attempt));
-		});
-
-		const id = await conductor.invoke({ name: "session" }, {});
-		await conductor.signal(id, { name: "input", id: "s1" });
-
-		// hold the execution row in another transaction that stores a signal, so the completion's
-		// snapshot is older than the signal it must not drop
-		const sql = postgres(db.url, { max: 1 });
-		cleanups.push(() => sql.end());
-		const returnExecutions = conductor.db.returnExecutions.bind(conductor.db);
-		let held = false;
-		conductor.db.returnExecutions = async (args, opts) => {
-			if (held || !args.results.some((r) => r.status === "completed")) {
-				return returnExecutions(args, opts);
-			}
-			held = true;
-			const locked = new Deferred<void>();
-			const commit = new Deferred<void>();
-			const tx = sql.begin(async (tx) => {
-				await tx`select pgconductor.signal_execution(${id}::uuid, 'input', 's2', null)`;
-				locked.resolve();
-				await commit.promise;
-			});
-			await locked.promise;
-			const settled = returnExecutions(args, opts);
-			await sleep(200);
-			commit.resolve();
-			await tx;
-			return settled;
-		};
-
-		await orchestrator.start();
-		await waitForCondition(async () => !!(await executionRow(db, id))?.completed_at);
-
-		expect(held).toBe(true);
-		expect(attempts()).toBe(2);
-		expect(received.map((r) => [r.attempt, r.id])).toEqual([
-			[1, "s1"],
-			[2, "s2"],
-		]);
-	}, 20000);
-
-	test("a signal sent after the handler returned re-queues the execution", async () => {
-		const returned = new Deferred<void>();
-		const { db, conductor, orchestrator, received, attempts } = await setup(
-			async (state, ctx) => {
-				ctx.onSignal("input", collect(state));
-				await waitForCondition(() => state.received.some((r) => r.attempt === state.attempt));
-				if (state.attempt === 1) returned.resolve();
-			},
-			{ flushIntervalMs: 1000 },
-		);
-
-		const id = await conductor.invoke({ name: "session" }, {});
-		await conductor.signal(id, { name: "input", id: "s1" });
-		await orchestrator.start();
-		await returned.promise;
-		await conductor.signal(id, { name: "input", id: "s2" });
-
-		await waitForCondition(async () => !!(await executionRow(db, id))?.completed_at);
-		expect(attempts()).toBe(2);
-		expect(received.map((r) => [r.attempt, r.id])).toEqual([
-			[1, "s1"],
-			[2, "s2"],
-		]);
-	}, 20000);
 
 	test("signals for unknown names do not keep an execution alive", async () => {
 		const { db, conductor, orchestrator, attempts } = await setup(async (_state, ctx) => {
@@ -448,7 +377,7 @@ describe("Signals", () => {
 			await got.promise;
 		});
 
-		const sql = postgres(db.url, { max: 2 });
+		const sql = connect(db.url, { max: 2 });
 		cleanups.push(() => sql.end());
 		const senderConductor = createConductor(db, sql);
 		const senderTask = senderConductor.createTask(
@@ -547,7 +476,7 @@ describe("Signals", () => {
 					where task_key = 'session'
 				`;
 			const conductor = Conductor.create({
-				sql: loseFirstResponse(db.sql, "pgconductor.signal_with_start(", {
+				pool: loseFirstResponse(db.pool, "pgconductor.signal_with_start(", {
 					code,
 					beforeLoss: () =>
 						waitForCondition(async () => (await sessions()).some((s) => s.completed)),

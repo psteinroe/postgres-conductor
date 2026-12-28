@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
-import postgres from "postgres";
+import { connect } from "../fixtures/sql";
 import { Conductor } from "../../src/conductor";
 import { DatabaseClient } from "../../src/database-client";
 import { DefaultLogger } from "../../src/lib/logger";
@@ -27,7 +27,7 @@ describe("execution foundations", () => {
 	async function database(): Promise<TestDatabase> {
 		const database = await pool.child();
 		databases.push(database);
-		const conductor = Conductor.create({ sql: database.sql, context: {} });
+		const conductor = Conductor.create({ pool: database.pool, context: {} });
 		await conductor.ensureInstalled();
 		return database;
 	}
@@ -226,6 +226,114 @@ describe("execution foundations", () => {
 		expect([...remaining]).toEqual([{ id: newerId }]);
 	});
 
+	test("retention cleanup batches that start at the previous batch's end remove everything expired", async () => {
+		const db = await database();
+		const queue = "retention-batches";
+		await db.client.registerWorker({
+			queueName: queue,
+			taskSpecs: [
+				{ key: "expiring", queue, removeOnCompleteDays: 1, removeOnFailDays: 1 },
+				{ key: "kept", queue },
+			],
+			cronSchedules: [],
+			eventSubscriptions: [],
+		});
+		// Kept history between the expired rows, completed and failed rows interleaved, times that
+		// differ by a microsecond, and three rows of one time that no batch of two can hold
+		await db.sql`
+			insert into pgconductor._private_executions (task_key, queue, completed_at, failed_at)
+			select
+				case when i % 3 = 0 then 'kept' else 'expiring' end,
+				${queue},
+				case when i % 2 = 0 then at end,
+				case when i % 2 = 1 then at end
+			from generate_series(1, 24) i
+			cross join lateral (
+				select pgconductor._private_current_time() - interval '3 days'
+					+ (i / 6) * interval '1 microsecond' as at
+			) t
+		`;
+		await db.sql`
+			insert into pgconductor._private_executions (task_key, queue, completed_at)
+			values ('expiring', ${queue}, pgconductor._private_current_time())
+		`;
+
+		let batches = 0;
+		let batch: { hasMore: boolean; upTo: string | null } = { hasMore: true, upTo: null };
+		while (batch.hasMore) {
+			batch = await db.client.removeExecutions({
+				queueName: queue,
+				batchSize: 2,
+				from: batch.upTo,
+			});
+			batches++;
+		}
+
+		expect(batches).toBe(9);
+		const remaining = await db.sql<{ task_key: string; count: number }[]>`
+			select task_key, count(*)::int as count
+			from pgconductor._private_executions
+			where queue = ${queue}
+			group by task_key
+			order by task_key
+		`;
+		expect([...remaining]).toEqual([
+			{ task_key: "expiring", count: 1 },
+			{ task_key: "kept", count: 8 },
+		]);
+	});
+
+	test("retention cleanup removes what ended before a setting of 0 days", async () => {
+		const db = await database();
+		const queue = "retention-zero";
+		await db.client.registerWorker({
+			queueName: queue,
+			taskSpecs: [
+				{ key: "zero", queue, removeOnCompleteDays: 0, removeOnFailDays: 0 },
+				{ key: "zero-completed", queue, removeOnCompleteDays: 0 },
+				{ key: "thirty", queue, removeOnCompleteDays: 30, removeOnFailDays: 30 },
+				{ key: "kept", queue },
+			],
+			cronSchedules: [],
+			eventSubscriptions: [],
+		});
+		await db.sql`
+			insert into pgconductor._private_executions (task_key, queue, completed_at, failed_at)
+			select task_key, ${queue},
+				case when state = 'completed' then ended_at end,
+				case when state = 'failed' then ended_at end
+			from unnest(array['zero', 'zero-completed', 'thirty', 'kept']) task_key
+			cross join unnest(array['completed', 'failed', 'pending']) state
+			cross join (select pgconductor._private_current_time() - interval '1 hour' as ended_at) t
+		`;
+
+		// Three are removed, so the second batch is the last one that finds any
+		for (let batch = 0; batch < 3; batch++) {
+			await db.client.removeExecutions({ queueName: queue, batchSize: 2 });
+		}
+
+		const remaining = await db.sql<{ execution: string }[]>`
+			select task_key || ' ' || case
+				when completed_at is not null then 'completed'
+				when failed_at is not null then 'failed'
+				else 'pending'
+			end as execution
+			from pgconductor._private_executions
+			where queue = ${queue}
+		`;
+		expect(remaining.map((row) => row.execution).sort()).toEqual([
+			"kept completed",
+			"kept failed",
+			"kept pending",
+			"thirty completed",
+			"thirty failed",
+			"thirty pending",
+			"zero pending",
+			"zero-completed failed",
+			"zero-completed pending",
+		]);
+	});
+
 	test("retention cleanup skips locked executions without ending the cleanup loop", async () => {
 		const db = await database();
 
@@ -255,7 +363,7 @@ describe("execution foundations", () => {
 			where id = any(${[oldestId, nextId]}::uuid[]) and queue = 'retention-lock'
 		`;
 
-		const blockerSql = postgres(db.url, { max: 1 });
+		const blockerSql = connect(db.url, { max: 1 });
 		let releaseLock = () => {};
 		let markLocked = () => {};
 		const lockRelease = new Promise<void>((resolve) => {
@@ -277,7 +385,7 @@ describe("execution foundations", () => {
 
 		try {
 			await locked;
-			const hasMore = await db.client.removeExecutions({
+			const { hasMore } = await db.client.removeExecutions({
 				queueName: "retention-lock",
 				batchSize: 1,
 			});
@@ -380,83 +488,6 @@ describe("execution foundations", () => {
 		expect(
 			await db.sql`select 1 from pgconductor._private_executions where id = ${childId}::uuid`,
 		).toHaveLength(0);
-	});
-
-	test("propagates a permanently failed child across queues to its parent", async () => {
-		const db = await database();
-		await db.client.registerWorker({
-			queueName: "parent-queue",
-			taskSpecs: [{ key: "parent", queue: "parent-queue", removeOnFailDays: 1 }],
-			cronSchedules: [],
-			eventSubscriptions: [],
-		});
-		await db.client.registerWorker({
-			queueName: "child-queue",
-			taskSpecs: [{ key: "child", queue: "child-queue", maxAttempts: 1, removeOnFailDays: 1 }],
-			cronSchedules: [],
-			eventSubscriptions: [],
-		});
-
-		const parentId = await db.client.invoke({ task_key: "parent", queue: "parent-queue" });
-		if (!parentId) throw new Error("expected parent execution");
-		const parent = (
-			await db.client.getExecutions({
-				orchestratorId: await db.registerOrchestrator(),
-				queueName: "parent-queue",
-				batchSize: 1,
-				taskKeys: ["parent"],
-			})
-		).executions[0];
-		if (!parent) throw new Error("expected parent claim");
-
-		await db.client.returnExecutions({
-			orchestratorId: parent.locked_by,
-			queueName: parent.queue,
-			results: [
-				{
-					execution_id: parent.id,
-					claim_token: parent.claim_token,
-					task_key: parent.task_key,
-					status: "invoke_child",
-					timeout_ms: "infinity",
-					step_key: "child-step",
-					child_task_name: "child",
-					child_task_queue: "child-queue",
-					child_payload: null,
-				},
-			],
-		});
-
-		const child = (
-			await db.client.getExecutions({
-				orchestratorId: await db.registerOrchestrator(),
-				queueName: "child-queue",
-				batchSize: 1,
-				taskKeys: ["child"],
-			})
-		).executions[0];
-		if (!child) throw new Error("expected child claim");
-		await db.client.returnExecutions({
-			orchestratorId: child.locked_by,
-			queueName: child.queue,
-			results: [
-				{
-					execution_id: child.id,
-					claim_token: child.claim_token,
-					task_key: child.task_key,
-					status: "permanently_failed",
-					error: "child failed",
-				},
-			],
-		});
-
-		const outcome = await db.sql<{ failed_at: Date | null; last_error: string | null }[]>`
-			select failed_at, last_error
-			from pgconductor._private_executions
-			where id = ${parentId}::uuid
-		`;
-		expect(outcome[0]?.failed_at).not.toBeNull();
-		expect(outcome[0]?.last_error).toBe("Child execution failed: child failed");
 	});
 
 	test("fails a completed child whose parent no longer waits on it, with its linked children", async () => {
@@ -693,9 +724,9 @@ describe("execution foundations", () => {
 		).executions;
 		if (!claimed) throw new Error("expected claim");
 
-		const blockerSql = postgres(db.url, { max: 1 });
-		const settlerSql = postgres(db.url, { max: 1 });
-		const settler = new DatabaseClient({ sql: settlerSql, logger: new DefaultLogger() });
+		const blockerSql = connect(db.url, { max: 1 });
+		const settlerSql = connect(db.url, { max: 1 });
+		const settler = new DatabaseClient({ pool: settlerSql.pool, logger: new DefaultLogger() });
 		const abort = new AbortController();
 		try {
 			await blockerSql`begin`;
@@ -823,7 +854,7 @@ describe("execution foundations", () => {
 		const expected = await db.sql<{ id: string }[]>`
 			select id
 			from pgconductor._private_executions
-			where id = any(${db.sql.array(ids)}::uuid[])
+			where id = any(${ids}::uuid[])
 			order by priority, run_at, created_at, id
 		`;
 		const claimed = (

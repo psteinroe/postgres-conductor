@@ -7,7 +7,7 @@ import { defineTask } from "../../src/task-definition";
 import { TestDatabasePool } from "../fixtures/test-database";
 import type { TestDatabase } from "../fixtures/test-database";
 import { TaskSchemas } from "../../src/schemas";
-import { waitForCondition } from "../test-utils";
+import { waitForCondition, waitForSettled } from "../test-utils";
 
 describe("Basic Task Execution", () => {
 	let pool: TestDatabasePool;
@@ -27,7 +27,8 @@ describe("Basic Task Execution", () => {
 	});
 
 	test("executes a simple task end-to-end", async () => {
-		const db = await pool.child();
+		// Starting the orchestrator installs the schema
+		const db = await pool.child({ installed: false });
 		databases.push(db);
 
 		const taskDefinitions = defineTask({
@@ -38,7 +39,7 @@ describe("Basic Task Execution", () => {
 		const contextFn = vi.fn((s: string) => `Hello ${s}`);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinitions]),
 			context: {
 				contextFn,
@@ -69,14 +70,20 @@ describe("Basic Task Execution", () => {
 
 		const stoppedPromise = orchestrator.stopped;
 
-		await conductor.invoke(
+		const id = await conductor.invoke(
 			{ name: "hello-task" },
 			{
 				name: "World",
 			},
 		);
 
-		await new Promise((r) => setTimeout(r, 2000));
+		await waitForCondition(async () => {
+			const rows = await db.sql`
+				select id from pgconductor._private_executions
+				where id = ${id}::uuid and completed_at is not null
+			`;
+			return rows.length === 1;
+		});
 
 		await orchestrator.stop();
 
@@ -91,7 +98,7 @@ describe("Basic Task Execution", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "flush-task", payload: z.object({}) })]),
 			context: {},
 		});
@@ -130,7 +137,7 @@ describe("Basic Task Execution", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "flush-task", payload: z.object({}) })]),
 			context: {},
 		});
@@ -171,7 +178,7 @@ describe("Basic Task Execution", () => {
 		databases.push(db);
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "flush-task", payload: z.object({}) })]),
 			context: {},
 		});

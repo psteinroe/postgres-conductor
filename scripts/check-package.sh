@@ -32,8 +32,8 @@ cat > package.json <<'EOF'
 { "name": "consumer", "private": true, "type": "module" }
 EOF
 
-# The postgres pgconductor-js depends on: a consumer on another major has its own Sql type
-npm install --no-audit --no-fund "$tarball" @opentelemetry/api typescript@5 @types/node postgres@3 vitest@5 zod
+# The pg pgconductor-js depends on: a consumer on another major has its own Pool type
+npm install --no-audit --no-fund "$tarball" @opentelemetry/api typescript@5 @types/node pg@8 @types/pg@8 vitest@5 zod
 
 if grep -q '"catalog:\|"workspace:' node_modules/pgconductor-js/package.json; then
 	echo "Packed package.json contains unresolved catalog: or workspace: specifiers"

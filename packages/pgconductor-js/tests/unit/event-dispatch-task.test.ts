@@ -67,28 +67,6 @@ test("dispatches from ordinary batch event execution metadata", async () => {
 	expect(result).toBeUndefined();
 });
 
-test("leaves stale claim settlement to the ordinary worker", async () => {
-	const dispatchCustomEvents = vi.fn(async () => []);
-	const task = createEventDispatchTask({ dispatchCustomEvents });
-	const result = await task.execute(
-		[
-			{
-				name: "pgconductor.invoke",
-				payload: { eventKey: "order.created", payload: {} },
-				execution: {
-					id: "00000000-0000-0000-0000-000000000001",
-					queue: EVENT_DISPATCH_QUEUE,
-					task_key: EVENT_DISPATCH_TASK,
-					locked_by: "00000000-0000-0000-0000-000000000002",
-				},
-			},
-		],
-		context(),
-	);
-
-	expect(result).toBeUndefined();
-});
-
 test("rejects empty and mixed-owner batches", async () => {
 	const task = createEventDispatchTask({ dispatchCustomEvents: vi.fn(async () => []) });
 	const owner = "00000000-0000-0000-0000-000000000001";

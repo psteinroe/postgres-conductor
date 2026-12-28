@@ -10,13 +10,14 @@
 // committed. Conformance tests force hand-picked races and check the recording with everystate
 // conform; replay tests take step orders from the models (mutations' counterexamples and
 // -simulate behaviours) and compare the real state with the model's after every step.
-import postgres, { type Sql } from "postgres";
+import { DatabaseError } from "pg";
+import { connect, queryBuilder, type Sql } from "../fixtures/sql";
 import { z } from "zod";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
 import type { EventSubscriptionSpec } from "../../src/database-client";
 import { compileEventFilter } from "../../src/event-trigger-validation";
-import { QueryBuilder, type DispatchedEvent, type ListenSpec } from "../../src/query-builder";
+import { type DispatchedEvent, type ListenSpec } from "../../src/query-builder";
 import { TaskSchemas } from "../../src/schemas";
 import { defineTask } from "../../src/task-definition";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
@@ -117,7 +118,7 @@ describe("formal keys-and-listens", () => {
 
 	async function database(): Promise<TestDatabase> {
 		const db = await pool.child();
-		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 		return db;
 	}
 
@@ -172,7 +173,7 @@ describe("formal keys-and-listens", () => {
 				cronSchedules: [],
 				eventSubscriptions: [],
 			});
-			const observer = postgres(db.url, { max: 1, onnotice: () => {} });
+			const observer = connect(db.url, { max: 1 });
 			const orchestratorId = await db.registerOrchestrator();
 			const senders = new Map<string, Sender>();
 			const ids = new Map<string, string>();
@@ -540,7 +541,7 @@ describe("formal keys-and-listens", () => {
 		async function listenHarness(): Promise<ListenHarness> {
 			const db = await database();
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				tasks: TaskSchemas.fromSchema([defineTask({ name: "chat", payload: z.object({}) })]),
 				context: {},
 			});
@@ -565,7 +566,7 @@ describe("formal keys-and-listens", () => {
 			});
 			const tokens = Object.fromEntries(executions.map((e) => [e.id, e.claim_token]));
 
-			const observer = postgres(db.url, { max: 1, onnotice: () => {} });
+			const observer = connect(db.url, { max: 1 });
 			// A gate before each listen insert: the insert of name n for execution x waits for an
 			// advisory lock the test holds, so the test lets a call put its names one at a time.
 			// Before-insert triggers run before the unique index's conflict check
@@ -582,7 +583,7 @@ describe("formal keys-and-listens", () => {
 					for each row when (new.kind = 'execution_listen')
 					execute function pgconductor._test_listen_gate();
 			`);
-			const control = postgres(db.url, { max: 1, onnotice: () => {} });
+			const control = connect(db.url, { max: 1 });
 			const [controlRow] = await control<{ pid: number }[]>`select pg_backend_pid() as pid`;
 			const controlPid = controlRow?.pid || 0;
 			const closed = new Set<string>();
@@ -646,7 +647,7 @@ describe("formal keys-and-listens", () => {
 						(error: unknown) => {
 							c.settled = true;
 							c.error = error;
-							if (error instanceof postgres.PostgresError && error.code === "PGC02") {
+							if (error instanceof DatabaseError && error.code === "PGC02") {
 								refusedOn[x] = listenError.parse(JSON.parse(error.detail || "{}")).listen;
 							}
 						},
@@ -917,7 +918,7 @@ describe("formal keys-and-listens", () => {
 		async function deliveryHarness(): Promise<Harness<DeliveryState>> {
 			const db = await database();
 			const conductor = Conductor.create({
-				sql: db.sql,
+				pool: db.pool,
 				tasks: TaskSchemas.fromSchema([
 					defineTask({ name: "thread", payload: z.object({}) }),
 					defineTask({ name: "route", payload: z.object({}) }),
@@ -957,8 +958,8 @@ describe("formal keys-and-listens", () => {
 			});
 			const tokens = Object.fromEntries(executions.map((e) => [e.id, e.claim_token]));
 			const dispatcher = await db.registerOrchestrator();
-			const builder = new QueryBuilder(db.sql);
-			const observer = postgres(db.url, { max: 1, onnotice: () => {} });
+			const builder = queryBuilder(db.sql);
+			const observer = connect(db.url, { max: 1 });
 
 			let eventId = "";
 			let claimToken = "";

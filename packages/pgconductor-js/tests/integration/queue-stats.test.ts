@@ -39,7 +39,7 @@ describe("pgconductor.queue_stats", () => {
 		databases.push(db);
 		await db.clock.set(new Date("2024-01-01T12:00:00Z"));
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([workDefinition, boomDefinition, watcherDefinition]),
 			context: {},
 			clock: db.clock,

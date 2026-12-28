@@ -1,6 +1,6 @@
+import type { Pool, QueryResult } from "pg";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { Sql } from "postgres";
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import type { JsonValue } from "../../src/database-client";
@@ -10,7 +10,13 @@ import type { TaskContext } from "../../src/task-context";
 import { TaskSchemas } from "../../src/schemas";
 import { Deferred } from "../../src/lib/deferred";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
-import { connectionError, failStatements, waitForCondition, within } from "../test-utils";
+import {
+	connectionError,
+	failStatements,
+	intercept,
+	waitForCondition,
+	within,
+} from "../test-utils";
 
 let pool: TestDatabasePool;
 const databases: TestDatabase[] = [];
@@ -20,6 +26,7 @@ beforeAll(async () => {
 }, 60000);
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	await Promise.all(databases.map((db) => db.destroy()));
 	databases.length = 0;
 });
@@ -58,7 +65,7 @@ describe("signal draining races the attempt's abort", () => {
 	async function setup(gate: Promise<void>) {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([sessionDefinition]),
 			context: {},
 		});
@@ -128,7 +135,7 @@ describe("signal draining races the attempt's abort", () => {
 test("an attempt that hangs up waits for its running signal handler before the next attempt", async () => {
 	const db = await child();
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([sessionDefinition]),
 		context: {},
 	});
@@ -183,20 +190,15 @@ async function seedStep(db: TestDatabase, id: string): Promise<void> {
 	`;
 }
 
-function delayLoadStep(sql: Sql, key: string, release: Promise<void>, delivered: Deferred<void>) {
-	return new Proxy(sql, {
-		apply(target, thisArg, args) {
-			const query = Reflect.apply(target, thisArg, args);
-			const text = String(args[0]);
-			if (!text.includes("select result from pgconductor._private_steps") || !args.includes(key)) {
-				return query;
-			}
-			return query.then(async (rows: unknown) => {
-				await release;
-				delivered.resolve();
-				return rows;
-			});
-		},
+function delayLoadStep(pool: Pool, key: string, release: Promise<void>, delivered: Deferred<void>) {
+	return intercept(pool, async ({ text, values }, run, giveBack) => {
+		const result = await run();
+		if (text.includes("select result from pgconductor._private_steps") && values?.includes(key)) {
+			giveBack();
+			await release;
+			delivered.resolve();
+		}
+		return result;
 	});
 }
 
@@ -205,7 +207,7 @@ test("a step whose loadStep returns after the attempt timed out does not run its
 	const release = new Deferred<void>();
 	const delivered = new Deferred<void>();
 	const conductor = Conductor.create({
-		sql: delayLoadStep(db.sql, "side-effect", release.promise, delivered),
+		pool: delayLoadStep(db.pool, "side-effect", release.promise, delivered),
 		tasks: TaskSchemas.fromSchema([sessionDefinition]),
 		context: {},
 	});
@@ -249,7 +251,7 @@ test("a step whose loadStep returns after the attempt timed out does not run its
 test("a step whose save is rejected by the claim fence does not continue the handler", async () => {
 	const db = await child();
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([sessionDefinition]),
 		context: {},
 	});
@@ -313,7 +315,7 @@ test.each(Object.keys(outputs))(
 		const db = await child();
 		const definition = defineTask({ name: "session", returns: z.record(z.string(), z.json()) });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			context: {},
 		});
@@ -340,7 +342,7 @@ test("a result Postgres rejects does not hold up the results flushed with it", a
 	const db = await child();
 	const definition = defineTask({ name: "session", payload: z.object({ n: z.number() }) });
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([definition]),
 		context: {},
 	});
@@ -372,7 +374,7 @@ test("a result Postgres rejects does not hold up the results flushed with it", a
 test("an execution whose last attempt never settled fails instead of running again", async () => {
 	const db = await child();
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([sessionDefinition]),
 		context: {},
 	});
@@ -401,7 +403,7 @@ test("cancelling a member of a running batch aborts the batch and releases the o
 	const db = await child();
 	const definition = defineTask({ name: "batch", payload: z.object({ n: z.number() }) });
 	const conductor = Conductor.create({
-		sql: db.sql,
+		pool: db.pool,
 		tasks: TaskSchemas.fromSchema([definition]),
 		context: {},
 	});
@@ -451,7 +453,7 @@ describe("drain()", () => {
 	) {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([sessionDefinition]),
 			context: {},
 		});
@@ -512,12 +514,12 @@ describe("a step callback still running when a sibling ends the attempt", () => 
 	async function setup(
 		handler: (ctx: TaskContext, blocked: () => Promise<string>) => Promise<unknown>,
 		{
-			sql = (s: Sql) => s,
+			wrap = (pool: Pool) => pool,
 			timeoutMs,
 			running = new Deferred<void>(),
 			seeded = false,
 		}: {
-			sql?: (s: Sql) => Sql;
+			wrap?: (pool: Pool) => Pool;
 			timeoutMs?: number;
 			running?: Deferred<void>;
 			/** Claimed with a saved step, so ctx.step() reads its key */
@@ -526,7 +528,7 @@ describe("a step callback still running when a sibling ends the attempt", () => 
 	) {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: sql(db.sql),
+			pool: wrap(db.pool),
 			tasks: TaskSchemas.fromSchema([sessionDefinition]),
 			context: {},
 		});
@@ -571,7 +573,7 @@ describe("a step callback still running when a sibling ends the attempt", () => 
 		const delivered = new Deferred<void>();
 		const { db, id, orchestrator, gate, aborted, steps } = await setup(
 			(ctx, blocked) => Promise.allSettled([ctx.step("sibling", () => "done"), blocked()]),
-			{ sql: (sql) => delayLoadStep(sql, "sibling", release.promise, delivered), seeded: true },
+			{ wrap: (pool) => delayLoadStep(pool, "sibling", release.promise, delivered), seeded: true },
 		);
 		try {
 			const stopped = orchestrator.stop();
@@ -600,7 +602,7 @@ describe("a step callback still running when a sibling ends the attempt", () => 
 		const delivered = new Deferred<void>();
 		const { db, id, orchestrator, gate, steps } = await setup(
 			(ctx, blocked) => Promise.allSettled([ctx.sleep("nap", 60_000), blocked()]),
-			{ running, sql: (sql) => delayLoadStep(sql, "nap", running.promise, delivered) },
+			{ running, wrap: (pool) => delayLoadStep(pool, "nap", running.promise, delivered) },
 		);
 		try {
 			await delivered.promise;
@@ -649,7 +651,7 @@ describe("a step callback still running when a sibling ends the attempt", () => 
 			{
 				timeoutMs: 500,
 				running,
-				sql: (sql) => delayLoadStep(sql, "nap", running.promise, new Deferred<void>()),
+				wrap: (pool) => delayLoadStep(pool, "nap", running.promise, new Deferred<void>()),
 			},
 		);
 		try {
@@ -668,21 +670,18 @@ describe("stop() while a handler runs a step", () => {
 	// `ack` replaces the response of every signal acknowledgement
 	async function setup({
 		signal,
-		ack = (query) => query,
+		ack = (run) => run(),
 		onInput,
 	}: {
 		signal: boolean;
-		ack?: (query: Promise<unknown>) => Promise<unknown>;
+		ack?: (run: () => Promise<QueryResult>) => Promise<QueryResult>;
 		onInput?: (signal: AbortSignal) => Promise<void>;
 	}) {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: new Proxy(db.sql, {
-				apply(target, thisArg, args) {
-					const query = Reflect.apply(target, thisArg, args);
-					return String(args[0]).includes(ackStatement) ? ack(query) : query;
-				},
-			}),
+			pool: intercept(db.pool, ({ text, values }, run, giveBack) =>
+				values && text.includes(ackStatement) ? ack(() => run().finally(giveBack)) : run(),
+			),
 			tasks: TaskSchemas.fromSchema([sessionDefinition]),
 			context: {},
 		});
@@ -740,7 +739,7 @@ describe("stop() while a handler runs a step", () => {
 		const release = new Deferred<void>();
 		const { db, id, orchestrator, gate, delivered } = await setup({
 			signal: true,
-			ack: (query) => query.then(async (rows) => (await release.promise, rows)),
+			ack: (run) => run().then(async (result) => (await release.promise, result)),
 		});
 		try {
 			gate.resolve();
@@ -760,7 +759,7 @@ describe("stop() while a handler runs a step", () => {
 		const release = new Deferred<void>();
 		const { db, id, orchestrator, gate, delivered, finished } = await setup({
 			signal: true,
-			ack: (query) => query.then(async (rows) => (await release.promise, rows)),
+			ack: (run) => run().then(async (result) => (await release.promise, result)),
 		});
 		try {
 			const stopped = orchestrator.stop();
@@ -820,7 +819,7 @@ test("stop() interrupts a worker registration that keeps retrying", async () => 
 	const db = await child();
 	let attempts = 0;
 	const conductor = Conductor.create({
-		sql: failStatements(db.sql, "pgconductor._private_register_worker(", () => {
+		pool: failStatements(db.pool, "pgconductor._private_register_worker(", () => {
 			attempts++;
 			return connectionError("ECONNREFUSED");
 		}),
@@ -841,12 +840,12 @@ describe("flush", () => {
 	const definition = defineTask({ name: "flush", payload: z.object({ n: z.number() }) });
 
 	async function setup(
-		sql: (sql: Sql) => Sql,
+		wrap: (pool: Pool) => Pool,
 		worker: { concurrency: number; flushIntervalMs: number },
 	) {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: sql(db.sql),
+			pool: wrap(db.pool),
 			tasks: TaskSchemas.fromSchema([definition]),
 			context: {},
 		});
@@ -868,7 +867,7 @@ describe("flush", () => {
 	}
 
 	test("stop() waits for an earlier flush still in flight", async () => {
-		const t = await setup((sql) => sql, { concurrency: 2, flushIntervalMs: 10 });
+		const t = await setup((pool) => pool, { concurrency: 2, flushIntervalMs: 10 });
 		const flushA = new Deferred<void>();
 		let flushes = 0;
 		let flushADone = false;
@@ -917,8 +916,8 @@ describe("flush", () => {
 	test("a completed result survives a transient failure of the final flush", async () => {
 		let failed = false;
 		const t = await setup(
-			(sql) =>
-				failStatements(sql, "from (select count(*) as writes from writes) w", () => {
+			(pool) =>
+				failStatements(pool, "from (select count(*) as writes from writes) w", () => {
 					if (failed) return null;
 					failed = true;
 					return connectionError();
@@ -948,7 +947,7 @@ describe("orchestrator cleanup", () => {
 		const db = await child();
 		let attempts = 0;
 		const conductor = Conductor.create({
-			sql: failStatements(db.sql, "_private_remove_orchestrators(p_id", () => {
+			pool: failStatements(db.pool, "_private_remove_orchestrators(p_id", () => {
 				attempts++;
 				return fail();
 			}),
@@ -963,6 +962,9 @@ describe("orchestrator cleanup", () => {
 	test("stop() finishes when the database stays unreachable", async () => {
 		const { orchestrator, attempts } = await setup(() => connectionError("ECONNREFUSED"));
 		await orchestrator.start();
+		// Cleanup gives up after 10 seconds; here after one
+		const timeout = AbortSignal.timeout.bind(AbortSignal);
+		vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => timeout(Math.min(ms, 1000)));
 		expect(await within(orchestrator.stop(), 20_000)).toBe("done");
 		expect(attempts()).toBeGreaterThan(1);
 	});

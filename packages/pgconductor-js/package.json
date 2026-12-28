@@ -55,7 +55,7 @@
 		"test": "vitest run",
 		"test:unit": "vitest run --project unit",
 		"test:integration": "vitest run --project integration",
-		"typecheck": "tsc --noEmit",
+		"typecheck": "tsrs --noEmit",
 		"perf": "tsx perf/run.ts"
 	},
 	"devDependencies": {
@@ -65,6 +65,7 @@
 		"@types/node": "catalog:",
 		"everystate": "catalog:",
 		"expect-type": "catalog:",
+		"tsrs": "catalog:",
 		"tsx": "catalog:",
 		"typescript": "catalog:",
 		"vite": "catalog:",
@@ -77,6 +78,7 @@
 	"dependencies": {
 		"@standard-schema/spec": "^1.0.0",
 		"cron-parser": "^5.4.0",
-		"postgres": "^3.4.7"
+		"@types/pg": "^8.23.1",
+		"pg": "^8.23.0"
 	}
 }

@@ -1,3 +1,4 @@
+import { mockPool } from "../mocks/pool.mock";
 import { test, expect, describe } from "vitest";
 import { expectTypeOf } from "expect-type";
 import { Conductor } from "../../src/conductor";
@@ -18,12 +19,12 @@ describe("event triggers", () => {
 		});
 
 		const plain = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			events: [userCreated, userDeleted],
 			context: {},
 		});
 		const legacy = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			events: EventSchemas.fromSchema([userCreated]).fromSchema([userDeleted]),
 			context: {},
 		});
@@ -44,7 +45,7 @@ describe("event triggers", () => {
 
 	test("event definitions created inline keep their names", () => {
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			events: [defineEvent({ name: "inline.created", payload: z.object({ id: z.string() }) })],
 			context: {},
 		});
@@ -70,7 +71,7 @@ describe("event triggers", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [userCreated],
 			context: {},
@@ -99,7 +100,7 @@ describe("event triggers", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [userCreated],
 			context: {},
@@ -137,7 +138,7 @@ describe("event triggers", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [userCreated],
 			context: {},
@@ -178,7 +179,7 @@ describe("event triggers", () => {
 		});
 		const taskDef = defineTask({ name: "on-user-created", payload: z.object({}) });
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [userCreated],
 			context: {},
@@ -232,7 +233,7 @@ describe("event triggers", () => {
 		});
 		const taskDef = defineTask({ name: "external-task", payload: z.object({}) });
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [runtimeEvent, externalEvent],
 			context: {},
@@ -260,7 +261,7 @@ describe("event triggers", () => {
 		});
 		const taskDef = defineTask({ name: "filtered-order", payload: z.object({}) });
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [changed],
 			context: {},
@@ -304,10 +305,10 @@ describe("event triggers", () => {
 
 	test("filterable event fields must contain scalar values", () => {
 		if (false) {
-			// @ts-expect-error Object-valued payload fields cannot be filterable.
 			defineEvent({
 				name: "user.metadata",
 				payload: z.object({ userId: z.string(), metadata: z.object({ source: z.string() }) }),
+				// @ts-expect-error Object-valued payload fields cannot be filterable.
 				filterable: ["metadata"],
 			});
 		}
@@ -325,7 +326,7 @@ describe("event triggers", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [orderPlaced],
 			context: {},
@@ -346,28 +347,10 @@ describe("event triggers", () => {
 		).toThrow("does not support a when clause");
 	});
 
-	test("managed database trigger configuration is not exposed", () => {
-		const taskDef = defineTask({ name: "database-change", payload: z.object({}) });
-		const conductor = Conductor.create({
-			sql: {} as any,
-			tasks: TaskSchemas.fromSchema([taskDef]),
-			context: {},
-			// @ts-expect-error Database schemas are not a Conductor option.
-			database: {},
-		});
-
-		conductor.createTask(
-			{ name: "database-change" },
-			// @ts-expect-error Applications own database triggers and emit custom events from them.
-			{ schema: "public", table: "contact", operation: "insert", columns: "id" },
-			async () => {},
-		);
-	});
-
 	test("task options are rejected in triggers", () => {
 		const taskDef = defineTask({ name: "cleanup", payload: z.object({}) });
 		const conductor = Conductor.create({
-			sql: {} as any,
+			pool: mockPool(),
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});

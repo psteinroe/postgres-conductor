@@ -425,24 +425,26 @@ export class Orchestrator {
 
 	/**
 	 * Send a heartbeat. One that is not answered within `spareAfterMs` is sent again on a new connection.
-	 * If only that one is answered, the database works and the old connection is dead (its peer is gone
-	 * without a reset, as after a failover), and so are likely those of the pool, whose statements
-	 * would wait about 15 minutes: both are replaced. A database or a process that was only paused
-	 * finds the answer to the first one waiting, and statements waiting on locks do not delay
-	 * heartbeats, so none of these replaces anything.
-	 *
-	 * Not with a pool passed in, which is not ours to replace: heartbeats would only keep an
-	 * orchestrator live whose workers hang, instead of letting others recover its executions.
+	 * If only that one is answered, the database works and the old connection is silent: its peer is
+	 * gone without a word, as after a failover. So are likely those of the pool, whose statements would
+	 * wait about 15 minutes; the ones nothing arrived on since the heartbeat was sent are closed. A
+	 * database or a process that was only paused finds the answer to the first one waiting, and
+	 * statements waiting on locks do not delay heartbeats, so none of these closes anything.
 	 */
 	private async sendHeartbeat(deadline: AbortSignal, spareAfterMs: number) {
 		const args = { orchestratorId: this.orchestratorId };
+		const sentAt = performance.now();
 		const current = this.heartbeatDb;
 		const first = current.orchestratorHeartbeat(args, { deadline });
-		if (!this.db.replacesConnections) return first;
-
 		const settled = new AbortController();
-		const settle = () => settled.abort();
-		first.then(settle, settle);
+		let answered = false;
+		first.then(
+			() => {
+				answered = true;
+				settled.abort();
+			},
+			() => settled.abort(),
+		);
 		await waitFor(spareAfterMs, { signal: settled.signal });
 		if (settled.signal.aborted) return first;
 
@@ -458,11 +460,11 @@ export class Orchestrator {
 					.then((heartbeat) => ({ heartbeat, db: spare })),
 			]);
 			if (db === spare) await waitFor(LAST_CHANCE_MS, { signal: settled.signal });
-			if (db === spare && !settled.signal.aborted) {
-				this.logger.warn("Connections stopped answering, replacing them");
+			if (db === spare && !answered) {
+				this.logger.warn("Connections stopped answering, closing them");
 				this._heartbeatDb = spare;
 				unused = current;
-				this.db.replaceConnections();
+				this.db.closeSilentConnections(sentAt);
 			}
 			return heartbeat;
 		} catch {

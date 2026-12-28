@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
-import postgres from "postgres";
+import { connect, type Sql } from "../fixtures/sql";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { DatabaseClient, type EventSubscriptionSpec } from "../../src/database-client";
@@ -43,7 +43,7 @@ describe("event pipeline", () => {
 	async function database(): Promise<TestDatabase> {
 		const db = await pool.child();
 		databases.push(db);
-		await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+		await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 		return db;
 	}
 
@@ -196,7 +196,7 @@ describe("event pipeline", () => {
 		const singleDefinition = defineTask({ name: "pipeline.direct-single", payload });
 		const batchDefinition = defineTask({ name: "pipeline.direct-batch", payload });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([singleDefinition, batchDefinition]),
 			context: {},
 		});
@@ -247,35 +247,10 @@ describe("event pipeline", () => {
 		]);
 	});
 
-	test("stores the event only in its durable dispatch execution", async () => {
-		const db = await database();
-		const eventId = await db.client.emitEvent({
-			eventKey: "pipeline.persisted",
-			payload: { value: "ready" },
-		});
-		const [source] = await db.sql<
-			{ id: string; queue: string; task_key: string; payload: Record<string, unknown> }[]
-		>`
-			select id, queue, task_key, payload
-			from pgconductor._private_executions
-			where id = ${eventId}::uuid and queue = ${INTERNAL_QUEUE}
-		`;
-		expect(source).toEqual({
-			id: eventId,
-			queue: INTERNAL_QUEUE,
-			task_key: DISPATCH_TASK,
-			payload: { eventKey: "pipeline.persisted", payload: { value: "ready" } },
-		});
-		const [schema] = await db.sql<{ event_table: string | null }[]>`
-			select to_regclass('pgconductor._private_custom_events')::text as event_table
-		`;
-		expect(schema?.event_table).toBeNull();
-	});
-
 	test("a retried emit returns the event it already stored", async () => {
 		const db = await database();
 		const client = new DatabaseClient({
-			sql: loseFirstResponse(db.sql, "emit_event"),
+			pool: loseFirstResponse(db.pool, "emit_event"),
 			logger: new DefaultLogger(),
 		});
 		const eventId = await client.emitEvent(
@@ -339,8 +314,8 @@ describe("event pipeline", () => {
 
 	test("concurrent emits with the same dedupe key store one event", async () => {
 		const db = await database();
-		const firstSql = postgres(db.url, { max: 1 });
-		const secondSql = postgres(db.url, { max: 1 });
+		const firstSql = connect(db.url, { max: 1 });
+		const secondSql = connect(db.url, { max: 1 });
 		let releaseFirst = () => {};
 		let markFirstInserted = () => {};
 		const release = new Promise<void>((resolve) => {
@@ -349,7 +324,7 @@ describe("event pipeline", () => {
 		const firstInserted = new Promise<void>((resolve) => {
 			markFirstInserted = resolve;
 		});
-		const emit = (sql: postgres.Sql) => sql<{ id: string }[]>`
+		const emit = (sql: Sql) => sql<{ id: string }[]>`
 			select pgconductor.emit_event(
 				'pipeline.raced', '{}'::jsonb, p_dedupe_key := 'delivery-1'
 			) as id
@@ -386,7 +361,7 @@ describe("event pipeline", () => {
 			payload: z.object({ value: z.string() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "pipeline.redelivered-listener", payload: z.object({}) }),
 				defineTask({ name: "pipeline.redelivered-waiter" }),
@@ -453,7 +428,7 @@ describe("event pipeline", () => {
 		const db = await database();
 		const event = defineEvent({ name: "pipeline.retried-emit", payload: z.object({}) });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "pipeline.retried-emitter" })]),
 			events: [event],
 			context: {},
@@ -495,7 +470,7 @@ describe("event pipeline", () => {
 		const db = await database();
 		const event = defineEvent({ name: "pipeline.remembered", payload: z.object({}) });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			events: [event],
 			context: {},
 		});
@@ -536,7 +511,7 @@ describe("event pipeline", () => {
 		const eventId = await db.client.emitEvent({ eventKey: "pipeline.catalog", payload: {} });
 
 		const withoutEvents = Orchestrator.create({
-			conductor: Conductor.create({ sql: db.sql, context: {} }),
+			conductor: Conductor.create({ pool: db.pool, context: {} }),
 		});
 		expect(withoutEvents.info.workerCount).toBe(0);
 		await withoutEvents.drain();
@@ -548,7 +523,7 @@ describe("event pipeline", () => {
 		const event = defineEvent({ name: "pipeline.catalog", payload: z.object({}) });
 		const definition = defineTask({ name: "pipeline.catalog", payload: z.object({}) });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			events: [event],
 			context: {},
@@ -617,7 +592,7 @@ describe("event pipeline", () => {
 			payload: z.object({ value: z.string().trim() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			events: [event],
 			context: {},
 		});
@@ -651,7 +626,7 @@ describe("event pipeline", () => {
 			payload: z.object({ value: z.string() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "pipeline.context-emitter" })]),
 			events: [event],
 			context: {},
@@ -686,8 +661,8 @@ describe("event pipeline", () => {
 
 	test("does not serialize same-key emitters for caller transaction lifetimes", async () => {
 		const db = await database();
-		const firstSql = postgres(db.url, { max: 1 });
-		const secondSql = postgres(db.url, { max: 1 });
+		const firstSql = connect(db.url, { max: 1 });
+		const secondSql = connect(db.url, { max: 1 });
 		let releaseFirst = () => {};
 		let markFirstInserted = () => {};
 		const release = new Promise<void>((resolve) => {
@@ -740,7 +715,7 @@ describe("event pipeline", () => {
 		const nullDefinition = defineTask({ name: "pipeline.null", payload: z.object({}) });
 		const allDefinition = defineTask({ name: "pipeline.all", payload: z.object({}) });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([filteredDefinition, nullDefinition, allDefinition]),
 			events: [event],
 			context: {},
@@ -1068,10 +1043,10 @@ describe("event pipeline", () => {
 			before insert on pgconductor._private_executions
 			for each row execute function public.slow_event_destination()
 		`;
-		const firstSql = postgres(db.url, { max: 1 });
-		const secondSql = postgres(db.url, { max: 1 });
-		const firstClient = new DatabaseClient({ sql: firstSql, logger: new DefaultLogger() });
-		const secondClient = new DatabaseClient({ sql: secondSql, logger: new DefaultLogger() });
+		const firstSql = connect(db.url, { max: 1 });
+		const secondSql = connect(db.url, { max: 1 });
+		const firstClient = new DatabaseClient({ pool: firstSql.pool, logger: new DefaultLogger() });
+		const secondClient = new DatabaseClient({ pool: secondSql.pool, logger: new DefaultLogger() });
 		try {
 			const first = firstClient.dispatchCustomEvents({
 				eventIds: [eventId],
@@ -1191,9 +1166,9 @@ describe("event pipeline", () => {
 		await registerSubscriptions(db, [{ taskKey: "pipeline.fenced", eventKey: "pipeline.fenced" }]);
 		const eventId = await db.client.emitEvent({ eventKey: "pipeline.fenced", payload: {} });
 		const owner = await claimEvent(db, eventId);
-		const recoverySql = postgres(db.url, { max: 1 });
-		const dispatchSql = postgres(db.url, { max: 1 });
-		const client = new DatabaseClient({ sql: dispatchSql, logger: new DefaultLogger() });
+		const recoverySql = connect(db.url, { max: 1 });
+		const dispatchSql = connect(db.url, { max: 1 });
+		const client = new DatabaseClient({ pool: dispatchSql.pool, logger: new DefaultLogger() });
 		let dispatch: Promise<string[]> | undefined;
 		try {
 			await recoverySql.begin(async (transaction) => {
@@ -1260,9 +1235,9 @@ describe("event pipeline", () => {
 			payload: { id: 1 },
 		});
 		const owner = await claimEvent(db, eventId);
-		const blockerSql = postgres(db.url, { max: 1 });
-		const dispatchSql = postgres(db.url, { max: 1 });
-		const client = new DatabaseClient({ sql: dispatchSql, logger: new DefaultLogger() });
+		const blockerSql = connect(db.url, { max: 1 });
+		const dispatchSql = connect(db.url, { max: 1 });
+		const client = new DatabaseClient({ pool: dispatchSql.pool, logger: new DefaultLogger() });
 		let dispatch: Promise<string[]> | undefined;
 		try {
 			await blockerSql.begin(async (transaction) => {
@@ -1376,9 +1351,9 @@ describe("event pipeline", () => {
 
 	test("serializes queue-scoped subscription replacement", async () => {
 		const db = await database();
-		const blockerSql = postgres(db.url, { max: 1 });
-		const registrationSql = postgres(db.url, { max: 1 });
-		const client = new DatabaseClient({ sql: registrationSql, logger: new DefaultLogger() });
+		const blockerSql = connect(db.url, { max: 1 });
+		const registrationSql = connect(db.url, { max: 1 });
+		const client = new DatabaseClient({ pool: registrationSql.pool, logger: new DefaultLogger() });
 		let registration: Promise<string[]> | undefined;
 		try {
 			await blockerSql.begin(async (transaction) => {
@@ -1421,10 +1396,10 @@ describe("event pipeline", () => {
 		const db = await database();
 		await registerSubscriptions(db, [{ taskKey: "pipeline.once", eventKey: "pipeline.once" }]);
 		const eventId = await db.client.emitEvent({ eventKey: "pipeline.once", payload: {} });
-		const sql = postgres(db.url, { max: 2 });
+		const sql = connect(db.url, { max: 2 });
 		const clients = [
-			new DatabaseClient({ sql, logger: new DefaultLogger() }),
-			new DatabaseClient({ sql, logger: new DefaultLogger() }),
+			new DatabaseClient({ pool: sql.pool, logger: new DefaultLogger() }),
+			new DatabaseClient({ pool: sql.pool, logger: new DefaultLogger() }),
 		];
 		try {
 			const owners = [await db.registerOrchestrator(), await db.registerOrchestrator()];
@@ -1461,7 +1436,7 @@ describe("event pipeline", () => {
 			payload: z.object({}),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([sourceDefinition, destinationDefinition]),
 			events: [event],
 			context: {},
@@ -1518,7 +1493,7 @@ describe("event pipeline", () => {
 
 	test("rejects the reserved internal queue", async () => {
 		const db = await database();
-		const conductor = Conductor.create({ sql: db.sql, context: {} });
+		const conductor = Conductor.create({ pool: db.pool, context: {} });
 		expect(() => conductor.createWorker({ queue: INTERNAL_QUEUE, tasks: [] as never })).toThrow(
 			/reserved for internal use/,
 		);

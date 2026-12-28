@@ -37,7 +37,7 @@ Timeouts cannot stop overlapping queries; limiting how many reports run at once 
 
 ```typescript
 const data = await ctx.step("fetch", () => fetchFromApi(event.payload.url));
-await ctx.step("save", () => sql.begin((tx) => saveAll(tx, data)));
+await ctx.step("save", () => saveAll(pool, data)); // one transaction
 ```
 
 **Drop replication slots that are no longer used.** An inactive slot holds the horizon back until it is dropped.
@@ -54,6 +54,8 @@ alter table pgconductor.executions_default_c21f969b
 ```
 
 The settings stay on the partition until the queue is dropped.
+
+Workers do not wait for autovacuum when a burst arrives in a small queue. Postgres would keep using query plans made for the small table, which read all of it for every claim, until autovacuum analyzes it. A worker that finds its queue's partition at twice the size of the last vacuum or analyze (and at least 4 MB) runs `analyze` on it at once, next to its claims, unless autovacuum is already at work there. This needs a database role that owns the tables, like the one that installed the schema; with another role, the queue catches up when autovacuum runs.
 
 ## Monitoring
 

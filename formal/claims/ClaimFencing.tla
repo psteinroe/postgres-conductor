@@ -38,6 +38,7 @@ CONSTANTS
   MaxTokens,      \* claim tokens the actions range over; TypeOK fails if claims make more
   UseClaimToken,  \* TRUE: settlement and saveStep also match claim_token (the code)
   UseOwnerLock,   \* TRUE: a claim locks its owner row for key share (the code)
+  GateOrphans,    \* TRUE: rows to release are work a claim locks its owner row for (the code)
   FreshRelease,   \* TRUE: recovery releases in a second statement with a new snapshot (the code)
   UseHeld,        \* TRUE: a claim releases rows of its orchestrator its worker does not hold (the code)
   UseGeneration,  \* TRUE: it releases only rows claimed by an earlier claim statement (the code)
@@ -119,17 +120,25 @@ Claiming(o) == \E i \in 1..Len(srv[o]) : srv[o][i].live
 \* Worker.claim() sends getExecutions, one claim statement at a time, with held =
 \* { ids: this.held.keys(), generation: ++this.claimGeneration }; a worker whose one slot is
 \* busy still polls (batch size 0), which releases orphans but claims nothing. The statement
-\* starts with claim_clock: select ... from _private_orchestrators where id = o for key share. A
-\* delete in progress holds the row until its transaction commits (Release), so the claim waits
+\* starts with claim_clock: select ... from _private_orchestrators where id = o for key share, if
+\* its snapshot has something to claim or release (Work). Without any it takes no lock and writes
+\* nothing, a step that changes nothing and is left out. A statement delayed until after the
+\* worker gave up on it (LateClaims) takes its snapshot later, so it may be sent without work and
+\* find some when it runs: while a fault is left, the guard is only that an execution is pending.
+\* A delete in progress holds the row until its transaction commits (Release), so the claim waits
 \* (not enabled); a row that is gone selects nothing and the statement claims and releases
 \* nothing, a step that changes nothing and is left out. Without the lock (mutation) the claim
 \* only reads the row, sees one whose delete has not committed, and recovery does not wait.
 \* The generation is kept as the order of srv[o]: a new statement is newer than every one in
 \* flight, and no row has a newer generation yet.
-\* (Reduction: workers stop polling once every execution completed.)
+Work(o) ==
+  \/ ~(\E a \in attempts : a.o = o /\ a.ph = "run") /\ \E e \in Execs : Available(e)
+  \/ GateOrphans /\ UseHeld /\ \E e \in Execs : lockedBy[e] = o /\ held[o][e] = 0
+
 ClaimStart(o) ==
   /\ o \in alive /\ ~Claiming(o)
-  /\ \E e \in Execs : status[e] = "pending"
+  /\ \/ Work(o)
+     \/ LateClaims /\ faults < MaxFaults /\ \E e \in Execs : status[e] = "pending"
   /\ IF UseOwnerLock THEN o \in registered /\ rmPhase[o] /= "deleted"
                      ELSE o \in registered \/ rmPhase[o] = "deleted"
   /\ srv' = [srv EXCEPT ![o] = Append(@, [held |-> {e \in Execs : held[o][e] /= 0},

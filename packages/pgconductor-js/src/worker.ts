@@ -15,6 +15,7 @@ import { Deferred } from "./lib/deferred.js";
 import { BatchingAsyncQueue } from "./lib/batching-async-queue.js";
 import { MAX_SLOT_RETRIES, nextCronOccurrence } from "./lib/cron.js";
 import { Clock } from "./lib/clock.js";
+import { LimitWakes } from "./lib/limit-wakes.js";
 import { WindowChecker } from "./lib/window-checker.js";
 import {
 	TaskContext,
@@ -30,6 +31,7 @@ import { coerceError } from "./lib/coerce-error.js";
 import { TypedAbortController } from "./lib/typed-abort-controller.js";
 import { Telemetry } from "./telemetry.js";
 import { noop } from "./lib/noop.js";
+import { StatisticsRefresher } from "./lib/statistics-refresher.js";
 import type { Middleware, MiddlewareResult } from "./middleware.js";
 import { SignalInbox } from "./signal-inbox.js";
 import { isPermanentError } from "./permanent-error.js";
@@ -39,6 +41,7 @@ import { parseSchema } from "./lib/validate-schema.js";
  * The configuration options for the Worker.
  */
 export type WorkerConfig = {
+	/** Executions (or batches) run at once; defaults to 1 */
 	concurrency: number;
 	/** Results settled per statement while claims find a backlog; defaults to `concurrency`, at least 10 */
 	flushBatchSize: number;
@@ -67,9 +70,20 @@ export const DEFAULT_WORKER_CONFIG: Omit<
 // How long the final flush retries settling results the worker still holds
 const FINAL_FLUSH_TIMEOUT_MS = 10_000;
 
+// Buffered results flush once none arrived for this long, or for a tenth of flushIntervalMs if that is
+// longer: the next one is likely as far away, so waiting for it saves few statements. Above the gap
+// between results of short handlers on one slot, claim included, so those still fill batches.
+const MIN_FLUSH_QUIET_MS = 200;
+
 // How long a worker finds and hears of no work before it polls every idlePollIntervalMs. Shorter, and
 // work that alternates between two processes would wait for the long interval at every hop.
 const IDLE_AFTER_MS = 30_000;
+
+// Bounds the default size of a claim or settlement when every task is batched
+const MAX_BATCHED_STATEMENT_SIZE = 100;
+
+// program_limit_exceeded: the claimed payloads and signals do not fit in one jsonb value (256 MB)
+const PROGRAM_LIMIT_EXCEEDED = "54000";
 
 function taskEventFor(execution: Execution): { name: string; payload?: unknown; id?: string } {
 	if (execution.cron_expression) {
@@ -141,8 +155,13 @@ export class Worker<
 
 	private readonly tasks: Map<string, AnyTask>;
 
-	private readonly fetchBatchSize: number;
+	// Null without an explicit setting
+	private readonly fetchBatchSize: number | null;
 	private readonly concurrency: number;
+	// Size of the smallest batch when every task is batched, otherwise 1
+	private readonly smallestBatch: number;
+	// Default size of a claim or settlement: what the slots run, bounded for batches
+	private readonly statementSize: number;
 	private readonly flushBatchSize: number;
 	private readonly flushIntervalMs: number;
 	private readonly pollIntervalMs: number;
@@ -162,6 +181,8 @@ export class Worker<
 	// Counts the settlements of held executions, and wakes a drain waiting for one
 	private settlements = 0;
 	private settlementWaiter: Deferred<void> | null = null;
+	// Set while a worker that has a task with a concurrency limit runs, except for a drain
+	private limitWakes: LimitWakes | null = null;
 	// Flushes buffered results at once; set while the pipeline runs
 	private flushNow: () => void = noop;
 	// Set while the last claim came back short: no backlog, so results settle as they arrive
@@ -200,8 +221,15 @@ export class Worker<
 		this.pollIntervalMs = fullConfig.pollIntervalMs;
 		this.idlePollIntervalMs = Math.max(config.idlePollIntervalMs || 0, this.pollIntervalMs);
 		this.flushIntervalMs = fullConfig.flushIntervalMs;
-		this.fetchBatchSize = config.fetchBatchSize || fullConfig.concurrency;
-		this.flushBatchSize = config.flushBatchSize || Math.max(fullConfig.concurrency, 10);
+		this.smallestBatch = Math.min(
+			...(tasks.length ? tasks : [null]).map((t) => t?.batch?.size || 1),
+		);
+		this.statementSize = Math.max(
+			this.concurrency,
+			Math.min(this.concurrency * this.smallestBatch, MAX_BATCHED_STATEMENT_SIZE),
+		);
+		this.fetchBatchSize = config.fetchBatchSize || null;
+		this.flushBatchSize = config.flushBatchSize || Math.max(this.statementSize, 10);
 		this.clock = new Clock({
 			sampleDatabaseTime: (signal) => this.db.getDatabaseTime({ signal }),
 			logger: this.logger,
@@ -296,8 +324,12 @@ export class Worker<
 			}
 		}
 
-		const queue = new BatchingAsyncQueue<Execution>(this.fetchBatchSize * 2, batchConfigs);
-		const fetching = this.fetchExecutions(queue, { runOnce });
+		const queue = new BatchingAsyncQueue<Execution>(
+			(this.fetchBatchSize || this.statementSize) * 2,
+			batchConfigs,
+		);
+		const pipelineEnded = new AbortController();
+		const fetching = this.fetchExecutions(queue, { runOnce, pipelineEnded: pipelineEnded.signal });
 		void (async () => {
 			let failure: unknown = null;
 			try {
@@ -307,7 +339,9 @@ export class Worker<
 				failure = error;
 			} finally {
 				queue.close();
-				// Ends the polling of running executions that a drain keeps up after its last claim
+				// Ends the polling of running executions that a drain keeps up after its last claim, and
+				// that a stop keeps up while handlers run
+				pipelineEnded.abort();
 				abortController.abort();
 				await fetching;
 				this.resetLifecycle();
@@ -429,7 +463,7 @@ export class Worker<
 	// --- Stage 1: Fetch executions from database ---
 	private async fetchExecutions(
 		queue: BatchingAsyncQueue<Execution>,
-		{ runOnce = false }: { runOnce?: boolean },
+		{ runOnce, pipelineEnded }: { runOnce: boolean; pipelineEnded: AbortSignal },
 	) {
 		assert.ok(this.orchestratorId, "orchestratorId must be set when starting the pipeline");
 
@@ -462,10 +496,17 @@ export class Worker<
 			this.held.size === 0 &&
 			Date.now() - quietSince >= IDLE_AFTER_MS;
 
+		const statistics = new StatisticsRefresher(this.db, this.signal);
+
 		// When the last claim statement went out; every claim also polls the running executions
 		let lastPollAt = 0;
 		// Claim executions, abort cancelled running ones and hand new signals to their handlers
-		const claim = async (batchSize: number, taskKeys: string[], dueWithinMs?: number) => {
+		const claim = async (
+			batchSize: number,
+			taskKeys: string[],
+			dueWithinMs?: number,
+			deadline?: AbortSignal,
+		) => {
 			lastPollAt = Date.now();
 			const running = [...this._running].map(([id, { claimToken, inbox }]) => ({
 				execution_id: id,
@@ -473,25 +514,40 @@ export class Worker<
 				after_seq: inbox ? inbox.afterSeq : null,
 			}));
 			if (batchSize === 0 && running.length === 0) return { executions: [] };
-			const { executions, signals, cancelled, due_in_ms } = await this.db.getExecutions({
-				orchestratorId,
-				queueName: this.queueName,
-				batchSize,
-				taskKeys,
-				running,
-				held: { ids: [...this.held.keys()], generation: ++this.claimGeneration },
-				dueWithinMs,
-			});
+			const claimed = await this.db.getExecutions(
+				{
+					orchestratorId,
+					queueName: this.queueName,
+					batchSize,
+					taskKeys,
+					running,
+					held: { ids: [...this.held.keys()], generation: ++this.claimGeneration },
+					dueWithinMs,
+				},
+				{ deadline },
+			);
+			statistics.afterClaim(claimed, batchSize);
+			const { executions, signals, cancelled, due_in_ms } = claimed;
 			if (executions.length > 0) quietSince = Date.now();
 			for (const id of cancelled) this._running.get(id)?.controller.abort({ reason: "cancelled" });
-			for (const stored of signals) this._running.get(stored.execution_id)?.inbox?.push(stored);
+			// A stopping worker starts no more signal handlers: the signals stay undelivered
+			if (!this.signal.aborted) {
+				for (const stored of signals) this._running.get(stored.execution_id)?.inbox?.push(stored);
+			}
 			for (const exec of executions) this.held.set(exec.id, exec.claim_token);
 			return { executions, wakeAt: due_in_ms === undefined ? null : Date.now() + due_in_ms };
 		};
 
+		// A drain waits for any settlement anyway
+		const limits = runOnce ? null : LimitWakes.create(allTasks, this.pollIntervalMs);
+		this.limitWakes = limits;
+
+		// Lowered while claims are too large for Postgres to return
+		let claimLimit = Number.POSITIVE_INFINITY;
 		// A drain stops claiming once a claim finds nothing, but keeps polling running executions
 		let intake = true;
 		while (!this.signal.aborted) {
+			let requested = 0;
 			try {
 				if (!intake) {
 					await claim(0, []);
@@ -520,13 +576,37 @@ export class Worker<
 					.filter(({ window }) => !window || window.isWithinWindow(now))
 					.map(({ name }) => name);
 
+				// With every task full (the daily maintenance task aside), a claim before the next poll
+				// finds nothing until a result settles
+				if (limits?.allFull(taskKeys.filter((key) => key !== MAINTENANCE_TASK_NAME))) {
+					const untilPoll = lastPollAt + this.pollIntervalMs - Date.now();
+					if (untilPoll > 0) {
+						this.eagerFlush = true;
+						this.flushNow();
+						await limits.wait(untilPoll, this.signal);
+						continue;
+					}
+				}
+
+				limits?.claiming();
 				const settlementsBefore = this.settlements;
-				const requested = Math.min(this.fetchBatchSize, freeSlots * executionsPerSlot);
+				// By default a claim fills the batches the free slots run next, counting the members that
+				// already wait for theirs, so the rest stays available to other workers
+				const wanted = this.fetchBatchSize
+					? Math.min(this.fetchBatchSize, freeSlots * executionsPerSlot)
+					: Math.min(
+							this.statementSize,
+							Math.max(freeSlots * this.smallestBatch - queue.accumulating, freeSlots),
+						);
+				requested = Math.min(wanted, claimLimit);
 				const { executions, wakeAt } = await claim(
 					requested,
 					taskKeys,
 					mayWaitLong() ? this.idlePollIntervalMs : undefined,
 				);
+				limits?.claimed(executions);
+				// Grows back slowly, so few claims fail while the payloads stay large
+				if (requested === claimLimit) claimLimit += Math.ceil(claimLimit / 8);
 				this.eagerFlush = executions.length < requested;
 				if (this.eagerFlush) this.flushNow();
 
@@ -537,6 +617,9 @@ export class Worker<
 						// found nothing with nothing held and nothing settled since it started.
 						if (this.settlements !== settlementsBefore) continue;
 						if (this.held.size > 0) {
+							// With nothing running or settling, no execution can become claimable and fill
+							// the batches still open, so they run as they are instead of timing out
+							if (queue.accumulating === this.held.size) queue.flushBatches();
 							await Promise.race([
 								this.waitForSettlement(),
 								waitFor(this.pollIntervalMs, { signal: this.signal }),
@@ -547,7 +630,8 @@ export class Worker<
 						intake = false;
 						continue;
 					}
-					await waitFor(this.pollIntervalMs, { signal: this.signal });
+					if (limits) await limits.wait(this.pollIntervalMs, this.signal);
+					else await waitFor(this.pollIntervalMs, { signal: this.signal });
 					// Asked again, since a nudge may have come during the claim or the wait
 					if (wakeAt && mayWaitLong()) {
 						const openings = windows.flatMap(({ window }) =>
@@ -568,14 +652,36 @@ export class Worker<
 					await queue.push(exec); // waits if full
 					if (this.signal.aborted) break;
 				}
-			} catch {
+			} catch (err) {
 				quietSince = Date.now();
+				// The claim rolled back, so a smaller one can follow at once. One execution cannot be
+				// split and waits like after any error.
+				if (requested > 1 && (err as { code?: string }).code === PROGRAM_LIMIT_EXCEEDED) {
+					claimLimit = Math.floor(requested / 2);
+					this.logger.warn(
+						`Claiming ${requested} executions of queue ${this.queueName} exceeds a Postgres limit, claiming ${claimLimit}`,
+					);
+					continue;
+				}
 				await waitFor(2000, { signal: this.signal });
 			}
 		}
 
 		removeListener();
 		queue.close();
+
+		// stop() waits for the running handlers, so a cancellation still has to reach them: it ends
+		// the attempt of a handler that ignores ctx.signal. A poll never outlives the pipeline
+		while (!pipelineEnded.aborted) {
+			let delay = this.pollIntervalMs;
+			try {
+				await claim(0, [], undefined, pipelineEnded);
+			} catch {
+				delay = 2000;
+			}
+			await waitFor(delay, { signal: pipelineEnded });
+		}
+		await statistics.finished();
 	}
 
 	// --- Stage 2: Execute tasks concurrently ---
@@ -820,6 +926,7 @@ export class Worker<
 							child_task_queue: output.task.queue || "default",
 							child_payload: output.payload,
 							group: output.group,
+							priority: output.priority,
 							trace_context: output.trace_context,
 							metadata: output.metadata,
 						} as const;
@@ -1253,22 +1360,26 @@ export class Worker<
 			if (inFlight === 0 && buffer.length > 0) void flush();
 		};
 
-		const scheduleFlush = () => {
+		const scheduleFlush = (delayMs = this.flushIntervalMs) => {
 			if (closed) return;
 			if (flushTimer) clearTimeout(flushTimer);
-			flushTimer = setTimeout(flush, this.flushIntervalMs);
+			flushTimer = setTimeout(flush, delayMs);
 		};
+		const quietMs = Math.max(MIN_FLUSH_QUIET_MS, this.flushIntervalMs / 10);
+		// When the interval after the first buffered result ends
+		let flushBy = 0;
 
 		try {
 			for await (const result of source) {
 				buffer.push(result);
 
-				// Start timer only after first result arrives
-				if (!flushTimer) scheduleFlush();
+				// Every result restarts the quiet time, but only the first one the interval
+				if (!flushTimer) flushBy = Date.now() + this.flushIntervalMs;
+				scheduleFlush(Math.min(quietMs, Math.max(flushBy - Date.now(), 0)));
 
-				// With a backlog (the last claim came back full), results wait for a full batch or the
-				// interval, so each statement settles many. Without one, a result settles at once unless
-				// a flush is running; those that arrive meanwhile go into the next one.
+				// With a backlog (the last claim came back full), results wait for a full batch, a pause
+				// between results or the interval, so each statement settles many. Without one, a result
+				// settles at once unless a flush is running; those that arrive meanwhile go into the next.
 				if (buffer.length >= this.flushBatchSize) await flush();
 				else if (this.eagerFlush && inFlight === 0) void flush();
 			}
@@ -1296,6 +1407,7 @@ export class Worker<
 		if (this.held.get(executionId) !== claimToken) return;
 		this.held.delete(executionId);
 		this.settlements++;
+		this.limitWakes?.settled(executionId);
 		this.settlementWaiter?.resolve();
 		this.settlementWaiter = null;
 	}

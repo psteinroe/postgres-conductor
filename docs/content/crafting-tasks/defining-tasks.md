@@ -148,7 +148,7 @@ A catalog made at runtime, such as one task per configured integration, can type
 type RuntimeTask = TaskDefinition<string, Payload, unknown, "default">;
 
 const conductor = Conductor.create({
-  sql,
+  pool,
   tasks: TaskSchemas.fromUnion<RuntimeTask>(),
   context: {},
 });
@@ -356,6 +356,7 @@ const processOrder = conductor.createTask(
 const orchestrator = Orchestrator.create({
   conductor,
   tasks: [sendEmail, processOrder],
+  defaultWorker: { concurrency: 10 }, // Run up to 10 executions at once (default: 1)
 });
 
 await orchestrator.start();

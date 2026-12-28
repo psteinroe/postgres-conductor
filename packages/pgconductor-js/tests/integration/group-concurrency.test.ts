@@ -1,4 +1,4 @@
-import { test, expect, describe, beforeAll, afterAll, afterEach } from "vitest";
+import { test, expect, describe, beforeAll, afterAll, afterEach, vi } from "vitest";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { Orchestrator } from "../../src/orchestrator";
@@ -45,7 +45,7 @@ describe("Group concurrency", () => {
 			payload: z.object({ id: z.number() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			context: {},
 		});
@@ -95,7 +95,7 @@ describe("Group concurrency", () => {
 			payload: z.object({ id: z.number() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			context: {},
 		});
@@ -136,7 +136,7 @@ describe("Group concurrency", () => {
 			payload: z.object({ id: z.number() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			context: {},
 		});
@@ -176,7 +176,7 @@ describe("Group concurrency", () => {
 			payload: z.object({ id: z.number() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			context: {},
 		});
@@ -228,7 +228,7 @@ describe("Group concurrency", () => {
 		const taskBDefinition = defineTask({ name: "scope-b" });
 		const queueTaskDefinition = defineTask({ name: "scope-queue", queue: "other" });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskADefinition, taskBDefinition, queueTaskDefinition]),
 			context: {},
 		});
@@ -291,7 +291,7 @@ describe("Group concurrency", () => {
 			payload: z.object({ id: z.number() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			context: {},
 		});
@@ -347,7 +347,7 @@ describe("Group concurrency", () => {
 		databases.push(db);
 		const definition = defineTask({ name: "validation" });
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([definition]),
 			context: {},
 		});
@@ -368,6 +368,51 @@ describe("Group concurrency", () => {
 					async () => {},
 				),
 			).toThrow("groupConcurrency must be a positive integer");
+		}
+	}, 30000);
+
+	test("a settlement starts the next execution of its group while another group runs", async () => {
+		const db = await pool.child();
+		databases.push(db);
+		const definition = defineTask({ name: "grouped", payload: z.object({ id: z.string() }) });
+		const conductor = Conductor.create({
+			pool: db.pool,
+			tasks: TaskSchemas.fromSchema([definition]),
+			context: {},
+		});
+		await conductor.ensureInstalled();
+		const started: string[] = [];
+		const blockers = new Map([
+			["a1", new Deferred<void>()],
+			["b1", new Deferred<void>()],
+		]);
+		const task = conductor.createTask(
+			{ name: "grouped", groupConcurrency: 1 },
+			{ invocable: true },
+			async (event) => {
+				started.push(event.payload.id);
+				await blockers.get(event.payload.id)?.promise;
+			},
+		);
+		const claims = vi.spyOn(conductor.db, "getExecutions");
+		// Polls are a minute apart, so only a settlement can start a2 in time
+		const orchestrator = Orchestrator.create({
+			conductor,
+			tasks: [task],
+			defaultWorker: { concurrency: 10, pollIntervalMs: 60_000 },
+		});
+		for (const id of ["a1", "a2", "b1"]) {
+			await conductor.invoke({ name: "grouped" }, { id }, { group: id.slice(0, 1) });
+		}
+		await orchestrator.start();
+		try {
+			await waitForCondition(() => started.length === 2 && claims.mock.calls.length === 2);
+			expect(started).not.toContain("a2");
+			blockers.get("a1")?.resolve();
+			await waitForCondition(() => started.includes("a2"));
+		} finally {
+			blockers.forEach((blocker) => blocker.resolve());
+			await orchestrator.stop();
 		}
 	}, 30000);
 });

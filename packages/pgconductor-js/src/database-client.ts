@@ -1,5 +1,13 @@
-import postgres, { type Sql } from "postgres";
-import * as assert from "./lib/assert.js";
+import type { ClientBase, Pool } from "pg";
+import {
+	type Bounds,
+	Connections,
+	createPool,
+	isPrepared,
+	type RunScript,
+	type RunStatement,
+} from "./lib/connections.js";
+import { sql, type Statement } from "./lib/sql.js";
 import { waitFor } from "./lib/wait-for.js";
 import type { Migration } from "./migration-store.js";
 import {
@@ -27,6 +35,10 @@ import {
 	type GetStepsArgs,
 	type StepsInfo,
 	type LoadStepArgs,
+	type ListStepsArgs,
+	type SavedStep,
+	type LoadStepsArgs,
+	type LoadedStep,
 	type CountStepsArgs,
 	type SaveStepArgs,
 	type StartExecutionArgs,
@@ -280,6 +292,8 @@ export type ExecutionPermamentlyFailed = {
 
 export type ExecutionInvokeChild = {
 	group?: string | null;
+	/** The child's own priority; without one it gets its parent's */
+	priority?: number;
 	execution_id: string;
 	task_key: string;
 	claim_token: string;
@@ -317,6 +331,9 @@ export type StoredSignal = {
 	/** The sender's trace, or the event's for a listen; its handler continues it */
 	trace_context?: TraceContextCarrier | null;
 };
+
+/** SQLSTATE of a statement that waited longer than its `lock_timeout` */
+const LOCK_NOT_AVAILABLE = "55P03";
 
 /** SQLSTATE `_private_put_listens()` raises for an exclusive listen another execution holds */
 const LISTEN_HELD = "PGC02";
@@ -364,6 +381,8 @@ export type ClaimResult = {
 	cancelled: string[];
 	/** Milliseconds until the next execution is due, at most `dueWithinMs`; set only with it */
 	due_in_ms?: number;
+	/** The queue's partition while the planner's statistics of it are far out of date */
+	stale_statistics?: { partition: string; reason: "grown" | "sparse" } | null;
 };
 
 export type EventWaitResult =
@@ -439,22 +458,32 @@ const RETRYABLE_SYSTEM_ERROR_CODES = new Set([
 ]);
 
 const MIN_RETRY_DELAY_MS = 100;
-const MAX_RETRY_DELAY_MS = 60_000;
+// Work waits for the next retry after an outage (a flush holds up its worker), so it stays short.
+// Claims and heartbeats of every replica come at least as often, and jitter spreads the retries
+const MAX_RETRY_DELAY_MS = 5_000;
 const BACKOFF_MULTIPLIER = 2;
 
-type DatabaseClientOptions =
-	| { connectionString: string; sql?: never; logger: Logger }
-	| { sql: Sql; connectionString?: never; logger: Logger; ownsSql?: boolean };
+type DatabaseClientOptions = {
+	logger: Logger;
+	/** Prepares each statement once per connection (default) */
+	prepare?: boolean;
+} & (
+	| { connectionString: string; pool?: never; client?: never }
+	| { pool: Pool; connectionString?: never; client?: never }
+	| { client: ClientBase; connectionString?: never; pool?: never }
+);
 
 type QueryOptions = {
 	label?: string;
 	expectError?: boolean;
 	signal?: AbortSignal;
 	deadline?: AbortSignal;
+	/** Cancels the statement only when it still runs this long after the deadline; the caller never waits */
+	cancelAfterMs?: number;
 	/** The statement can make executions claimable, so its success calls the `onWork` listeners */
 	makesWork?: boolean;
-	/** The caller copes with giving up on it when connections are replaced; implied by a `signal` */
-	abandonable?: boolean;
+	/** The caller copes with a connection error although it is not retried; implied by a `signal` */
+	repeatable?: boolean;
 };
 
 // A connection error is ambiguous: the statement may have committed. Only methods whose
@@ -465,144 +494,67 @@ type QueryMethodOptions = Pick<QueryOptions, "signal" | "deadline">;
 
 type ErrorWithOptionalCode = Error & { code?: string; detail?: string };
 
-// Rejects with the deadline's reason when it aborts, and cancels the statement if it is a
-// postgres.js query; a transaction or a callback composing several is only abandoned
-function untilDeadline<T>(pending: Promise<T>, deadline: AbortSignal | undefined): Promise<T> {
-	if (!deadline) return pending;
-	return new Promise<T>((resolve, reject) => {
-		const abort = () => {
-			if ("cancel" in pending && typeof pending.cancel === "function") pending.cancel();
-			reject(deadline.reason);
-		};
-		deadline.addEventListener("abort", abort, { once: true });
-		pending.then(
-			(value) => {
-				deadline.removeEventListener("abort", abort);
-				resolve(value);
-			},
-			(error: unknown) => {
-				deadline.removeEventListener("abort", abort);
-				reject(error);
-			},
-		);
-	});
-}
-
-// postgres.js takes the options it parsed as they are, as it does for its own listen connection
-function isParsedOptions(options: object): options is postgres.Options<{}> {
-	return "shared" in options;
-}
+const boundsOf = (options: QueryOptions = {}): Bounds => ({
+	...options,
+	repeatable: options.repeatable || options.signal !== undefined,
+});
 
 export type SetFakeTimeArgs = {
 	date: Date;
 };
 
 export class DatabaseClient {
-	private sql: Sql;
-	private builder: QueryBuilder;
-	private readonly ownsSql: boolean;
-	// Opens another pool; null for an instance passed in, which is not ours to replace
-	private readonly connect: (() => Sql) | null = null;
-	// Replaced pools with statements that cannot run again, which may still finish
-	private readonly replaced = new Set<Sql>();
-	// Running statements that cannot run again, by their pool
-	private readonly unrepeatable = new Map<Sql, number>();
-	// Gives up on each running statement that can run again, while connections can be replaced
-	private readonly abandon = new Set<(error: Error) => void>();
+	private readonly connections: Connections;
+	private readonly builder = new QueryBuilder();
+	private readonly ownsPool: boolean;
 	private readonly logger: Logger;
 	private readonly workListeners = new Set<() => void>();
 
-	constructor(options: DatabaseClientOptions) {
-		if ("sql" in options && options.sql) {
-			this.sql = options.sql;
-			this.ownsSql = options.ownsSql || false;
-		} else if ("connectionString" in options && options.connectionString) {
-			const { connectionString } = options;
-			this.connect = () => postgres(connectionString);
-			this.sql = this.connect();
-			this.ownsSql = true;
-		} else {
-			throw new Error(
-				"DatabaseClient requires either a connectionString or an existing postgres instance",
-			);
-		}
-
-		this.logger = makeChildLogger(options.logger, {
+	constructor(options: DatabaseClientOptions | { connections: Connections; logger: Logger }) {
+		const logger = makeChildLogger(options.logger, {
 			component: "DatabaseClient",
 		});
-		this.builder = new QueryBuilder(this.sql);
+		this.logger = logger;
+		if ("connections" in options) {
+			this.connections = options.connections;
+			this.ownsPool = true;
+			return;
+		}
+		const { pool, client, connectionString } = options;
+		if (client) {
+			this.connections = Connections.on(client);
+			this.ownsPool = false;
+			return;
+		}
+		if (!pool && !connectionString) {
+			throw new Error("DatabaseClient requires a connectionString, a pool or a client");
+		}
+		this.ownsPool = !pool;
+		this.connections = Connections.of(pool || createPool(connectionString), {
+			prepare: options.prepare ?? isPrepared(connectionString),
+			onIdleError: (error) => logger.warn(`An idle database connection failed: ${error.message}`),
+		});
 	}
 
 	/**
-	 * A client on a connection of its own, so its queries never wait for a busy pool; `close()` ends it.
-	 * Like postgres.js's listen connection, it is never closed for being idle or old
+	 * A client on a connection of its own, so its queries never wait for a busy pool; `close()` ends
+	 * it. It is never closed for being idle or old.
 	 */
 	withOwnConnection(): DatabaseClient {
-		const options: object = this.sql.options;
-		assert.ok(isParsedOptions(options));
-		return new DatabaseClient({
-			// postgres.js disables a timer whose value is falsy; its types allow `null` only for max_lifetime
-			sql: postgres({ ...options, max: 1, idle_timeout: undefined, max_lifetime: null }),
-			logger: this.logger,
-			ownsSql: true,
-		});
-	}
-
-	/** Whether `replaceConnections()` can: the pool was created from a connection string */
-	get replacesConnections(): boolean {
-		return this.connect !== null;
-	}
-
-	/**
-	 * Moves to a new pool, for when the connections of this one no longer answer. postgres.js cannot
-	 * free the slot of such a connection: it waits until the kernel gives up on it, about 15 minutes.
-	 * Statements that can run again do so on the new pool, and claims are given up on, as after a
-	 * connection error. The others stay on the old pool, which ends once they finished or failed.
-	 */
-	replaceConnections(): void {
-		if (!this.connect) return;
-		const old = this.sql;
-		this.sql = this.connect();
-		this.builder = new QueryBuilder(this.sql);
-		this.replaced.add(old);
-		this.endReplaced(old);
-		const error = Object.assign(new Error("The connection stopped answering and was replaced"), {
-			code: "CONNECTION_DESTROYED",
-		});
-		for (const abandon of this.abandon) abandon(error);
+		return new DatabaseClient({ connections: this.connections.own(), logger: this.logger });
 	}
 
 	async close(): Promise<void> {
-		if (!this.ownsSql) return;
-		const pools = [this.sql, ...this.replaced];
-		this.replaced.clear();
-		await Promise.all(pools.map((sql) => sql.end({ timeout: 0 })));
+		if (!this.ownsPool) return;
+		await this.connections.close();
 	}
 
-	private endReplaced(sql: Sql): void {
-		if (this.unrepeatable.has(sql) || !this.replaced.delete(sql)) return;
-		void sql.end({ timeout: 0 });
-	}
-
-	// Keeps a replaced pool open until the statement settled
-	private async untilSettled<T>(sql: Sql, pending: Promise<T>): Promise<T> {
-		this.unrepeatable.set(sql, (this.unrepeatable.get(sql) || 0) + 1);
-		try {
-			return await pending;
-		} finally {
-			const others = (this.unrepeatable.get(sql) || 0) - 1;
-			if (others > 0) this.unrepeatable.set(sql, others);
-			else this.unrepeatable.delete(sql);
-			this.endReplaced(sql);
-		}
-	}
-
-	// Rejects when the connections are replaced; the statement may still run
-	private untilReplaced<T>(pending: Promise<T>): Promise<T> {
-		return new Promise<T>((resolve, reject) => {
-			this.abandon.add(reject);
-			pending.then(resolve, reject).finally(() => this.abandon.delete(reject));
-		});
+	/**
+	 * Closes the pool's connections that Postgres sent nothing on since `since` (`performance.now()`).
+	 * Statements that can run again do so on other connections
+	 */
+	closeSilentConnections(since: number): void {
+		this.connections.closeSilent(since);
 	}
 
 	/**
@@ -614,7 +566,20 @@ export class DatabaseClient {
 		return () => this.workListeners.delete(listener);
 	}
 
-	private async query<T>(callback: (sql: Sql) => Promise<T>, options?: QueryOptions): Promise<T> {
+	private query<Rows>(build: () => Statement<Rows>, options?: QueryOptions): Promise<Rows> {
+		const bounds = boundsOf(options);
+		return this.retry(() => this.connections.run(build(), bounds), options);
+	}
+
+	private transaction<T>(
+		run: (run: RunStatement, script: RunScript) => Promise<T>,
+		options?: QueryOptions,
+	): Promise<T> {
+		const bounds = boundsOf(options);
+		return this.retry(() => this.connections.transaction(run, bounds), options);
+	}
+
+	private async retry<T>(attemptOnce: () => Promise<T>, options?: QueryOptions): Promise<T> {
 		const logger = makeChildLogger(this.logger, { label: options?.label });
 
 		const label = options?.label ? ` (${options.label})` : "";
@@ -622,12 +587,7 @@ export class DatabaseClient {
 		while (true) {
 			try {
 				options?.deadline?.throwIfAborted();
-				const statement = untilDeadline(callback(this.sql), options?.deadline);
-				const result = await (!this.connect
-					? statement
-					: options?.signal || options?.abandonable
-						? this.untilReplaced(statement)
-						: this.untilSettled(this.sql, statement));
+				const result = await attemptOnce();
 				if (options?.makesWork) for (const listener of this.workListeners) listener();
 				return result;
 			} catch (error) {
@@ -746,7 +706,7 @@ export class DatabaseClient {
 		options?: { reason?: string } & QueryMethodOptions,
 	): Promise<boolean> {
 		const result = await this.query(
-			(sql) =>
+			() =>
 				sql<{ cancel_execution: boolean }[]>`
 				select pgconductor.cancel_execution(
 					${executionId}::uuid,
@@ -760,7 +720,7 @@ export class DatabaseClient {
 
 	async getDatabaseTime(options?: QueryMethodOptions): Promise<Date> {
 		const result = await this.query(
-			(sql) =>
+			() =>
 				sql<{ now: Date }[]>`
 				select pgconductor._private_current_time() as now
 			`,
@@ -822,58 +782,68 @@ export class DatabaseClient {
 		migration: Migration,
 		opts?: { fence?: boolean } & QueryMethodOptions,
 	): Promise<"applied" | "busy"> {
-		return this.query(
-			async (sql) => {
-				return sql.begin(async (tx) => {
-					const lockResult = await tx<{ locked: boolean }[]>`
+		return this.transaction(
+			async (run, script) => {
+				const lockResult = await run(sql<{ locked: boolean }[]>`
 						select pg_try_advisory_xact_lock(hashtext('pgconductor:migrations')) as locked
-					`;
+					`);
 
-					if (!lockResult[0]?.locked) {
-						return "busy" as const;
-					}
+				if (!lockResult[0]?.locked) {
+					return "busy" as const;
+				}
 
-					const applied =
-						migration.version > 0
-							? (
-									await tx<{ exists: boolean }[]>`
+				const applied =
+					migration.version > 0
+						? (
+								await run(sql<{ exists: boolean }[]>`
 						select exists (
 							select 1
 							from pgconductor.schema_migrations
 							where version = ${migration.version}
 						) as exists
-					`
-								).shift()?.exists
-							: false;
+					`)
+							).shift()?.exists
+						: false;
 
-					if (applied) {
-						return "applied" as const;
-					}
+				if (applied) {
+					return "applied" as const;
+				}
 
-					if (opts?.fence) {
-						await tx`lock table pgconductor._private_orchestrators in share mode`;
-						const [{ registered }] = await tx<[{ registered: boolean }]>`
+				if (opts?.fence) {
+					await run(sql`lock table pgconductor._private_orchestrators in share mode`);
+					const [{ registered }] = await run(sql<[{ registered: boolean }]>`
 							select exists (
 								select 1
 								from pgconductor._private_orchestrators
 								where migration_number < ${migration.version}::integer
 							) as registered
-						`;
-						if (registered) {
-							return "busy" as const;
-						}
+						`);
+					if (registered) {
+						return "busy" as const;
 					}
+				}
 
-					await tx.unsafe(migration.sql);
-					// Migration 0 creates the ledger, so it is not checked above and may already be recorded
-					await tx`
+				try {
+					await script("savepoint migration");
+					await script(migration.sql);
+					await script("release savepoint migration");
+				} catch (err) {
+					// It gave up on a lock (its lock_timeout), so statements queued behind it can run
+					if ((err as { code?: string })?.code !== LOCK_NOT_AVAILABLE) throw err;
+					await script("rollback to savepoint migration");
+					this.logger.warn(
+						`Migration ${migration.version} is waiting for a lock and will be tried again`,
+					);
+					return "busy" as const;
+				}
+				// Migration 0 creates the ledger, so it is not checked above and may already be recorded
+				await run(sql`
 						insert into pgconductor.schema_migrations (version, name, breaking)
 						values (${migration.version}, ${migration.name}, ${migration.breaking})
 						on conflict (version) do nothing
-					`;
+					`);
 
-					return "applied" as const;
-				});
+				return "applied" as const;
 			},
 			{ label: "applyMigration", ...opts },
 		);
@@ -920,13 +890,26 @@ export class DatabaseClient {
 
 	// Without a signal a claim is never retried: one whose response was lost may have committed.
 	// The next poll claims again, and the heartbeat releases the orphaned claim.
-	async getExecutions(args: GetExecutionsArgs): Promise<ClaimResult> {
+	/** Never retried: a failed claim is followed by the next one */
+	async getExecutions(
+		args: GetExecutionsArgs,
+		opts?: Pick<QueryMethodOptions, "deadline">,
+	): Promise<ClaimResult> {
 		const [result] = await this.query(() => this.builder.buildGetExecutions(args), {
 			label: "getExecutions",
-			// Never retried: the worker's next claim has a higher generation, which fences a late commit
-			abandonable: true,
+			// Not retried, but the worker's next claim has a higher generation, which fences a late commit
+			repeatable: true,
+			...opts,
 		});
 		return result;
+	}
+
+	/** Refreshes the statistics of a queue's partition, which discards every cached plan that reads it */
+	async analyzePartition(partition: string, opts?: QueryMethodOptions): Promise<void> {
+		await this.query(() => this.builder.buildAnalyzePartition(partition), {
+			label: "analyzePartition",
+			...opts,
+		});
 	}
 
 	/** Cancels the read when the signal aborts, so a read blocked on a lock does not outlive it */
@@ -950,6 +933,8 @@ export class DatabaseClient {
 		const rows = await this.query(() => this.builder.buildGetExecutionResult(args), {
 			label: "getExecutionResult",
 			deadline: opts?.signal,
+			// Cancelling costs the connection, and this short read has mostly ended by then
+			cancelAfterMs: 1000,
 			...opts,
 		});
 		return rows[0] || null;
@@ -997,22 +982,27 @@ export class DatabaseClient {
 	}
 
 	async returnExecutions(args: ReturnExecutionsArgs, opts?: QueryMethodOptions): Promise<void> {
-		// A query runs once, so every attempt builds a new one; returned as is, so a deadline cancels it
-		await this.query(() => this.builder.buildReturnExecutions(args) || Promise.resolve(), {
+		const statement = this.builder.buildReturnExecutions(args);
+		if (!statement) return;
+		await this.query(() => statement, {
 			label: "returnExecutions",
 			makesWork: true,
 			...opts,
 		});
 	}
 
-	async removeExecutions(args: RemoveExecutionsArgs, opts?: QueryMethodOptions): Promise<boolean> {
+	/** Removes one batch; while `hasMore`, pass its `upTo` as `from` of the next */
+	async removeExecutions(
+		args: RemoveExecutionsArgs,
+		opts?: QueryMethodOptions,
+	): Promise<{ hasMore: boolean; upTo: string | null }> {
 		const result = await this.query(() => this.builder.buildRemoveExecutions(args), {
 			label: "removeExecutions",
 			...opts,
 		});
 
-		const deletedCount = result[0]?.deleted_count ?? 0;
-		return deletedCount >= args.batchSize;
+		const deletedCount = result[0]?.deleted_count || 0;
+		return { hasMore: deletedCount >= args.batchSize, upTo: result[0]?.up_to || null };
 	}
 
 	// Fails the claimed executions through settlement, like a worker would, so they dead-letter,
@@ -1021,25 +1011,26 @@ export class DatabaseClient {
 		args: Omit<ClaimUnregisteredExecutionsArgs, "claimant">,
 		opts?: QueryMethodOptions,
 	): Promise<boolean> {
-		const claimed = await this.query(
-			(sql) =>
-				sql.begin(async (tx) => {
-					const builder = new QueryBuilder(tx);
-					const claimant = crypto.randomUUID();
-					const executions = await builder.buildClaimUnregisteredExecutions({ ...args, claimant });
-					await builder.buildReturnExecutions({
-						orchestratorId: claimant,
-						queueName: args.queueName,
-						results: executions.map((execution) => ({
-							execution_id: execution.id,
-							task_key: execution.task_key,
-							claim_token: execution.claim_token,
-							status: "permanently_failed",
-							error: `task ${execution.task_key} is not registered on queue ${args.queueName}`,
-						})),
-					});
-					return executions.length;
-				}),
+		const claimed = await this.transaction(
+			async (run) => {
+				const claimant = crypto.randomUUID();
+				const executions = await run(
+					this.builder.buildClaimUnregisteredExecutions({ ...args, claimant }),
+				);
+				const settlement = this.builder.buildReturnExecutions({
+					orchestratorId: claimant,
+					queueName: args.queueName,
+					results: executions.map((execution) => ({
+						execution_id: execution.id,
+						task_key: execution.task_key,
+						claim_token: execution.claim_token,
+						status: "permanently_failed",
+						error: `task ${execution.task_key} is not registered on queue ${args.queueName}`,
+					})),
+				});
+				if (settlement) await run(settlement);
+				return executions.length;
+			},
 			{ label: "failUnregisteredExecutions", makesWork: true, ...opts },
 		);
 		return claimed >= args.batchSize;
@@ -1122,6 +1113,20 @@ export class DatabaseClient {
 			return undefined;
 		}
 		return rows[0].result;
+	}
+
+	/** The steps saved after one, in saved order; null when the execution has too many to scan */
+	async listSteps(args: ListStepsArgs, opts?: QueryMethodOptions): Promise<SavedStep[] | null> {
+		const [row] = await this.query(() => this.builder.buildListSteps(args), {
+			label: "listSteps",
+			...opts,
+		});
+		return row.steps;
+	}
+
+	/** Those of `keys` that exist, in their order */
+	async loadSteps(args: LoadStepsArgs, opts?: QueryMethodOptions): Promise<LoadedStep[]> {
+		return this.query(() => this.builder.buildLoadSteps(args), { label: "loadSteps", ...opts });
 	}
 
 	async countSteps(args: CountStepsArgs, opts?: QueryMethodOptions): Promise<number> {
@@ -1278,7 +1283,7 @@ export class DatabaseClient {
 	 */
 	async setFakeTime({ date }: SetFakeTimeArgs, opts?: QueryMethodOptions): Promise<void> {
 		await this.query(
-			(sql) => sql`
+			() => sql`
 				select set_config(
 					'pgconductor.fake_offset',
 					(${date.toISOString()}::timestamptz - clock_timestamp())::text,
@@ -1293,7 +1298,7 @@ export class DatabaseClient {
 	 * Clear fake time, returning to real clock_timestamp().
 	 */
 	async clearFakeTime(opts?: QueryMethodOptions): Promise<void> {
-		await this.query((sql) => sql.unsafe(`set pgconductor.fake_offset = ''`), {
+		await this.query(() => sql.unsafe(`set pgconductor.fake_offset = ''`), {
 			label: "clearFakeTime",
 			...opts,
 		});

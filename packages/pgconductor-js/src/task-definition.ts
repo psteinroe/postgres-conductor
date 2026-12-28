@@ -66,31 +66,31 @@ export type DefineTask<
 	T extends { signals: infer S } ? S : undefined
 >;
 
-export function defineTask<Name extends string, Queue extends string>(def: {
+export function defineTask<const Name extends string, const Queue extends string>(def: {
 	name: Name;
 	queue: Queue;
 }): TaskDefinition<Name, undefined, undefined, Queue>;
-export function defineTask<Name extends string>(def: {
+export function defineTask<const Name extends string>(def: {
 	name: Name;
 	queue?: never;
 }): TaskDefinition<Name, undefined, undefined, "default">;
 export function defineTask<
-	Name extends string,
-	Queue extends string,
+	const Name extends string,
+	const Queue extends string,
 	Payload extends ObjectSchema,
 >(def: {
 	name: Name;
 	queue: Queue;
 	payload: Payload;
 }): TaskDefinition<Name, Payload, undefined, Queue>;
-export function defineTask<Name extends string, Payload extends ObjectSchema>(def: {
+export function defineTask<const Name extends string, Payload extends ObjectSchema>(def: {
 	name: Name;
 	queue?: never;
 	payload: Payload;
 }): TaskDefinition<Name, Payload, undefined, "default">;
 export function defineTask<
-	Name extends string,
-	Queue extends string,
+	const Name extends string,
+	const Queue extends string,
 	Payload extends ObjectSchema,
 	// Unset when only state or signals route a definition here
 	Returns extends ObjectSchema | undefined = undefined,
@@ -105,7 +105,7 @@ export function defineTask<
 	signals?: Signals;
 }): TaskDefinition<Name, Payload, Returns, Queue, State, Signals>;
 export function defineTask<
-	Name extends string,
+	const Name extends string,
 	Payload extends ObjectSchema,
 	// Unset when only state or signals route a definition here
 	Returns extends ObjectSchema | undefined = undefined,

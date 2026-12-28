@@ -36,7 +36,7 @@ describe("execution metadata (Postgres integration)", () => {
 	test("invoked executions see their metadata, and none when not set", async () => {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "record" })]),
 			metadata: metadataSchema,
 			context: {},
@@ -64,7 +64,7 @@ describe("execution metadata (Postgres integration)", () => {
 	test("children inherit metadata, and an override applies to that child only", async () => {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "parent" }),
 				defineTask({ name: "child", payload: z.object({ label: z.string() }) }),
@@ -125,7 +125,7 @@ describe("execution metadata (Postgres integration)", () => {
 			payload: z.object({ source: z.string() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "emitter" })]),
 			events: [orderPlaced],
 			metadata: metadataSchema,
@@ -168,7 +168,7 @@ describe("execution metadata (Postgres integration)", () => {
 			payload: z.object({ source: z.string() }),
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "starter" }),
 				defineTask({ name: "session", payload: z.object({ label: z.string() }) }),
@@ -279,7 +279,7 @@ describe("execution metadata (Postgres integration)", () => {
 	test("retries, resumes and dead-letter deliveries keep metadata", async () => {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "flaky" }),
 				defineTask({ name: "failures", queue: "dlq" }),
@@ -341,7 +341,7 @@ describe("execution metadata (Postgres integration)", () => {
 		const db = await child();
 		await db.clock.set(new Date("2024-01-01T12:00:30Z"));
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			clock: db.clock,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "scheduler", payload: z.object({ replace: z.boolean().optional() }) }),
@@ -414,7 +414,7 @@ describe("execution metadata (Postgres integration)", () => {
 	test("metadata is validated against the schema and limited to 8 KB", async () => {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "noop" })]),
 			events: [defineEvent({ name: "ping", payload: z.object({}) })],
 			metadata: z.object({ tenant: z.string() }).passthrough(),
@@ -442,7 +442,7 @@ describe("execution metadata (Postgres integration)", () => {
 	test("an oversized ctx.invokeAndWait override fails only the invoking attempt", async () => {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "parent" }),
 				defineTask({ name: "child" }),
@@ -496,7 +496,7 @@ describe("execution metadata (Postgres integration)", () => {
 	test("oversized context overrides throw and write nothing, with a size check only where needed", async () => {
 		const db = await child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "sender" }),
 				defineTask({ name: "session" }),

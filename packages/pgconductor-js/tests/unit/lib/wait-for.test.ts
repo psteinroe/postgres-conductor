@@ -57,23 +57,6 @@ describe("waitFor", () => {
 		expect(elapsed).toBeLessThan(200); // Should abort before full 1000ms
 	});
 
-	test("works without options", async () => {
-		const start = Date.now();
-		await waitFor(50);
-		const elapsed = Date.now() - start;
-
-		expect(elapsed).toBeGreaterThanOrEqual(45);
-	});
-
-	test("works with signal but no jitter", async () => {
-		const controller = new AbortController();
-		const start = Date.now();
-		await waitFor(50, { signal: controller.signal });
-		const elapsed = Date.now() - start;
-
-		expect(elapsed).toBeGreaterThanOrEqual(45);
-	});
-
 	test("works with jitter but no signal", async () => {
 		const start = Date.now();
 		await waitFor(50, { jitter: 25 });

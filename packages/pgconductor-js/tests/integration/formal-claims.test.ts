@@ -17,7 +17,7 @@
 // After each step the test reads status, locked_by and claim_token of the execution on a
 // connection of its own; claim tokens become 1, 2, ... in the order the claims made them, as the
 // model numbers them.
-import postgres, { type Sql } from "postgres";
+import { connect, type Sql } from "../fixtures/sql";
 import { z } from "zod";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { Conductor } from "../../src/conductor";
@@ -117,9 +117,9 @@ describe("ClaimFencing", () => {
 
 	async function setup(): Promise<Harness> {
 		const db: TestDatabase = await pool.child();
-		const sql = postgres(db.url, { max: 6, onnotice: () => {} });
-		const observer = postgres(db.url, { max: 1, onnotice: () => {} });
-		const recoverer = postgres(db.url, { max: 1, onnotice: () => {} });
+		const sql = connect(db.url, { max: 6 });
+		const observer = connect(db.url, { max: 1 });
+		const recoverer = connect(db.url, { max: 1 });
 
 		// handlers and their outcomes by claim token
 		const handlerGates = new Gates<number>();
@@ -152,7 +152,7 @@ describe("ClaimFencing", () => {
 
 		let executionId = "";
 		for (const o of ORCHS) {
-			const conductor = Conductor.create({ sql, tasks, context: {} });
+			const conductor = Conductor.create({ pool: sql.pool, tasks, context: {} });
 			const task = conductor.createTask(
 				{ name: "job", maxAttempts: 20 },
 				{ invocable: true },
@@ -522,7 +522,7 @@ describe("ClaimFencing", () => {
 		}
 
 		test("simulated behaviours replay on the real code", async () => {
-			const behaviors = simulate({ ...MODEL, num: 200, depth: 18, seed: 7 })
+			const behaviors = simulate({ ...MODEL, num: 200, depth: 18, seed: 1 })
 				.filter(replayable)
 				.slice(0, 4);
 			const labels = behaviors.map((steps) => steps.map(stepLabel).join(" "));

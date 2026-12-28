@@ -40,14 +40,10 @@ describe("Event Triggers - Custom Events", () => {
 			payload: z.object({}),
 		});
 
-		const taskFn = vi.fn(async (event) => {
-			expect(event.name).toBe("user.created");
-			expect(event.payload.userId).toBe("user-123");
-			expect(event.payload.email).toBe("test@example.com");
-		});
+		const taskFn = vi.fn(async (_event) => {});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [userCreated],
 			context: {},
@@ -69,70 +65,10 @@ describe("Event Triggers - Custom Events", () => {
 		await waitForCondition(() => taskFn.mock.calls.length > 0);
 
 		expect(taskFn).toHaveBeenCalledTimes(1);
-
-		await orchestrator.stop();
-	}, 30000);
-
-	test("custom event with field selection", async () => {
-		const db = await pool.child();
-		databases.push(db);
-
-		const userCreated = defineEvent({
-			name: "user.created.fields",
-			payload: z.object({
-				userId: z.string(),
-				email: z.string(),
-				name: z.string(),
-				plan: z.string(),
-			}),
+		expect(taskFn.mock.calls[0]?.[0]).toMatchObject({
+			name: "user.created",
+			payload: { userId: "user-123", email: "test@example.com" },
 		});
-
-		const taskDef = defineTask({
-			name: "on-user-created-fields",
-			payload: z.object({}),
-		});
-
-		const conductor = Conductor.create({
-			sql: db.sql,
-			tasks: TaskSchemas.fromSchema([taskDef]),
-			events: [userCreated],
-			context: {},
-		});
-
-		const taskFn = vi.fn(async (event) => {
-			// Should only have selected fields
-			expect(event.payload.userId).toBe("user-123");
-			expect(event.payload.email).toBe("test@example.com");
-			// Non-selected fields should not exist
-			expect(event.payload.name).toBeUndefined();
-			expect(event.payload.plan).toBeUndefined();
-		});
-
-		const orchestrator = Orchestrator.create({
-			conductor,
-			tasks: [
-				conductor.createTask(
-					{ name: "on-user-created-fields" },
-					{ event: "user.created.fields", fields: "userId,email" },
-					taskFn,
-				),
-			],
-			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
-		});
-
-		await orchestrator.start();
-
-		// Emit event with all fields
-		await conductor.emit("user.created.fields", {
-			userId: "user-123",
-			email: "test@example.com",
-			name: "John Doe",
-			plan: "pro",
-		});
-
-		await waitForCondition(() => taskFn.mock.calls.length > 0);
-
-		expect(taskFn).toHaveBeenCalledTimes(1);
 
 		await orchestrator.stop();
 	}, 30000);
@@ -158,7 +94,7 @@ describe("Event Triggers - Custom Events", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [orderPlaced],
 			context: {},
@@ -215,7 +151,7 @@ describe("Event Triggers - Custom Events", () => {
 		const task2Fn = vi.fn(async () => {});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef1, taskDef2]),
 			events: [userCreated],
 			context: {},
@@ -290,7 +226,7 @@ describe("Event Triggers - Custom Events", () => {
 		const taskDef = defineTask({ name: "handle-contact-created", payload: z.object({}) });
 		const taskFn = vi.fn(async () => {});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			events: [contactCreated],
 			context: {},

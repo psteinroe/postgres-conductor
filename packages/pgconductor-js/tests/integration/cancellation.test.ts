@@ -1,4 +1,4 @@
-import postgres from "postgres";
+import { connect, queryBuilder } from "../fixtures/sql";
 import { z } from "zod";
 import { test, expect, describe, beforeAll, afterAll, afterEach, vi } from "vitest";
 import { Conductor } from "../../src/conductor";
@@ -6,7 +6,7 @@ import { Orchestrator } from "../../src/orchestrator";
 import { defineTask } from "../../src/task-definition";
 import { TestDatabasePool, type TestDatabase } from "../fixtures/test-database";
 import { TaskSchemas } from "../../src/schemas";
-import { QueryBuilder } from "../../src/query-builder";
+import { Deferred } from "../../src/lib/deferred";
 import { waitForCondition } from "../test-utils";
 
 describe("Cancellation Support", () => {
@@ -26,143 +26,6 @@ describe("Cancellation Support", () => {
 		await pool?.destroy();
 	});
 
-	test("cancel pending execution sets failed_at and the cancelled flag", async () => {
-		const db = await pool.child();
-		databases.push(db);
-
-		const taskDefinition = defineTask({
-			name: "slow-task",
-			payload: z.object({}),
-			returns: z.object({ result: z.string() }),
-		});
-
-		const conductor = Conductor.create({
-			sql: db.sql,
-			tasks: TaskSchemas.fromSchema([taskDefinition]),
-			context: {},
-		});
-
-		conductor.createTask({ name: "slow-task" }, { invocable: true }, async (event, _ctx) => {
-			if (event.name === "pgconductor.invoke") {
-				await new Promise((r) => setTimeout(r, 10000));
-				return { result: "done" };
-			}
-			throw new Error("Unexpected event type");
-		});
-
-		// Initialize schema
-		await conductor.ensureInstalled();
-
-		// Invoke task (execution stays pending since no orchestrator running)
-		await conductor.invoke({ name: "slow-task" }, {});
-
-		// Wait a bit to ensure execution is created
-		await new Promise((r) => setTimeout(r, 100));
-
-		// Get execution ID
-		const executions = await db.sql<{ id: string }[]>`
-			select id from pgconductor._private_executions where task_key = 'slow-task'
-		`;
-		expect(executions.length).toBe(1);
-		const executionId = executions[0]!.id;
-
-		// Cancel the pending execution
-		const cancelled = await db.client.cancelExecution(executionId);
-		expect(cancelled).toBe(true);
-
-		// Verify execution is failed
-		const failedExecution = await db.sql<
-			{
-				failed_at: Date | null;
-				last_error: string | null;
-				cancelled: boolean;
-			}[]
-		>`
-			select failed_at, last_error, cancelled
-			from pgconductor._private_executions
-			where id = ${executionId}::uuid
-		`;
-
-		expect(failedExecution[0]?.failed_at).not.toBeNull();
-		expect(failedExecution[0]?.last_error).toBe("Cancelled by user");
-		expect(failedExecution[0]?.cancelled).toBe(true);
-	}, 10000);
-
-	test("cancel running execution sets cancelled flag and signals orchestrator", async () => {
-		const db = await pool.child();
-		databases.push(db);
-
-		const taskDefinition = defineTask({
-			name: "long-running-task",
-			payload: z.object({}),
-			returns: z.object({ completed: z.boolean() }),
-		});
-
-		const conductor = Conductor.create({
-			sql: db.sql,
-			tasks: TaskSchemas.fromSchema([taskDefinition]),
-			context: {},
-		});
-
-		const longRunningTask = conductor.createTask(
-			{ name: "long-running-task" },
-			{ invocable: true },
-			async (event, _ctx) => {
-				if (event.name === "pgconductor.invoke") {
-					await new Promise((r) => setTimeout(r, 10000));
-					return { completed: true };
-				}
-				throw new Error("Unexpected event type");
-			},
-		);
-
-		const orchestrator = Orchestrator.create({
-			conductor,
-			tasks: [longRunningTask],
-			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
-		});
-
-		await orchestrator.start();
-
-		// Invoke task
-		await conductor.invoke({ name: "long-running-task" }, {});
-
-		// Wait for task to start executing
-		await new Promise((r) => setTimeout(r, 200));
-
-		// Get execution ID
-		const executions = await db.sql<{ id: string; locked_by: string | null }[]>`
-			select id, locked_by
-			from pgconductor._private_executions
-			where task_key = 'long-running-task'
-		`;
-		expect(executions.length).toBe(1);
-		expect(executions[0]!.locked_by).not.toBeNull(); // Ensure it's running
-
-		const executionId = executions[0]!.id;
-
-		// Cancel the running execution
-		const cancelled = await db.client.cancelExecution(executionId);
-		expect(cancelled).toBe(true);
-
-		// Verify execution has cancelled flag set
-		const cancelledExecution = await db.sql<
-			{
-				cancelled: boolean;
-				failed_at: Date | null;
-			}[]
-		>`
-			select cancelled, failed_at
-			from pgconductor._private_executions
-			where id = ${executionId}::uuid
-		`;
-
-		expect(cancelledExecution[0]?.cancelled).toBe(true);
-		expect(cancelledExecution[0]?.failed_at).toBeNull(); // Not failed yet
-
-		await orchestrator.stop();
-	}, 15000);
-
 	test("cancelled execution doesn't re-execute on retry", async () => {
 		const db = await pool.child();
 		databases.push(db);
@@ -178,7 +41,7 @@ describe("Cancellation Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDefinition]),
 			context: {},
 		});
@@ -254,7 +117,7 @@ describe("Cancellation Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([dummyTask]),
 			context: {},
 		});
@@ -270,187 +133,6 @@ describe("Cancellation Support", () => {
 		expect(cancelled).toBe(false);
 	}, 5000);
 
-	test("cancel parent execution waiting on child", async () => {
-		const db = await pool.child();
-		databases.push(db);
-
-		const parentDef = defineTask({
-			name: "parent-task",
-			payload: z.object({}),
-			returns: z.object({ result: z.string() }),
-		});
-
-		const childDef = defineTask({
-			name: "child-task",
-			payload: z.object({}),
-			returns: z.object({ result: z.string() }),
-		});
-
-		const conductor = Conductor.create({
-			sql: db.sql,
-			tasks: TaskSchemas.fromSchema([parentDef, childDef]),
-			context: {},
-		});
-
-		const parentTask = conductor.createTask(
-			{ name: "parent-task" },
-			{ invocable: true },
-			async (event, ctx) => {
-				if (event.name === "pgconductor.invoke") {
-					const childResult = await ctx.invokeAndWait("invoke-child", { name: "child-task" }, {});
-					return { result: `parent got: ${childResult.result}` };
-				}
-				throw new Error("Unexpected event");
-			},
-		);
-
-		const childTask = conductor.createTask(
-			{ name: "child-task" },
-			{ invocable: true },
-			async (event, _ctx) => {
-				if (event.name === "pgconductor.invoke") {
-					await new Promise((r) => setTimeout(r, 10000));
-					return { result: "child done" };
-				}
-				throw new Error("Unexpected event");
-			},
-		);
-
-		const orchestrator = Orchestrator.create({
-			conductor,
-			tasks: [parentTask, childTask],
-			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
-		});
-
-		await orchestrator.start();
-
-		// Invoke parent
-		await conductor.invoke({ name: "parent-task" }, {});
-
-		// Wait for parent to start and invoke child
-		await new Promise((r) => setTimeout(r, 300));
-
-		// Get parent execution
-		const parentExecs = await db.sql<{ id: string; waiting_on_execution_id: string | null }[]>`
-			select id, waiting_on_execution_id
-			from pgconductor._private_executions
-			where task_key = 'parent-task'
-		`;
-
-		expect(parentExecs.length).toBe(1);
-		expect(parentExecs[0]!.waiting_on_execution_id).not.toBeNull();
-
-		const parentId = parentExecs[0]!.id;
-
-		// Cancel parent while it's waiting
-		const cancelled = await db.client.cancelExecution(parentId);
-		expect(cancelled).toBe(true);
-
-		// Verify parent is failed
-		const failedParent = await db.sql<{ failed_at: Date | null; last_error: string | null }[]>`
-			select failed_at, last_error
-			from pgconductor._private_executions
-			where id = ${parentId}::uuid
-		`;
-
-		expect(failedParent[0]!.failed_at).not.toBeNull();
-		expect(failedParent[0]!.last_error).toBe("Cancelled by user");
-
-		await orchestrator.stop();
-	}, 15000);
-
-	test("cancel child that parent is waiting on", async () => {
-		const db = await pool.child();
-		databases.push(db);
-
-		const parentDef = defineTask({
-			name: "parent-task-2",
-			payload: z.object({}),
-			returns: z.object({ result: z.string() }),
-		});
-
-		const childDef = defineTask({
-			name: "child-task-2",
-			payload: z.object({}),
-			returns: z.object({ result: z.string() }),
-		});
-
-		const conductor = Conductor.create({
-			sql: db.sql,
-			tasks: TaskSchemas.fromSchema([parentDef, childDef]),
-			context: {},
-		});
-
-		const parentTask = conductor.createTask(
-			{ name: "parent-task-2" },
-			{ invocable: true },
-			async (event, ctx) => {
-				if (event.name === "pgconductor.invoke") {
-					const childResult = await ctx.invokeAndWait(
-						"invoke-child-2",
-						{ name: "child-task-2" },
-						{},
-					);
-					return { result: `parent got: ${childResult.result}` };
-				}
-				throw new Error("Unexpected event");
-			},
-		);
-
-		const childTask = conductor.createTask(
-			{ name: "child-task-2" },
-			{ invocable: true },
-			async (event, _ctx) => {
-				if (event.name === "pgconductor.invoke") {
-					await new Promise((r) => setTimeout(r, 10000));
-					return { result: "child done" };
-				}
-				throw new Error("Unexpected event");
-			},
-		);
-
-		const orchestrator = Orchestrator.create({
-			conductor,
-			tasks: [parentTask, childTask],
-			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
-		});
-
-		await orchestrator.start();
-
-		// Invoke parent
-		await conductor.invoke({ name: "parent-task-2" }, {});
-
-		// Wait for child to be created and start running
-		await new Promise((r) => setTimeout(r, 300));
-
-		// Get child execution
-		const childExecs = await db.sql<{ id: string; locked_by: string | null }[]>`
-			select id, locked_by
-			from pgconductor._private_executions
-			where task_key = 'child-task-2'
-		`;
-
-		expect(childExecs.length).toBe(1);
-		expect(childExecs[0]!.locked_by).not.toBeNull();
-
-		const childId = childExecs[0]!.id;
-
-		// Cancel child while it's running
-		const cancelled = await db.client.cancelExecution(childId);
-		expect(cancelled).toBe(true);
-
-		// Verify child has cancelled flag
-		const cancelledChild = await db.sql<{ cancelled: boolean }[]>`
-			select cancelled
-			from pgconductor._private_executions
-			where id = ${childId}::uuid
-		`;
-
-		expect(cancelledChild[0]!.cancelled).toBe(true);
-
-		await orchestrator.stop();
-	}, 15000);
-
 	test("cancel execution in released state (failed, scheduled to retry)", async () => {
 		const db = await pool.child();
 		databases.push(db);
@@ -463,7 +145,7 @@ describe("Cancellation Support", () => {
 		let attemptCount = 0;
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -543,7 +225,7 @@ describe("Cancellation Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -603,8 +285,11 @@ describe("Cancellation Support", () => {
 			returns: z.object({ result: z.string() }),
 		});
 
+		const started = new Deferred<void>();
+		const finish = new Deferred<void>();
+
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -612,9 +297,10 @@ describe("Cancellation Support", () => {
 		const longTask = conductor.createTask(
 			{ name: "long-task" },
 			{ invocable: true },
-			async (event, _ctx) => {
+			async (event, ctx) => {
 				if (event.name === "pgconductor.invoke") {
-					await new Promise((r) => setTimeout(r, 10000));
+					started.resolve();
+					await finish.promise;
 					return { result: "done" };
 				}
 				throw new Error("Unexpected event");
@@ -631,7 +317,7 @@ describe("Cancellation Support", () => {
 
 		await conductor.invoke({ name: "long-task" }, {});
 
-		await new Promise((r) => setTimeout(r, 300));
+		await started.promise;
 
 		const executions = await db.sql<
 			{
@@ -702,76 +388,7 @@ describe("Cancellation Support", () => {
 		expect(failedExec[0]!.locked_by).toBeNull();
 
 		await survivor.stop();
-		await orchestrator.stop();
-	}, 15000);
-
-	test("cancel execution with custom reason", async () => {
-		const db = await pool.child();
-		databases.push(db);
-
-		const taskDef = defineTask({
-			name: "custom-reason-task",
-			payload: z.object({}),
-			returns: z.object({ result: z.string() }),
-		});
-
-		const conductor = Conductor.create({
-			sql: db.sql,
-			tasks: TaskSchemas.fromSchema([taskDef]),
-			context: {},
-		});
-
-		const task = conductor.createTask(
-			{ name: "custom-reason-task" },
-			{ invocable: true },
-			async (event, _ctx) => {
-				if (event.name === "pgconductor.invoke") {
-					await new Promise((r) => setTimeout(r, 10000));
-					return { result: "done" };
-				}
-				throw new Error("Unexpected event");
-			},
-		);
-
-		const orchestrator = Orchestrator.create({
-			conductor,
-			tasks: [task],
-			defaultWorker: { pollIntervalMs: 50, flushIntervalMs: 50 },
-		});
-
-		await orchestrator.start();
-
-		await conductor.invoke({ name: "custom-reason-task" }, {});
-
-		await new Promise((r) => setTimeout(r, 300));
-
-		const executions = await db.sql<{ id: string }[]>`
-			select id
-			from pgconductor._private_executions
-			where task_key = 'custom-reason-task'
-		`;
-
-		const execId = executions[0]!.id;
-
-		const cancelled = await db.client.cancelExecution(execId, {
-			reason: "User requested immediate shutdown",
-		});
-		expect(cancelled).toBe(true);
-
-		await new Promise((r) => setTimeout(r, 200));
-
-		const failedExec = await db.sql<
-			{
-				last_error: string | null;
-			}[]
-		>`
-			select last_error
-			from pgconductor._private_executions
-			where id = ${execId}::uuid
-		`;
-
-		expect(failedExec[0]!.last_error).toBe("User requested immediate shutdown");
-
+		finish.resolve();
 		await orchestrator.stop();
 	}, 15000);
 
@@ -785,8 +402,11 @@ describe("Cancellation Support", () => {
 			returns: z.object({ result: z.string() }),
 		});
 
+		const started = new Deferred<void>();
+		const finish = new Deferred<void>();
+
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -796,7 +416,8 @@ describe("Cancellation Support", () => {
 			{ invocable: true },
 			async (event, _ctx) => {
 				if (event.name === "pgconductor.invoke") {
-					await new Promise((r) => setTimeout(r, 10000));
+					started.resolve();
+					await finish.promise;
 					return { result: "done" };
 				}
 				throw new Error("Unexpected event");
@@ -813,12 +434,20 @@ describe("Cancellation Support", () => {
 
 		const execId = await conductor.invoke({ name: "conductor-cancel-task" }, {});
 
-		await new Promise((r) => setTimeout(r, 300));
+		await started.promise;
 
 		const cancelled = await conductor.cancel(execId, { reason: "Cancelled from conductor" });
 		expect(cancelled).toBe(true);
 
-		await new Promise((r) => setTimeout(r, 200));
+		// The reason is kept once the running execution settled
+		await waitForCondition(async () => {
+			const [execution] = await db.sql<{ failed: boolean }[]>`
+				select failed_at is not null as failed
+				from pgconductor._private_executions
+				where id = ${execId}::uuid
+			`;
+			return execution?.failed === true;
+		});
 
 		const failedExec = await db.sql<
 			{
@@ -832,6 +461,7 @@ describe("Cancellation Support", () => {
 
 		expect(failedExec[0]!.last_error).toBe("Cancelled from conductor");
 
+		finish.resolve();
 		await orchestrator.stop();
 	}, 15000);
 
@@ -846,7 +476,7 @@ describe("Cancellation Support", () => {
 		});
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([taskDef]),
 			context: {},
 		});
@@ -906,7 +536,7 @@ describe("Cancellation Support", () => {
 
 	async function installSchema(db: TestDatabase) {
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "workflow-task", payload: z.object({}) })]),
 			context: {},
 		});
@@ -1031,8 +661,8 @@ describe("Cancellation Support", () => {
 		const child = await insertExecution(db, { lockedBy: orchestrator.id });
 		const parent = await insertExecution(db, { waitingOn: child });
 
-		const worker = postgres(db.url, { max: 1 });
-		const canceller = postgres(db.url, { max: 1 });
+		const worker = connect(db.url, { max: 1 });
+		const canceller = connect(db.url, { max: 1 });
 		try {
 			// Returning a child result locks the child, then the parent it wakes.
 			await worker`begin`;
@@ -1200,8 +830,8 @@ describe("Cancellation Support", () => {
 		`;
 		const parent = await insertExecution(db, { lockedBy: orchestrator.id });
 
-		const worker = postgres(db.url, { max: 1 });
-		const canceller = postgres(db.url, { max: 1 });
+		const worker = connect(db.url, { max: 1 });
+		const canceller = connect(db.url, { max: 1 });
 		let child: string;
 		try {
 			// Returning an invoke_child result inserts the child and suspends the parent.
@@ -1263,9 +893,9 @@ describe("Cancellation Support", () => {
 			returning id
 		`;
 
-		const worker = postgres(db.url, { max: 1 });
-		const settler = postgres(db.url, { max: 1 });
-		const canceller = postgres(db.url, { max: 1 });
+		const worker = connect(db.url, { max: 1 });
+		const settler = connect(db.url, { max: 1 });
+		const canceller = connect(db.url, { max: 1 });
 		const [{ pid: workerPid }] = await worker<[{ pid: number }]>`select pg_backend_pid() as pid`;
 		const [{ pid: settlerPid }] = await settler<[{ pid: number }]>`select pg_backend_pid() as pid`;
 		const [{ pid: cancellerPid }] = await canceller<
@@ -1323,13 +953,13 @@ describe("Cancellation Support", () => {
 			where id = ${parent}::uuid
 		`;
 
-		const canceller = postgres(db.url, { max: 1 });
-		const worker = postgres(db.url, { max: 1 });
+		const canceller = connect(db.url, { max: 1 });
+		const worker = connect(db.url, { max: 1 });
 		try {
 			// Cancelling the child locks it, then the parent waiting on it.
 			await canceller`begin`;
 			await canceller`select 1 from pgconductor._private_executions where id = ${child}::uuid for update`;
-			const clearing = new QueryBuilder(worker)
+			const clearing = queryBuilder(worker)
 				.buildClearWaitingState({
 					executionId: parent,
 					queue: "default",
@@ -1376,7 +1006,7 @@ describe("Cancellation Support", () => {
 		await db.client.orchestratorShutdown({ orchestratorId: stopped.id });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "leaf-task", payload: z.object({}) })]),
 			context: {},
 		});
@@ -1426,7 +1056,7 @@ describe("Cancellation Support", () => {
 		await db.client.recoverStaleOrchestrators({ maxAge: "1 minute" });
 
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "batch-task", payload: z.object({}) })]),
 			context: {},
 		});

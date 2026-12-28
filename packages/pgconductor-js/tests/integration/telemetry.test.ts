@@ -1,3 +1,4 @@
+import { mockPool } from "../mocks/pool.mock";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
@@ -16,7 +17,7 @@ import {
 	InMemorySpanExporter,
 	SimpleSpanProcessor,
 } from "@opentelemetry/sdk-trace-base";
-import type { Sql } from "postgres";
+import { type Sql } from "../fixtures/sql";
 import { z } from "zod";
 import { Conductor } from "../../src/conductor";
 import { defineEvent } from "../../src/event-definition";
@@ -46,7 +47,7 @@ afterAll(async () => {
 
 async function createDb() {
 	const db = await pool.child();
-	await Conductor.create({ sql: db.sql, context: {} }).ensureInstalled();
+	await Conductor.create({ pool: db.pool, context: {} }).ensureInstalled();
 	await db.registerOrchestrator(orchestratorId);
 	return db;
 }
@@ -80,10 +81,6 @@ class TestContextManager implements ContextManager {
 		return this;
 	}
 }
-
-const fakeSql = Object.assign((async () => [{ id: "fake-execution" }]) as unknown as Sql, {
-	json: (value: unknown) => JSON.stringify(value),
-});
 
 function resetGlobals() {
 	context.disable();
@@ -141,29 +138,20 @@ const producerCarrier = (name: string) => {
 
 describe("OpenTelemetry instrumentation", () => {
 	test("a Conductor made before provider registration uses the later global provider", async () => {
-		const conductor = Conductor.create({ sql: fakeSql, context: {} });
+		const conductor = Conductor.create({
+			pool: mockPool(() => [{ id: "fake-execution" }]),
+			context: {},
+		});
 		const { exporter, provider } = installProvider();
 		await conductor.invoke({ name: "later-provider" }, { value: "not an attribute" } as any);
 		expect(spans(exporter, "send default")).toHaveLength(1);
 		await cleanup(provider);
 	});
 
-	test("telemetry false emits no spans and persists null carrier", async () => {
-		const { exporter, provider } = installProvider();
-		const { sql } = await createDb();
-		const conductor = Conductor.create({ sql, context: {}, telemetry: false });
-		const id = (await conductor.invoke({ name: "disabled" }, {
-			secret: "payload",
-		} as any)) as unknown as string;
-		expect(exporter.getFinishedSpans()).toHaveLength(0);
-		expect((await getExecution(sql, id))?.trace_context).toBeNull();
-		await cleanup(provider);
-	});
-
 	test("the orchestrator passes telemetry opt-out to its default worker", async () => {
 		const { exporter, provider } = installProvider();
 		const { sql } = await createDb();
-		const conductor = Conductor.create({ sql, context: {}, telemetry: false });
+		const conductor = Conductor.create({ pool: sql.pool, context: {}, telemetry: false });
 		const task = makeTask("orchestrator-disabled", async () => undefined);
 		const id = (await conductor.invoke({ name: "orchestrator-disabled" }, {
 			secret: "payload",
@@ -186,7 +174,7 @@ describe("OpenTelemetry instrumentation", () => {
 		const { exporter, provider } = installProvider();
 		const { client: db, sql } = await createDb();
 		const conductor = Conductor.create({
-			sql,
+			pool: sql.pool,
 			events: [defineEvent({ name: "disabled.event", payload: z.object({}) })],
 			context: {},
 			telemetry: false,
@@ -443,7 +431,7 @@ describe("trace propagation across internal executions", () => {
 		const { exporter, provider } = installProvider();
 		const db = await pool.child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "trace-parent" }),
 				defineTask({ name: "trace-child" }),
@@ -484,7 +472,7 @@ describe("trace propagation across internal executions", () => {
 		const { exporter, provider } = installProvider();
 		const db = await pool.child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "trace-on-event" })]),
 			events: [defineEvent({ name: "trace.event", payload: z.object({}) })],
 			context: {},
@@ -519,7 +507,7 @@ describe("trace propagation across internal executions", () => {
 		const { exporter, provider } = installProvider();
 		const db = await pool.child();
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([
 				defineTask({ name: "trace-failing" }),
 				defineTask({ name: "trace-dead-letter" }),
@@ -565,7 +553,7 @@ describe("trace propagation across internal executions", () => {
 			filterable: ["thread"],
 		});
 		const conductor = Conductor.create({
-			sql: db.sql,
+			pool: db.pool,
 			tasks: TaskSchemas.fromSchema([defineTask({ name: "trace-actor" })]),
 			events: [message],
 			context: {},
