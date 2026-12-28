@@ -137,7 +137,7 @@ const batchTask = conductor.createTask(
 
 - `logger` - Logging methods
 - `signal` - AbortSignal for cancellation. Cancelling any execution of a running batch aborts it; the cancelled executions fail and the others run again without using up an attempt
-- `sleep(id, duration)` - Reschedule all executions in the batch. On replay it returns once every execution in the batch has slept at `id`. Since a replayed batch can contain new peers, executions that already slept wait again until the whole batch has.
+- `sleep(id, duration)` - Reschedule all executions in the batch. On replay it returns once every execution in the batch has slept at `id`. A replayed batch can contain new executions, and then the whole batch sleeps again. While new executions keep arriving, one can sleep many times and wait far longer than `duration`, above all with large batches. To delay every execution, invoke the task with [`run_at`](delayed.md) instead, and use `sleep()` only for occasional pauses, such as after a rate limit.
 
 **BatchTaskContext does NOT have:**
 

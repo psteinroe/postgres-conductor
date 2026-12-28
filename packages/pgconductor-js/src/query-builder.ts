@@ -58,6 +58,8 @@ export type GetExecutionsArgs = {
 	 * a statement that commits after the worker gave up on it cannot release a newer claim.
 	 */
 	held?: { ids: string[]; generation: number };
+	/** Also return `due_in_ms`, looking this far ahead */
+	dueWithinMs?: number;
 };
 
 export type RemoveExecutionsArgs = {
@@ -169,7 +171,10 @@ export type ScheduleNextCronExecutionArgs = {
 };
 
 /** What a poll for an execution's result reads; `error` only once the execution failed */
-export type ExecutionResultInfo = Pick<ExecutionInfo, "status" | "result" | "error">;
+export type ExecutionResultInfo = Pick<
+	ExecutionInfo,
+	"taskKey" | "queue" | "status" | "result" | "error"
+>;
 
 /** An execution by id (of `task` when given), the open one holding `key`, or the one with `dedupeKey` */
 export type GetExecutionArgs =
@@ -181,6 +186,43 @@ export type LoadStepArgs = {
 	executionId: string;
 	queue: string;
 	key: string;
+};
+
+export type ListStepsArgs = {
+	executionId: string;
+	queue: string;
+	/** Lists the steps saved after this one */
+	after: string;
+	limit: number;
+	/** Lists nothing when the execution has more steps than this */
+	maxScanned: number;
+};
+
+export type SavedStep = {
+	key: string;
+	/** Stored size of the result */
+	bytes: number;
+	compressed: boolean;
+};
+
+export type LoadStepsArgs = {
+	executionId: string;
+	queue: string;
+	/** The first one is always returned, the others while they fit */
+	keys: string[];
+	/** Limit of the json text of the others */
+	maxBytes: number;
+	maxResultBytes: number;
+};
+
+export type LoadedStep = {
+	key: string;
+	/** Null when it is not included */
+	result: Payload | null;
+	/** Stored size, or the size of the json text of a compressed result */
+	bytes: number;
+	/** False when the result did not fit */
+	included: boolean;
 };
 
 export type CountStepsArgs = {
@@ -591,7 +633,18 @@ export class QueryBuilder {
 		taskKeys,
 		running = [],
 		held,
+		dueWithinMs,
 	}: GetExecutionsArgs): PendingQuery<[ClaimResult]> {
+		// Claims the worker does not hold, such as one whose response was lost. Only claims of earlier
+		// statements: this one may commit after the worker gave up on it (a connection error while it
+		// waited on a lock) and claimed again with a newer statement.
+		const orphaned = () =>
+			held
+				? this.sql`e.queue = ${queueName}::text
+					and e.locked_by = ${orchestratorId}::uuid
+					and not (e.id = any(${this.sql.array(held.ids, 2951)}::uuid[]))
+					and coalesce(e.claim_generation, 0) < ${held.generation}::bigint`
+				: this.sql`false`;
 		return this.sql<[ClaimResult]>`
 			-- Read limit mode from the database so rolling workers cannot bypass new limits.
 			with task_limits as materialized (
@@ -602,13 +655,36 @@ export class QueryBuilder {
 						and (t.concurrency_limit is not null or t.group_concurrency_limit is not null)
 				) as enabled
 			),
-			-- Locking the owner row keeps recovery from deleting it while the claim is in flight. An
-			-- owner that was already deleted claims nothing.
-			claim_clock as materialized (
+			-- The time for what a poll reads without claiming anything. claim_clock is empty then.
+			clock as materialized (
 				select pgconductor._private_current_time() as now_ts
+			),
+			-- Locking the owner row keeps recovery from deleting it while the claim is in flight. An
+			-- owner that was already deleted claims nothing. A row lock makes the transaction a write,
+			-- so a poll whose snapshot has nothing to claim or release takes none and writes nothing:
+			-- every write below needs this row. The lock comes before any lock on an execution, as in
+			-- _private_remove_orchestrators(), so waiting for a recovery here cannot deadlock with it.
+			claim_clock as materialized (
+				select c.now_ts
 				from pgconductor._private_orchestrators o
+				cross join clock c
 				where o.id = ${orchestratorId}::uuid
-				for key share
+					and (
+						-- ordered like the candidates, so it reads the same index and stops at the first
+						(
+							select true
+							from pgconductor._private_executions e
+							where e.queue = ${queueName}::text
+								and e.run_at <= (select now_ts from clock)
+								and e.run_at < 'infinity'::timestamptz
+								and e.is_available = true
+								and e.task_key = any(${this.sql.array(taskKeys, 1009)}::text[])
+							order by e.priority asc, e.run_at asc, e.created_at asc, e.id asc
+							limit 1
+						)
+						or exists (select 1 from pgconductor._private_executions e where ${orphaned()})
+					)
+				for key share of o
 			), unconstrained_candidates as (
 				select e.id
 				from pgconductor._private_executions e
@@ -768,19 +844,13 @@ export class QueryBuilder {
 			),${
 				held
 					? this.sql`
-			-- Release claims the worker does not hold, such as one whose response was lost. Only
-			-- claims of earlier statements: this one may commit after the worker gave up on it (a
-			-- connection error while it waited on a lock) and claimed again with a newer statement.
 			released_orphans as (
 				update pgconductor._private_executions e
 				set
 					locked_by = null,
 					locked_at = null
 				from claim_clock
-				where e.queue = ${queueName}::text
-					and e.locked_by = ${orchestratorId}::uuid
-					and not (e.id = any(${this.sql.array(held.ids, 2951)}::uuid[]))
-					and coalesce(e.claim_generation, 0) < ${held.generation}::bigint
+				where ${orphaned()}
 			),`
 					: this.sql``
 			} running as materialized (
@@ -803,7 +873,7 @@ export class QueryBuilder {
 					and r.after_seq is not null
 					and (
 						(s.deliver_at is null and s.seq > r.after_seq)
-						or s.deliver_at <= (select now_ts from claim_clock)
+						or s.deliver_at <= (select now_ts from clock)
 					)
 				where not r.cancelled
 			)
@@ -840,7 +910,25 @@ export class QueryBuilder {
 				), '[]'::jsonb) as signals,
 				coalesce((
 					select jsonb_agg(r.id) from running r where r.cancelled
-				), '[]'::jsonb) as cancelled
+				), '[]'::jsonb) as cancelled${
+					dueWithinMs === undefined
+						? this.sql``
+						: this.sql`,
+				-- Zero for a row that is due but was not claimable, such as one of a full task
+				(
+					select greatest(coalesce(
+						ceil(extract(epoch from min(e.run_at) - (select now_ts from clock)) * 1000),
+						${dueWithinMs}::float8
+					), 0)::float8
+					from pgconductor._private_executions e
+					where e.queue = ${queueName}::text
+						and e.run_at <= (select now_ts from clock)
+							+ ${dueWithinMs}::float8 * interval '1 millisecond'
+						and e.run_at < 'infinity'::timestamptz
+						and e.is_available = true
+						and e.task_key = any(${this.sql.array(taskKeys, 1009)}::text[])
+				) as due_in_ms`
+				}
 		`;
 	}
 
@@ -867,6 +955,9 @@ export class QueryBuilder {
 		const queue = this.sql.unsafe(
 			`E'${queueName.replaceAll("\\", "\\\\").replaceAll("'", "''")}'::text`,
 		);
+		// An update or delete that joins a CTE carries a copy of the CTE's whole row for its recheck, and
+		// building it reads every TOASTed column (payload, metadata, last error). Writes therefore join
+		// a subquery of the columns they use; "offset 0" keeps the planner from flattening it.
 		const ctes: PendingQuery<any>[] = [];
 		ctes.push(this.sql`now_ts as (select pgconductor._private_current_time() as ts)`);
 		ctes.push(this.sql`result_data as (
@@ -876,7 +967,8 @@ export class QueryBuilder {
 				result jsonb, error text,
 				reschedule_in_ms bigint, step_key text, timeout_ms bigint,
 				child_task_name text, child_task_queue text, child_payload jsonb,
-				"group" text, trace_context jsonb, metadata jsonb, signal_names jsonb, final boolean
+				"group" text, priority integer, trace_context jsonb, metadata jsonb, signal_names jsonb,
+				final boolean
 			)
 		)`);
 		// Claimed rows that notify other executions when they end (result waiters, onSettled) are
@@ -912,7 +1004,7 @@ export class QueryBuilder {
 				e.signal_count as execution_signal_count, e.result_waiters,
 				e."group" as execution_group, e.payload as execution_payload,
 				e.attempts as execution_attempts, e.trace_context as execution_trace_context,
-				e.metadata as execution_metadata, e.on_settled
+				e.metadata as execution_metadata, e.on_settled, e.priority as execution_priority
 			from result_data r
 			join pgconductor._private_executions e
 				on e.id = r.execution_id
@@ -1000,7 +1092,7 @@ export class QueryBuilder {
 					)
 				),
 				locked_by = null, locked_at = null
-			from now_ts nt, idle_candidates r
+			from now_ts nt, (select execution_id, reschedule_in_ms from idle_candidates offset 0) r
 			where e.id = r.execution_id and e.queue = ${queue}
 				and e.locked_by = ${orchestratorId}::uuid
 				and not exists (
@@ -1046,7 +1138,7 @@ export class QueryBuilder {
 		)`);
 		ctes.push(this.sql`deleted_completed as (
 			delete from pgconductor._private_executions e
-			using completed_results r, task_configs tc
+			using (select execution_id, task_key from completed_results offset 0) r, task_configs tc
 			where e.id = r.execution_id and e.queue = ${queue}
 				and e.locked_by = ${orchestratorId}::uuid
 				and tc.key = r.task_key and tc.remove_on_complete_days = 0
@@ -1056,7 +1148,9 @@ export class QueryBuilder {
 		ctes.push(this.sql`updated_completed as (
 			update pgconductor._private_executions e
 			set completed_at = nt.ts, result = r.result, locked_by = null, locked_at = null
-			from now_ts nt, completed_results r, task_configs tc
+			from now_ts nt,
+				(select execution_id, task_key, result from completed_results offset 0) r,
+				task_configs tc
 			where e.id = r.execution_id and e.queue = ${queue}
 				and e.locked_by = ${orchestratorId}::uuid
 				and tc.key = r.task_key
@@ -1131,7 +1225,7 @@ export class QueryBuilder {
 		)`);
 		ctes.push(this.sql`deleted_failed as (
 			delete from pgconductor._private_executions e
-			using permanently_failed_children p
+			using (select execution_id, should_remove from permanently_failed_children offset 0) p
 			where e.id = p.execution_id and e.queue = ${queue}
 				and e.locked_by = ${orchestratorId}::uuid
 				and p.should_remove is true
@@ -1142,7 +1236,11 @@ export class QueryBuilder {
 			set failed_at = nt.ts, last_error = p.child_error,
 				waiting_on_execution_id = null, waiting_step_key = null,
 				locked_by = null, locked_at = null
-			from now_ts nt, permanently_failed_children p
+			from now_ts nt,
+				(
+					select execution_id, should_remove, child_error
+					from permanently_failed_children offset 0
+				) p
 			where e.id = p.execution_id and e.queue = ${queue}
 				and p.should_remove is not true
 			returning e.id
@@ -1221,7 +1319,12 @@ export class QueryBuilder {
 				run_at = greatest(nt.ts, coalesce(e.run_at, nt.ts)) +
 					((array[15, 30, 60, 120, 300, 600, 1200, 2400, 3600, 7200])[least(greatest(e.attempts, 1), 10)] * interval '1 second'),
 				locked_by = null, locked_at = null
-			from now_ts nt, failed_results r, task_configs tc
+			from now_ts nt,
+				(
+					select execution_id, task_key, status, execution_cancelled, error
+					from failed_results offset 0
+				) r,
+				task_configs tc
 			where e.id = r.execution_id and e.queue = ${queue}
 				and e.locked_by = ${orchestratorId}::uuid
 				and tc.key = r.task_key
@@ -1244,15 +1347,15 @@ export class QueryBuilder {
 				run_at = case when r.reschedule_in_ms = -1 then 'infinity'::timestamptz
 					else nt.ts + coalesce(r.reschedule_in_ms, 0) * interval '1 millisecond' end,
 				locked_by = null, locked_at = null
-			from now_ts nt, released_results r
+			from now_ts nt, (select execution_id, reschedule_in_ms from released_results offset 0) r
 			where e.id = r.execution_id and e.queue = ${queue}
 				and e.locked_by = ${orchestratorId}::uuid
 			returning e.id
 		)`);
 
 		ctes.push(this.sql`inserted_children as (
-			insert into pgconductor._private_executions (id, task_key, queue, payload, run_at, parent_execution_id, "group", trace_context, metadata)
-			select pgconductor._private_portable_uuidv7(), r.child_task_name, r.child_task_queue, r.child_payload, nt.ts, r.execution_id, r."group", r.trace_context, r.metadata
+			insert into pgconductor._private_executions (id, task_key, queue, payload, run_at, parent_execution_id, "group", trace_context, metadata, priority)
+			select pgconductor._private_portable_uuidv7(), r.child_task_name, r.child_task_queue, r.child_payload, nt.ts, r.execution_id, r."group", r.trace_context, r.metadata, coalesce(r.priority, r.execution_priority)
 			from invoke_child_data r, now_ts nt
 			returning id, parent_execution_id
 		)`);
@@ -1263,7 +1366,8 @@ export class QueryBuilder {
 					else nt.ts + r.timeout_ms * interval '1 millisecond' end,
 				locked_by = null, locked_at = null
 			from now_ts nt, inserted_children ic
-			join invoke_child_data r on r.execution_id = ic.parent_execution_id
+			join (select execution_id, step_key, timeout_ms from invoke_child_data offset 0) r
+				on r.execution_id = ic.parent_execution_id
 			where e.id = r.execution_id and e.queue = ${queue}
 				and e.locked_by = ${orchestratorId}::uuid
 			returning e.id
@@ -1323,6 +1427,8 @@ export class QueryBuilder {
 		queueName,
 		batchSize,
 	}: RemoveExecutionsArgs): PendingQuery<{ deleted_count: number }[]> {
+		// 0 days counts too: settlement deletes those executions itself, except ones that ended
+		// before the setting was turned on and orphaned children
 		return this.sql<{ deleted_count: number }[]>`
 			with cleanup_clock as materialized (
 				select pgconductor._private_current_time() as now_ts
@@ -1334,7 +1440,7 @@ export class QueryBuilder {
 				cross join cleanup_clock c
 				where e.queue = ${queueName}
 					and e.completed_at is not null
-					and t.remove_on_complete_days > 0
+					and t.remove_on_complete_days >= 0
 					and e.completed_at < c.now_ts - t.remove_on_complete_days * interval '1 day'
 				order by e.completed_at, e.id
 				limit ${batchSize}
@@ -1347,7 +1453,7 @@ export class QueryBuilder {
 				cross join cleanup_clock c
 				where e.queue = ${queueName}
 					and e.failed_at is not null
-					and t.remove_on_fail_days > 0
+					and t.remove_on_fail_days >= 0
 					and e.failed_at < c.now_ts - t.remove_on_fail_days * interval '1 day'
 				order by e.failed_at, e.id
 				limit ${batchSize}
@@ -1613,7 +1719,7 @@ export class QueryBuilder {
 	 */
 	buildGetExecutionResult(args: GetExecutionArgs): PendingQuery<ExecutionResultInfo[]> {
 		return this.sql<ExecutionResultInfo[]>`
-			select ${this.executionStatus()}, result,
+			select task_key as "taskKey", queue, ${this.executionStatus()}, result,
 				case when failed_at is not null then last_error end as error
 			from pgconductor._private_executions
 			where ${this.executionLookup(args)}
@@ -1741,6 +1847,90 @@ export class QueryBuilder {
 		return this.sql<[{ result: Payload | null }]>`
 			select result from pgconductor._private_steps
 			where execution_id = ${executionId}::uuid and queue = ${queue}::text and key = ${key}::text
+		`;
+	}
+
+	/**
+	 * Keys and stored sizes of the steps saved after `after`, in the order they were saved; null when
+	 * the execution has more than `maxScanned` steps. It reads all of the execution's steps through
+	 * their primary key, but no results.
+	 */
+	buildListSteps({
+		executionId,
+		queue,
+		after,
+		limit,
+		maxScanned,
+	}: ListStepsArgs): PendingQuery<[{ steps: SavedStep[] | null }]> {
+		return this.sql<[{ steps: SavedStep[] | null }]>`
+			with history as materialized (
+				select count(*) as steps from (
+					select 1 from pgconductor._private_steps
+					where execution_id = ${executionId}::uuid
+					limit ${maxScanned}::int + 1
+				) s
+			), listed as (
+				select s.key, s.created_at,
+					coalesce(pg_column_size(s.result), 0) as bytes,
+					pg_column_compression(s.result) is not null as compressed
+				from pgconductor._private_steps s
+				where (select h.steps from history h) <= ${maxScanned}::int
+					and s.execution_id = ${executionId}::uuid and s.queue = ${queue}::text
+					and s.created_at > (
+						select a.created_at from pgconductor._private_steps a
+						where a.execution_id = ${executionId}::uuid and a.key = ${after}::text
+					)
+				order by s.created_at, s.key
+				limit ${limit}::int
+			)
+			select case when (select h.steps from history h) <= ${maxScanned}::int then coalesce((
+				select jsonb_agg(
+					jsonb_build_object('key', l.key, 'bytes', l.bytes, 'compressed', l.compressed)
+					order by l.created_at, l.key
+				)
+				from listed l
+			), '[]'::jsonb) end as steps
+		`;
+	}
+
+	/**
+	 * Several steps in the order of `keys`, each looked up by its primary key. The first one is
+	 * always returned; the others while the json text of them fits in `maxBytes`. The stored size
+	 * stands for it unless the result is compressed: that can hide any size, so it is measured.
+	 */
+	buildLoadSteps({
+		executionId,
+		queue,
+		keys,
+		maxBytes,
+		maxResultBytes,
+	}: LoadStepsArgs): PendingQuery<LoadedStep[]> {
+		return this.sql<LoadedStep[]>`
+			with steps as materialized (
+				select w.n, w.key, s.result,
+					case
+						when w.n = 1 then 0
+						when pg_column_compression(s.result) is null
+							then coalesce(pg_column_size(s.result), 0)
+						else octet_length(s.result::text)
+					end as bytes
+				from unnest(${this.sql.array(keys, 1009)}::text[]) with ordinality w(key, n)
+				-- The limit keeps the planner from joining all steps of the execution
+				cross join lateral (
+					select s.result from pgconductor._private_steps s
+					where s.execution_id = ${executionId}::uuid and s.queue = ${queue}::text
+						and s.key = w.key
+					limit 1
+				) s
+			), sized as (
+				select s.*, s.bytes <= ${maxResultBytes}::int and ${maxBytes}::int >= sum(
+					case when s.bytes <= ${maxResultBytes}::int then s.bytes else 0 end
+				) over (order by s.n) as included
+				from steps s
+			)
+			select key, case when included then result end as result, bytes, included
+			from sized
+			order by n
 		`;
 	}
 
@@ -2101,9 +2291,7 @@ export class QueryBuilder {
 					subscription.id as subscription_id,
 					subscription.execution_id,
 					subscription.queue,
-					subscription.step_key,
-					source.event_key,
-					source.event_payload
+					subscription.step_key
 				from matched_subscriptions matched
 				join pgconductor._private_custom_event_subscriptions subscription
 					on subscription.id = matched.subscription_id
@@ -2120,7 +2308,9 @@ export class QueryBuilder {
 				-- Only an execution suspended at an event wait is woken; it may be waiting
 				-- on another of its subscriptions and suspend again. The flag is read
 				-- from the locked row because the statement snapshot may be older.
-				select execution.id, execution.queue,
+				-- One row per wait: the planner expects one row here, so a later join back to
+				-- this CTE would be a nested loop over the square of an event's waits
+				select execution.id, execution.queue, wait.step_key, wait.event_id,
 					execution.locked_by is null
 						and execution.waiting_on_execution_id is null
 						and execution.waiting_step_key is not null as suspended
@@ -2134,17 +2324,16 @@ export class QueryBuilder {
 				for update of execution
 			), inserted_wait_steps as (
 				insert into pgconductor._private_steps (execution_id, queue, key, result)
-				select wait.execution_id, wait.queue, wait.step_key,
+				select wait.id, wait.queue, wait.step_key,
 					jsonb_build_object(
 						'status', 'resolved',
 						'event', jsonb_build_object(
-							'name', wait.event_key,
-							'payload', wait.event_payload
+							'name', source.event_key,
+							'payload', source.event_payload
 						)
 					)
-				from selected_waits wait
-				join locked_wait_executions execution
-					on execution.id = wait.execution_id and execution.queue = wait.queue
+				from locked_wait_executions wait
+				join sources source on source.event_id = wait.event_id
 				on conflict (execution_id, key) do nothing
 				returning execution_id, queue, key
 			), deleted_waits as (
@@ -2161,10 +2350,13 @@ export class QueryBuilder {
 					waiting_on_execution_id = null,
 					waiting_step_key = null
 				from deleted_waits wait
-				join locked_wait_executions locked
-					on locked.id = wait.execution_id and locked.queue = wait.queue
 				where execution.id = wait.execution_id and execution.queue = wait.queue
-					and locked.suspended
+					-- "is true" keeps this a hashed subplan instead of a join (see above)
+					and ((wait.execution_id, wait.queue) in (
+						select locked.id, locked.queue
+						from locked_wait_executions locked
+						where locked.suspended
+					)) is true
 				returning execution.id
 			)
 			select source.event_id, coalesce((
