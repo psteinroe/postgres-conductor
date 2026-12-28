@@ -54,7 +54,7 @@ Use `just` for all project commands (defined in `justfile`):
 
 ```bash
 just build-migrations              # Rebuild src/generated/sql.ts from migrations
-just lint                          # oxlint + typecheck
+just lint                          # type-aware oxlint + typecheck, both on tsrs
 just format                        # oxfmt
 just verify                        # model-check the TLA+ models in formal/
 ```
@@ -456,7 +456,7 @@ Cron scheduling and time windows (worker fetch filtering, `ctx.step()` and `ctx.
 
 ## Development Environment
 
-This project uses Node (LTS), pnpm for package management and Vitest for tests. The package builds with plain `tsc` (`tsconfig.build.json`, NodeNext), so relative imports in `src/` and `cli/` need a `.js` extension; `scripts/check-package.sh` packs the package and checks it from a Node consumer. Scripts that run TypeScript directly (`pnpm perf`, subprocess tests) use `tsx`, because the source uses parameter properties that Node's type stripping does not support.
+This project uses Node (LTS), pnpm for package management and Vitest for tests. `pnpm typecheck` and type-aware oxlint run on tsrs, the Rust port of the TypeScript checker (oxlint finds its `tsrs-lint` binary by itself); keep the `tsrs` and `typescript` versions in the catalog on the same TypeScript minor. The package builds with plain `tsc` (`tsconfig.build.json`, NodeNext), so relative imports in `src/` and `cli/` need a `.js` extension; `scripts/check-package.sh` packs the package and checks it from a Node consumer. Scripts that run TypeScript directly (`pnpm perf`, subprocess tests) use `tsx`, because the source uses parameter properties that Node's type stripping does not support.
 
 ### Code Quality
 
