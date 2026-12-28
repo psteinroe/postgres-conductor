@@ -1,6 +1,7 @@
 import type { Pool } from "pg";
 import { parseDuration, type DurationInput } from "./lib/duration.js";
 import { sql, type Statement } from "./lib/sql.js";
+import { statementTypes } from "./lib/statement-types.js";
 
 export type TestClock = {
 	/** Current time: the faked time, or the system time */
@@ -22,15 +23,16 @@ export function createTestClock(pool: Pool): TestClock {
 
 	// the database clock keeps the offset, so database and worker time run on together
 	const setOffset = async (offset: Statement) => {
-		const { rows } = await pool.query<{ offset_ms: number }>(
-			sql`
+		const { rows } = await pool.query<{ offset_ms: number }>({
+			types: statementTypes,
+			...sql`
 			with o as materialized (select ${offset} as value)
 			select
 				set_config('pgconductor.fake_offset', coalesce(o.value::text, ''), false),
 				coalesce(extract(epoch from o.value) * 1000, 0)::float8 as offset_ms
 			from o
 		`.toQuery(),
-		);
+		});
 		// Date has millisecond precision; rounding up keeps now() from reading before the time set
 		offsetMs = Math.ceil(rows[0]?.offset_ms || 0);
 	};

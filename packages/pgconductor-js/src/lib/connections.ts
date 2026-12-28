@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import pg, { type ClientBase, type Pool, type PoolClient } from "pg";
+import pg, { type ClientBase, type ClientConfig, type Pool, type PoolClient } from "pg";
 import { cancelStatement } from "./cancel-statement.js";
 import type { Statement } from "./sql.js";
+import { statementTypes } from "./statement-types.js";
 
 export type RunStatement = <Rows>(statement: Statement<Rows>) => Promise<Rows>;
 
 const CLOSE_TIMEOUT_MS = 1_000;
+const CONNECT_TIMEOUT_MS = 30_000;
 
 /** Bounds how long the caller waits. */
 export type Bounds = {
@@ -16,11 +18,23 @@ export type Bounds = {
 	cancelAfterMs?: number;
 };
 
-type Use = {
-	client: ClientBase;
-	/** Closes the connection once it is given back, instead of pooling it */
-	discard: () => void;
-};
+/** A connection while a call has it. */
+class Session {
+	/** Whether it is closed once it is given back, instead of pooled */
+	isDiscarded = false;
+
+	constructor(readonly client: ClientBase) {}
+
+	async send<Rows>(query: pg.QueryConfig): Promise<Rows> {
+		try {
+			const { rows } = await this.client.query({ ...query, types: statementTypes });
+			return rows as Rows;
+		} catch (error) {
+			if (!isUsableAfter(error)) this.isDiscarded = true;
+			throw connectionError(error);
+		}
+	}
+}
 
 type ConnectionsOptions = {
 	/** Prepares each statement once per connection, so Postgres can keep its plan */
@@ -38,15 +52,28 @@ const parametersOf = (connectionString: string | undefined) =>
 export const isPrepared = (connectionString: string | undefined): boolean =>
 	parametersOf(connectionString).get("prepare") !== "false";
 
+/**
+ * A client that gives up connecting after `timeoutMs`. A pool's own option of that name also bounds
+ * the wait for a free connection, which may be long while statements wait on locks.
+ */
+function timedClient(timeoutMs: number) {
+	return class extends pg.Client {
+		constructor(config?: ClientConfig) {
+			// A pool hides the password from the spread
+			super({ ...config, password: config?.password, connectionTimeoutMillis: timeoutMs });
+		}
+	};
+}
+
 /** A pool of a connection string, for a conductor without a pool of its caller's. */
-export function createPool(connectionString: string): Pool {
+export function createPool(connectionString: string, connectTimeoutMs = CONNECT_TIMEOUT_MS): Pool {
 	const size = parametersOf(connectionString).get("max") ?? process.env.PGMAX;
 	const max = Number(size);
 	return new pg.Pool({
 		connectionString,
 		// Without a connection, every statement would wait forever
 		max: size === undefined ? 10 : Number.isInteger(max) && max > 0 ? max : 1,
-		connectionTimeoutMillis: 30_000,
+		Client: timedClient(connectTimeoutMs),
 		// A worker polls all the time, so its connections stay open, but none forever
 		idleTimeoutMillis: 0,
 		maxLifetimeSeconds: 45 * 60,
@@ -97,6 +124,9 @@ export class Connections {
 				...options,
 				// The pool hides it from the spread
 				password: options.password,
+				connectionTimeoutMillis: undefined,
+				Client:
+					options.Client || timedClient(options.connectionTimeoutMillis || CONNECT_TIMEOUT_MS),
 				max: 1,
 				min: 0,
 				idleTimeoutMillis: 0,
@@ -109,32 +139,37 @@ export class Connections {
 	/** Runs one statement and returns its rows. */
 	run<Rows>(statement: Statement<Rows>, bounds?: Bounds): Promise<Rows> {
 		const query = statement.toQuery();
-		return this.use(async ({ client, discard }) => {
-			if (!this.options.prepare) return rowsOf<Rows>(client, query);
+		return this.use(async (session) => {
+			if (!this.options.prepare) return session.send<Rows>(query);
 			try {
-				return await rowsOf<Rows>(client, { ...query, name: this.nameOf(query.text) });
+				return await session.send<Rows>({ ...query, name: this.nameOf(query.text) });
 			} catch (error) {
 				if (!isOutdated(error)) throw error;
 				// It did not run. pg would send the prepared statement again and again
-				discard();
-				return rowsOf<Rows>(client, query);
+				session.isDiscarded = true;
+				return session.send<Rows>(query);
 			}
 		}, bounds);
 	}
 
-	/** Runs `run` in a transaction, which commits when it returns and rolls back when it throws. */
-	transaction<T>(
+	/**
+	 * Runs `run` in a transaction, which commits when it returns and rolls back when it throws. Not on
+	 * a caller's `client`: it would commit the caller's transaction.
+	 */
+	async transaction<T>(
 		run: (run: RunStatement, client: ClientBase) => Promise<T>,
 		bounds?: Bounds,
 	): Promise<T> {
-		return this.use(async ({ client, discard }) => {
-			await rowsOf(client, { text: "begin" });
+		if ("client" in this.source) throw clientError();
+		return this.use(async (session) => {
+			await session.send({ text: "begin" });
 			try {
-				const result = await run((statement) => rowsOf(client, statement.toQuery()), client);
-				await rowsOf(client, { text: "commit" });
+				const result = await run((statement) => session.send(statement.toQuery()), session.client);
+				await session.send({ text: "commit" });
 				return result;
 			} catch (error) {
-				await client.query("rollback").catch(discard);
+				// Closing the connection rolls back too, and one that is lost or busy would not answer
+				if (!session.isDiscarded) await session.send({ text: "rollback" }).catch(() => {});
 				throw error;
 			}
 		}, bounds);
@@ -152,32 +187,29 @@ export class Connections {
 
 	private get pool(): Pool {
 		if ("pool" in this.source) return this.source.pool;
-		throw new Error("A conductor on a `client` only invokes, emits, signals and reads");
+		throw clientError();
 	}
 
-	private async use<T>(run: (use: Use) => Promise<T>, bounds: Bounds = {}): Promise<T> {
+	private async use<T>(run: (session: Session) => Promise<T>, bounds: Bounds = {}): Promise<T> {
 		if ("client" in this.source) {
 			const { client } = this.source;
-			return this.wait(run({ client, discard: () => {} }), bounds.deadline, () => {});
+			return this.wait(run(new Session(client)), bounds.deadline, () => {});
 		}
 		const client = await this.connect(bounds.deadline);
-		let discarded = false;
+		const session = new Session(client);
 		let released = false;
-		const discard = () => {
-			discarded = true;
-		};
 		// For one the pool opened before it was given to us
 		const onError = () => {};
 		const release = () => {
 			if (released) return;
 			released = true;
 			client.off("error", onError);
-			client.release(discarded);
+			client.release(session.isDiscarded);
 		};
 		// Closes the connection at once: its answer may never come
 		const cancel = () => {
 			cancelStatement(client);
-			discard();
+			session.isDiscarded = true;
 			release();
 			// With pg's `pipeline` option, a connection given back would first wait for the statement
 			client.connection.stream.destroy();
@@ -186,11 +218,7 @@ export class Connections {
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const work = async () => {
 			try {
-				return await run({ client, discard });
-			} catch (error) {
-				// The pool would hand it out again until its socket closes
-				if (endsConnection(error)) discard();
-				throw error;
+				return await run(session);
 			} finally {
 				clearTimeout(timer);
 				release();
@@ -255,29 +283,38 @@ export class Connections {
 	}
 }
 
-async function rowsOf<Rows>(client: ClientBase, query: pg.QueryConfig): Promise<Rows> {
-	try {
-		const { rows } = await client.query(query);
-		return rows as Rows;
-	} catch (error) {
-		throw connectionError(error);
-	}
-}
-
 /** Not one of the codes that are retried: a closed pool stays closed. */
 const endedError = (): Error =>
 	Object.assign(new Error("The connections were closed"), { code: "CONNECTION_ENDED" });
 
-/** pg's own errors about a connection have no code, which retries go by: gives them one. */
+const clientError = (): Error =>
+	new Error(
+		"A conductor on a `client` only invokes, emits, signals and reads, as part of your transaction. To install the schema or run an orchestrator, pass a pool or a connectionString",
+	);
+
+/**
+ * pg's own errors have no code, which retries go by: gives one to those about a connection that was
+ * lost or never came. Any other, such as a missing password, fails the same way every time.
+ */
 function connectionError(error: unknown): unknown {
 	if (!(error instanceof Error) || "code" in error) return error;
-	return Object.assign(new Error(error.message, { cause: error }), { code: "CONNECTION_CLOSED" });
+	const code = /^Connection terminated|is not queryable$/.test(error.message)
+		? "CONNECTION_CLOSED"
+		: /^timeout (expired|exceeded)/.test(error.message)
+			? "CONNECT_TIMEOUT"
+			: undefined;
+	return code ? Object.assign(new Error(error.message, { cause: error }), { code }) : error;
 }
 
-/** Whether Postgres closes the connection after this error: a shutdown, or a timeout of the session. */
-function endsConnection(error: unknown): boolean {
-	const { code } = error as { code?: unknown };
-	return typeof code === "string" && (code.startsWith("57P") || code === "25P03");
+/**
+ * Whether the connection can run another statement after this one's error. Only an error Postgres
+ * reported (it has a severity) says that the statement ended: after pg's own, such as that of the
+ * app's `query_timeout`, it may still run. Postgres itself closes the connection after a shutdown
+ * (57P) or a timeout of the session (25P03), and the pool would hand it out until its socket closes.
+ */
+function isUsableAfter(error: unknown): boolean {
+	const { code, severity } = error as { code?: unknown; severity?: unknown };
+	return severity !== undefined && typeof code === "string" && !/^57P|^25P03$/.test(code);
 }
 
 /** Whether Postgres refused a prepared statement because a schema change or a pooler outdated it. */
