@@ -886,9 +886,14 @@ export class DatabaseClient {
 
 	// Without a signal a claim is never retried: one whose response was lost may have committed.
 	// The next poll claims again, and the heartbeat releases the orphaned claim.
-	async getExecutions(args: GetExecutionsArgs): Promise<ClaimResult> {
+	/** Never retried: a failed claim is followed by the next one */
+	async getExecutions(
+		args: GetExecutionsArgs,
+		opts?: Pick<QueryMethodOptions, "deadline">,
+	): Promise<ClaimResult> {
 		const [result] = await this.query(() => this.builder.buildGetExecutions(args), {
 			label: "getExecutions",
+			...opts,
 		});
 		return result;
 	}

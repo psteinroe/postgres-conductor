@@ -306,7 +306,8 @@ export class Worker<
 		}
 
 		const queue = new BatchingAsyncQueue<Execution>(this.fetchBatchSize * 2, batchConfigs);
-		const fetching = this.fetchExecutions(queue, { runOnce });
+		const pipelineEnded = new AbortController();
+		const fetching = this.fetchExecutions(queue, { runOnce, pipelineEnded: pipelineEnded.signal });
 		void (async () => {
 			let failure: unknown = null;
 			try {
@@ -316,7 +317,9 @@ export class Worker<
 				failure = error;
 			} finally {
 				queue.close();
-				// Ends the polling of running executions that a drain keeps up after its last claim
+				// Ends the polling of running executions that a drain keeps up after its last claim, and
+				// that a stop keeps up while handlers run
+				pipelineEnded.abort();
 				abortController.abort();
 				await fetching;
 				this.resetLifecycle();
@@ -438,7 +441,7 @@ export class Worker<
 	// --- Stage 1: Fetch executions from database ---
 	private async fetchExecutions(
 		queue: BatchingAsyncQueue<Execution>,
-		{ runOnce = false }: { runOnce?: boolean },
+		{ runOnce, pipelineEnded }: { runOnce: boolean; pipelineEnded: AbortSignal },
 	) {
 		assert.ok(this.orchestratorId, "orchestratorId must be set when starting the pipeline");
 
@@ -474,7 +477,12 @@ export class Worker<
 		// When the last claim statement went out; every claim also polls the running executions
 		let lastPollAt = 0;
 		// Claim executions, abort cancelled running ones and hand new signals to their handlers
-		const claim = async (batchSize: number, taskKeys: string[], dueWithinMs?: number) => {
+		const claim = async (
+			batchSize: number,
+			taskKeys: string[],
+			dueWithinMs?: number,
+			deadline?: AbortSignal,
+		) => {
 			lastPollAt = Date.now();
 			const running = [...this._running].map(([id, { claimToken, inbox }]) => ({
 				execution_id: id,
@@ -482,18 +490,24 @@ export class Worker<
 				after_seq: inbox ? inbox.afterSeq : null,
 			}));
 			if (batchSize === 0 && running.length === 0) return { executions: [] };
-			const { executions, signals, cancelled, due_in_ms } = await this.db.getExecutions({
-				orchestratorId,
-				queueName: this.queueName,
-				batchSize,
-				taskKeys,
-				running,
-				held: { ids: [...this.held.keys()], generation: ++this.claimGeneration },
-				dueWithinMs,
-			});
+			const { executions, signals, cancelled, due_in_ms } = await this.db.getExecutions(
+				{
+					orchestratorId,
+					queueName: this.queueName,
+					batchSize,
+					taskKeys,
+					running,
+					held: { ids: [...this.held.keys()], generation: ++this.claimGeneration },
+					dueWithinMs,
+				},
+				{ deadline },
+			);
 			if (executions.length > 0) quietSince = Date.now();
 			for (const id of cancelled) this._running.get(id)?.controller.abort({ reason: "cancelled" });
-			for (const stored of signals) this._running.get(stored.execution_id)?.inbox?.push(stored);
+			// A stopping worker starts no more signal handlers: the signals stay undelivered
+			if (!this.signal.aborted) {
+				for (const stored of signals) this._running.get(stored.execution_id)?.inbox?.push(stored);
+			}
 			for (const exec of executions) this.held.set(exec.id, exec.claim_token);
 			return { executions, wakeAt: due_in_ms === undefined ? null : Date.now() + due_in_ms };
 		};
@@ -602,6 +616,18 @@ export class Worker<
 
 		removeListener();
 		queue.close();
+
+		// stop() waits for the running handlers, so a cancellation still has to reach them: it ends
+		// the attempt of a handler that ignores ctx.signal. A poll never outlives the pipeline
+		while (!pipelineEnded.aborted) {
+			let delay = this.pollIntervalMs;
+			try {
+				await claim(0, [], undefined, pipelineEnded);
+			} catch {
+				delay = 2000;
+			}
+			await waitFor(delay, { signal: pipelineEnded });
+		}
 	}
 
 	// --- Stage 2: Execute tasks concurrently ---
