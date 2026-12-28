@@ -61,15 +61,8 @@ export const createMaintenanceTask = <Queue extends string = "default">(queue: Q
 				);
 			}
 
-			// Skip execution cleanup when no tasks have retention settings (check in-memory config)
-			const hasRetention = Array.from(tasks.values()).some(
-				(t) => t.removeOnComplete || t.removeOnFail,
-			);
-			if (!hasRetention) {
-				return;
-			}
-
-			// Delete old completed/failed executions based on retention settings
+			// Delete old completed/failed executions based on the retention settings of the stored task
+			// rows, which also cover tasks removed from the code
 			// Steps are automatically deleted via CASCADE foreign key
 			let batch: { hasMore: boolean; upTo: string | null } = { hasMore: true, upTo: null };
 			while (batch.hasMore) {

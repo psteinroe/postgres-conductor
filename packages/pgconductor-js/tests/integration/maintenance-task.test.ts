@@ -745,4 +745,34 @@ describe("Maintenance Task", () => {
 			}
 		}, 30000);
 	});
+
+	test("removes executions of a removed task when no other task has retention", async () => {
+		const db = await pool.child();
+		databases.push(db);
+		await db.clock.set(new Date("2024-01-01T12:00:00Z"));
+		const conductor = Conductor.create({
+			pool: db.pool,
+			clock: db.clock,
+			tasks: TaskSchemas.fromSchema([defineTask({ name: "old" }), defineTask({ name: "kept" })]),
+			context: {},
+		});
+		await conductor.ensureInstalled();
+		const old = conductor.createTask(
+			{ name: "old", removeOnComplete: { days: 7 } },
+			{ invocable: true },
+			async () => {},
+		);
+		const kept = conductor.createTask({ name: "kept" }, { invocable: true }, async () => {});
+		const oldId = await conductor.invoke({ name: "old" }, {});
+		const keptId = await conductor.invoke({ name: "kept" }, {});
+		await Orchestrator.create({ conductor, tasks: [old, kept] }).drain();
+
+		await db.clock.advance("30d");
+		// @ts-expect-error - maintenance task is not in conductor's task registry
+		await conductor.invoke({ name: "pgconductor.maintenance" }, {});
+		await Orchestrator.create({ conductor, tasks: [kept] }).drain();
+
+		expect(await conductor.getExecution(oldId)).toBeNull();
+		expect(await conductor.getExecution(keptId)).toMatchObject({ status: "completed" });
+	}, 30000);
 });
