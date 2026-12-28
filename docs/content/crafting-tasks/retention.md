@@ -136,7 +136,12 @@ Postgres Conductor runs daily maintenance automatically on each queue:
 - Deletes the steps and other stored state of removed executions with them
 - Fails pending executions of tasks the queue's workers no longer run (see [Maintenance](../scaling/maintenance.md#executions-of-removed-tasks))
 
-`removeOnComplete: true` and `removeOnFail: true` do not wait for maintenance: the worker deletes the execution when it settles. Each removal leaves dead rows that vacuum must reclaim (see [Database Health](../scaling/database-health.md)).
+`removeOnComplete: true` and `removeOnFail: true` do not wait for maintenance: the worker deletes the execution when it settles. Maintenance removes what is left:
+
+- Executions that ended before you turned the setting on. The next daily run permanently deletes all of them; set a number of days to keep recent ones.
+- With `removeOnFail: true`, orphaned children: executions that completed after their parent stopped waiting for them, which count as failed.
+
+Each removal leaves dead rows that vacuum must reclaim (see [Database Health](../scaling/database-health.md)).
 
 No manual intervention required. Maintenance does not release executions locked by a crashed worker: running orchestrators recover those through their heartbeats.
 

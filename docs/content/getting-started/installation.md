@@ -33,6 +33,19 @@ await conductor.ensureInstalled();
 >![INFO]
 > If this library will ever ship breaking changes to the schema, it will gracefully handle the upgrade via [live migrations](../scaling/live-migrations.md).
 
+### Connections per process
+
+With `connectionString`, a process opens up to 10 pool connections as it needs them, plus one per running orchestrator for heartbeats. Each can use over 10 MB of memory on the server. Count them against `max_connections` for every process, including old and new ones that overlap during a deploy.
+
+Set the pool size in either of two ways:
+
+- In the connection string: `connectionString: "postgres://localhost:5432/mydb?max=5"`
+- With your own postgres.js instance: `sql: postgres(url, { max: 5 })`
+
+With your own postgres.js 3 instance, set `max` as an option: `?max=5` in its URL or `PGMAX=5` gives a single connection.
+
+A small pool is as fast for most work, but a statement that is slow or waits on a lock holds up others on its connection.
+
 ### Connection poolers
 
 Connect orchestrators directly to Postgres, or through a pooler in session mode. In transaction mode, heartbeats share the pooler's server connections with your handlers, so long transactions can delay them until the orchestrator [looks stale](../scaling/horizontal.md#crash-recovery).

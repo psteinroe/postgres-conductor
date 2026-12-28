@@ -71,13 +71,14 @@ export const createMaintenanceTask = <Queue extends string = "default">(queue: Q
 
 			// Delete old completed/failed executions based on retention settings
 			// Steps are automatically deleted via CASCADE foreign key
-			hasMore = true;
-			while (hasMore) {
+			let batch: { hasMore: boolean; upTo: string | null } = { hasMore: true, upTo: null };
+			while (batch.hasMore) {
 				signal.throwIfAborted();
-				hasMore = await db.removeExecutions(
+				batch = await db.removeExecutions(
 					{
 						queueName: queue,
 						batchSize: BATCH_SIZE,
+						from: batch.upTo,
 					},
 					{ signal },
 				);
