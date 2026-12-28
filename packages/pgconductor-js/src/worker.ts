@@ -15,6 +15,7 @@ import { Deferred } from "./lib/deferred.js";
 import { BatchingAsyncQueue } from "./lib/batching-async-queue.js";
 import { MAX_SLOT_RETRIES, nextCronOccurrence } from "./lib/cron.js";
 import { Clock } from "./lib/clock.js";
+import { LimitWakes } from "./lib/limit-wakes.js";
 import { WindowChecker } from "./lib/window-checker.js";
 import {
 	TaskContext,
@@ -171,6 +172,8 @@ export class Worker<
 	// Counts the settlements of held executions, and wakes a drain waiting for one
 	private settlements = 0;
 	private settlementWaiter: Deferred<void> | null = null;
+	// Set while a worker that has a task with a concurrency limit runs, except for a drain
+	private limitWakes: LimitWakes | null = null;
 	// Flushes buffered results at once; set while the pipeline runs
 	private flushNow: () => void = noop;
 	// Set while the last claim came back short: no backlog, so results settle as they arrive
@@ -512,6 +515,10 @@ export class Worker<
 			return { executions, wakeAt: due_in_ms === undefined ? null : Date.now() + due_in_ms };
 		};
 
+		// A drain waits for any settlement anyway
+		const limits = runOnce ? null : LimitWakes.create(allTasks, this.pollIntervalMs);
+		this.limitWakes = limits;
+
 		// Lowered while claims are too large for Postgres to return
 		let claimLimit = Number.POSITIVE_INFINITY;
 		// A drain stops claiming once a claim finds nothing, but keeps polling running executions
@@ -546,6 +553,19 @@ export class Worker<
 					.filter(({ window }) => !window || window.isWithinWindow(now))
 					.map(({ name }) => name);
 
+				// With every task full (the daily maintenance task aside), a claim before the next poll
+				// finds nothing until a result settles
+				if (limits?.allFull(taskKeys.filter((key) => key !== MAINTENANCE_TASK_NAME))) {
+					const untilPoll = lastPollAt + this.pollIntervalMs - Date.now();
+					if (untilPoll > 0) {
+						this.eagerFlush = true;
+						this.flushNow();
+						await limits.wait(untilPoll, this.signal);
+						continue;
+					}
+				}
+
+				limits?.claiming();
 				const settlementsBefore = this.settlements;
 				requested = Math.min(this.fetchBatchSize, freeSlots * executionsPerSlot, claimLimit);
 				const { executions, wakeAt } = await claim(
@@ -553,6 +573,7 @@ export class Worker<
 					taskKeys,
 					mayWaitLong() ? this.idlePollIntervalMs : undefined,
 				);
+				limits?.claimed(executions);
 				// Grows back slowly, so few claims fail while the payloads stay large
 				if (requested === claimLimit) claimLimit += Math.ceil(claimLimit / 8);
 				this.eagerFlush = executions.length < requested;
@@ -578,7 +599,8 @@ export class Worker<
 						intake = false;
 						continue;
 					}
-					await waitFor(this.pollIntervalMs, { signal: this.signal });
+					if (limits) await limits.wait(this.pollIntervalMs, this.signal);
+					else await waitFor(this.pollIntervalMs, { signal: this.signal });
 					// Asked again, since a nudge may have come during the claim or the wait
 					if (wakeAt && mayWaitLong()) {
 						const openings = windows.flatMap(({ window }) =>
@@ -1353,6 +1375,7 @@ export class Worker<
 		if (this.held.get(executionId) !== claimToken) return;
 		this.held.delete(executionId);
 		this.settlements++;
+		this.limitWakes?.settled(executionId);
 		this.settlementWaiter?.resolve();
 		this.settlementWaiter = null;
 	}
